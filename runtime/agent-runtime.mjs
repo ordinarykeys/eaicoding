@@ -209,7 +209,7 @@ export class AgentRuntime {
     const cacheKey = server.id + ':' + key;
     if (!this.connections.has(cacheKey)) {
       const pending = (async () => {
-        const client = new Client({ name: 'EAiCoding', version: '0.1.12' }, { capabilities: {} });
+        const client = new Client({ name: 'EAiCoding', version: '0.1.13' }, { capabilities: {} });
         const transport = server.transport === 'stdio'
           ? new StdioClientTransport({ command: server.command, args: server.args, cwd: server.cwd || undefined, env: { ...safeEnvironment(), ...server.env }, stderr: 'ignore', maxBufferSize: 32 * 1024 * 1024 })
           : new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: server.headers ?? {} } });

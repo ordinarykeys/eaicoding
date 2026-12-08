@@ -10,7 +10,7 @@ EAiCoding 桌面端是一款面向易语言开发者的本地 AI Coding Agent。
 
 文档入口：[架构与执行流程](docs/architecture.md) · [开发与验证](docs/development.md) · [更新记录](CHANGELOG.md) · [问题诊断与修复](项目诊断报告.md)
 
-当前版本：**0.1.12**。[发布说明](docs/releases/v0.1.12.md)包含本次改动、附件用途和升级注意事项。
+当前版本：**0.1.13**。[发布说明](docs/releases/v0.1.13.md)包含本次改动、附件用途和升级注意事项。
 
 ## 功能特性
 

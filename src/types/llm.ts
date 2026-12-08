@@ -14,6 +14,7 @@ export interface LLMConfig {
   model: string;
   maxTokens?: number;
   contextWindow?: number;
+  foldHistoryForTurnLimit?: boolean;
   temperature?: number;
   systemPrompt?: string;
 }

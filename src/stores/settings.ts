@@ -45,6 +45,8 @@ export interface ProviderModel {
   thinkingLevelMap?: Record<string, string | null>;
   compat?: Record<string, unknown>;
   contextWindow?: number;
+  /** Opt in to request-only history folding for gateways with assistant-turn limits. */
+  foldHistoryForTurnLimit?: boolean;
 }
 
 export const DEFAULT_PROVIDER_PROFILE = {
@@ -298,6 +300,7 @@ export const useSettingsStore = create<SettingsState>()(
           model: profile.authMode === "api-key" ? profile.model : normalizeDeepSeekModel(profile.model),
           reasoningEffort: resolveReasoningEffort(model, profile.reasoningEffort),
           modelMetadata: model as unknown as Record<string, unknown>,
+          foldHistoryForTurnLimit: model?.foldHistoryForTurnLimit === true,
           maxTokens: profile.authMode === 'api-key' ? limits.maxTokens : profile.maxTokens,
           contextWindow: profile.authMode === 'api-key' ? limits.contextWindow : undefined,
           temperature: profile.temperature,
