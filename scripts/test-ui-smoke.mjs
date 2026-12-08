@@ -1584,6 +1584,20 @@ try {
         bounds.y + bounds.height <= viewport.height,
       "model selector must stay visible",
     );
+    const meter = page.locator(".harness-context-meter");
+    assert.equal(await meter.count(), 1, "composer shows one context meter");
+    assert.match(
+      await meter.getAttribute("aria-label"),
+      /^上下文已用 \d+(\.\d+)?%（[\d,]+ \/ [\d,]+ tokens）/,
+      "context meter reports used and window tokens",
+    );
+    const meterBounds = await meter.boundingBox();
+    assert(
+      meterBounds &&
+        bounds &&
+        meterBounds.x + meterBounds.width <= bounds.x,
+      "context meter sits left of the model selector",
+    );
   }
   await input.focus();
   for (const target of [input, page.locator("[data-composer-card]")]) {
@@ -3568,6 +3582,34 @@ try {
   console.log(
     "PASS provider-only welcome, automatic model activation and truthful signed-out personal center",
   );
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await settingsDialog.waitFor({ state: "hidden" });
+  const workspaceGroups = await page.evaluate(() =>
+    [
+      ...new Set(
+        window.fixtureChat
+          .getState()
+          .sessions.map((session) => session.workspacePath)
+          .filter(Boolean),
+      ),
+    ].map((path) => ({ path, name: path.split(/[\\/]/).pop() })),
+  );
+  assert(workspaceGroups.length > 0, "fixture keeps a workspace group");
+  const targetGroup = workspaceGroups[0];
+  const addSession = page.getByRole("button", {
+    name: `在 ${targetGroup.name} 中新建任务`,
+    exact: true,
+  });
+  assert.equal(await addSession.count(), 1, "workspace header exposes an add-session action");
+  await addSession.click();
+  const createdSession = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const active = state.sessions.find((session) => session.id === state.activeSessionId);
+    return { title: active?.title, workspace: active?.workspacePath };
+  });
+  assert.equal(createdSession.title, "新编程任务");
+  assert.equal(createdSession.workspace, targetGroup.path, "new task joins the workspace folder");
+  console.log("PASS workspace header creates a new task inside that folder");
   assert.deepEqual(errors, []);
   console.log(
     "PASS Chinese fence, source copy, wrap toggle, IDE toggle, light/dark rendering and no page errors",

@@ -43,7 +43,7 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
     const needle = query.trim().toLowerCase();
     for (const session of sessions) {
       if (needle && !`${getSessionDisplayTitle(session)} ${session.workspacePath ?? ""}`.toLowerCase().includes(needle)) continue;
-      const key = session.workspacePath || "默认工作区";
+      const key = session.workspacePath ?? "";
       grouped.set(key, [...(grouped.get(key) ?? []), session]);
     }
     return [...grouped];
@@ -60,6 +60,17 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
   const handleNew = () => {
     const id = createSession();
     setActiveSession(id);
+  };
+
+  const handleNewInWorkspace = (workspace: string) => {
+    const id = createSession();
+    if (workspace) useChatStore.getState().setWorkspace(id, workspace);
+    setCollapsed(previous => {
+      if (!previous.has(workspace)) return previous;
+      const next = new Set(previous);
+      next.delete(workspace);
+      return next;
+    });
   };
 
   const handleDragStart = useCallback((e: React.MouseEvent) => {
@@ -103,8 +114,13 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
             </p>
           )}
           <div className="space-y-0.5">
-            {groups.map(([workspace, grouped]) => <section key={workspace} className="sidebar-workspace-group">
-              <button type="button" className="sidebar-group-toggle" aria-expanded={!collapsed.has(workspace)} onClick={() => setCollapsed(previous => { const next = new Set(previous); if (next.has(workspace)) next.delete(workspace); else next.add(workspace); return next; })}><CaretDown size={11} style={{ transform: collapsed.has(workspace) ? "rotate(-90deg)" : undefined }} /><FolderOpen size={14} /><span>{workspace.split(/[\\/]/).pop() || workspace}</span><small>{grouped.length}</small></button>
+            {groups.map(([workspace, grouped]) => {
+            const workspaceName = workspace.split(/[\\/]/).pop() || "默认工作区";
+            return <section key={workspace} className="sidebar-workspace-group">
+              <div className="sidebar-workspace-row">
+                <button type="button" className="sidebar-group-toggle" aria-expanded={!collapsed.has(workspace)} onClick={() => setCollapsed(previous => { const next = new Set(previous); if (next.has(workspace)) next.delete(workspace); else next.add(workspace); return next; })}><CaretDown size={11} style={{ transform: collapsed.has(workspace) ? "rotate(-90deg)" : undefined }} /><FolderOpen size={14} /><span>{workspaceName}</span><small>{grouped.length}</small></button>
+                <button type="button" className="sidebar-workspace-add" aria-label={`在 ${workspaceName} 中新建任务`} onClick={() => handleNewInWorkspace(workspace)}><Plus size={13} /></button>
+              </div>
               {!collapsed.has(workspace) && grouped.map((session) => {
               const displayTitle = getSessionDisplayTitle(session);
               return (
@@ -136,7 +152,8 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
                 </Button>
               </div>
               );
-            })}</section>)}
+            })}</section>;
+            })}
             {sessions.length > 0 && !groups.length && <p className="sidebar-empty">没有匹配的任务</p>}
           </div>
         </ScrollArea>
