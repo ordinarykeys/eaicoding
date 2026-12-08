@@ -20,6 +20,14 @@ export interface LLMConfig {
 
 export type ChatRole = "user" | "assistant" | "system" | "tool";
 
+/** Immutable reference to a complete, session-scoped tool result. */
+export interface ToolOutputReference {
+  ref: string;
+  bytes: number;
+  sha256: string;
+  lineCount: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: ChatRole;
@@ -32,6 +40,9 @@ export interface ChatMessage {
   toolCallId?: string;
   /** Tool name when role === "tool" */
   toolName?: string;
+  toolOutputRef?: ToolOutputReference;
+  toolOutputCompacted?: boolean;
+  toolOutputStatus?: "success" | "failed" | "unknown";
   /** Pending tool calls emitted by assistant during this turn */
   toolCalls?: ToolCall[];
   /** Provider replay state for the current tool sequence; never shown as answer text. */
@@ -112,6 +123,9 @@ export interface ToolCall {
 
 /** Result of executing a tool call. */
 export interface ToolResult {
+  outputRef?: ToolOutputReference;
+  /** Keep the full observation when durable archival fails. */
+  outputArchiveFailed?: boolean;
   /** Exact successful native mutation; UI only, excluded from model observations. */
   sourceChange?: { path: string; before: string | null; after: string };
   toolCallId: string;
@@ -205,7 +219,7 @@ export interface AgentPlan {
 /** Full agent execution trace, persisted on the assistant message. */
 export interface AgentTrace {
   usage?: TokenUsage;
-  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number };
+  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number; localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number };
   /** Model-facing replacement transcript; execution evidence remains in steps. */
   replacementHistory?: ChatMessage[];
   /** UI steering messages already included in the persisted model transcript. */

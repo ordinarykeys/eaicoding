@@ -1,4 +1,5 @@
 import { webTools } from "./web-tools";
+import { toolOutputTools } from "./tool-output-tools";
 import { checkToolPaths, checkScopedPaths, grantSelectedPath } from './extensions';
 import { validateToolArguments } from './tool-schema';
 import { invoke } from "@tauri-apps/api/core";
@@ -245,6 +246,9 @@ interface EasyLanguageEnvScanResult extends EasyLanguageEnvScan {}
 
 export interface ToolExecContext {
   scopeId?: string;
+  /** Set by the runner; model arguments never select an archive scope. */
+  toolOutputScope?: string;
+  toolOutputMaxChars?: number;
   extensionTools?: Record<string, RegisteredTool>;
   workspaceRoot?: string;
   /** Dependencies discovered from module evidence during this run. */
@@ -4428,6 +4432,7 @@ const pickSavePath: RegisteredTool = {
 
 export const TOOL_REGISTRY: Record<string, RegisteredTool> = {
   ...Object.fromEntries(webTools.map(tool => [tool.definition.name, tool])),
+  ...Object.fromEntries(toolOutputTools.map(tool => [tool.definition.name, tool])),
   [listWorkspaceFiles.definition.name]: listWorkspaceFiles,
   [scanEasyLanguageEnv.definition.name]: scanEasyLanguageEnv,
   [searchJingyiModule.definition.name]: searchJingyiModule,
@@ -4463,7 +4468,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = Object.values(TOOL_REGISTRY).m
 /** Public entrypoint used by the agent runner. Always returns a ToolResult,
  *  even for invalid tool names — this lets the model see the failure on the
  *  next turn and recover (instead of crashing the whole run). */
-const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "parse_efile", "export_efile_to_ecode", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
+const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "read_tool_output", "search_tool_outputs", "parse_efile", "export_efile_to_ecode", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
 export const isReadOnlyTool = (name: string, extensions?: Record<string, RegisteredTool>) => extensions?.[name]?.readOnly ?? READ_ONLY_TOOLS.has(name);
 
 const TOOL_EXEC_TIMEOUT_MS = 420_000;

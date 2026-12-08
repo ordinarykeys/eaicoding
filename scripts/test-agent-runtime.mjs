@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 
 const root = process.cwd();
-const temp = await mkdtemp(path.join(tmpdir(), 'eaicoding-runtime-'));
+await mkdir(path.join(root, '.tmp'), { recursive: true });
+const temp = await mkdtemp(path.join(root, '.tmp/eaicoding-runtime-'));
 globalThis.window = globalThis;
 globalThis.fixtureIdb = new Map();
 globalThis.localStorage = { getItem: () => null, removeItem: () => {} };
@@ -27,12 +27,15 @@ const traceOf = steps => ({ goal: '优化工程', steps, finalAnswer: '', outcom
 const code = '.版本 2\n.程序集 程序集1\n.子程序 _启动子程序, 整数型\n返回 (0)';
 try {
   await build({
-    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
+    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
     outfile: path.join(temp, 'runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
     external: ['@huggingface/transformers', 'onnxruntime-node'],
     plugins: [{ name: 'inspect-runner-policies', setup(b) {
       b.onResolve({ filter: /^idb-keyval$/ }, () => ({ path: 'idb-fixture', namespace: 'fixture' }));
-      b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const get = async key => globalThis.fixtureIdb.get(key); export const set = async (key,value) => { globalThis.fixtureIdb.set(key,value); }; export const del = async key => { globalThis.fixtureIdb.delete(key); };', loader: 'js' }));
+      b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
+        contents: "import { createToolOutputIdbFixture } from " + JSON.stringify(path.join(root, "scripts/helpers/tool-output-idb-fixture.mjs")) + "; const fixture = createToolOutputIdbFixture(globalThis.fixtureIdb); globalThis.toolOutputIdbFixture = fixture; export const { createStore, get, del, keys, delMany, update } = fixture; export const set = async (key, value) => { if (globalThis.failCompactedSnapshot && String(key).startsWith('eaicoding-agent-execution:') && JSON.parse(value).conversation.some(message => message.toolOutputCompacted)) { globalThis.failCompactedSnapshot = false; throw new Error('fixture compacted checkpoint commit failed'); } return fixture.set(key, value); };",
+        loader: 'js', resolveDir: root,
+      }));
       b.onLoad({ filter: /[\\/]agent[\\/]runner\.ts$/ }, async ({ path: file }) => ({
         contents: (await readFile(file, 'utf8')) + '\nexport { toolResultToMessage, shapeHistoryForLLM, makeAgentWorkflowState, evaluateContinueAfterFinalAnswer, shouldPrimeJingyiKnowledge, collectSuccessfulReadFilePaths, isSocialTurn, shouldRequireJingyiEvidence };',
         loader: 'ts', resolveDir: path.dirname(file),
@@ -471,7 +474,9 @@ try {
   clearMocks();
   const persisted = JSON.parse(JSON.stringify(thinkingTrace));
   const oldThinkingMessage = { id: 'old-thinking', role: 'assistant', content: persisted.finalAnswer, reasoningContent: '', agentTrace: persisted };
-  const recovered = api.shapeHistoryForLLM([oldThinkingMessage, { id: 'new-1', role: 'assistant', content: '后续答复一' }, { id: 'new-2', role: 'assistant', content: '后续答复二' }])[0];
+  const recoveredHistory = api.shapeHistoryForLLM([oldThinkingMessage, { id: 'new-1', role: 'assistant', content: '后续答复一' }, { id: 'new-2', role: 'assistant', content: '后续答复二' }]);
+  const recovered = recoveredHistory.find(message => message.role === 'assistant' && message.content === persisted.finalAnswer);
+  assert.equal(recoveredHistory.filter(message => message.role === 'assistant' && message.toolCalls?.length).length, 2, 'archived history restores both signed native tool rounds');
   assert.equal(recovered.reasoningContent, '思考 3：依据工具结果继续。', 'older summarized replies recover durable reasoning from saved trace');
   assert.deepEqual(recovered.providerMessage, persisted.steps.at(-1).providerMessage);
   console.log('PASS official thinking: automatic module evidence, two native tool rounds, compilation and persisted older-history recovery');
@@ -662,6 +667,109 @@ try {
   assert.equal(JSON.stringify(compactionHistory), rawHistory);
   clearMocks();
   console.log('PASS actual runner compaction, summary usage, cross-turn replacement and cancellation before main inference');
+
+  const rawScope = "tool-output-runtime-fixture";
+  const rawMarker = "ORIGINAL_MIDDLE_DETAIL_MUST_BE_READ_BACK";
+  const rawText = "A".repeat(35000) + rawMarker + "B".repeat(35000);
+  let archiveRounds = 0, mutationRuns = 0;
+  let archivedReference;
+  const originalReadFileTool = api.TOOL_REGISTRY.read_file;
+  api.TOOL_REGISTRY.read_file = { readOnly: true, definition: { name: "read_file", description: "fixture", parameters: { type: "object", properties: {} } }, executor: async () => { mutationRuns++; return { success: true, stdout: rawText }; } };
+  mockIPC((cmd, args) => {
+    if (cmd !== "llm_proxy_stream") throw new Error(cmd);
+    const body = args.request.body; archiveRounds++;
+    assert(!isSummary(body), "a bounded tool result should not need a model summary");
+    assert(body.tools.some(tool => tool.function?.name === "read_tool_output"), "read-only mode exposes raw output recovery");
+    if (archiveRounds === 1) return response(JSON.stringify({ tool_calls: [{ id: "archive-long", name: "read_file", arguments: {} }] }));
+    if (archiveRounds === 2) {
+      const observation = JSON.parse(body.messages.findLast(message => message.role === "tool").content);
+      archivedReference = observation.output_ref; assert(archivedReference?.ref);
+      assert(!JSON.stringify(observation).includes(rawMarker), "the bounded prompt omits the middle but keeps its reference");
+      const record = [...globalThis.fixtureIdb.values()].find(value => value?.reference?.ref === archivedReference.ref);
+      const lines = record.body.split("\n"); const line = lines.findIndex(text => text.includes(rawMarker));
+      const offset = lines[line].indexOf(rawMarker);
+      return response(JSON.stringify({ tool_calls: [{ id: "archive-read", name: "read_tool_output", arguments: { ref: archivedReference.ref, line: line + 1, offset, maxChars: rawMarker.length } }] }));
+    }
+    assert(JSON.stringify(body.messages.findLast(message => message.role === "tool")).includes(rawMarker), "actual runner read_tool_output recovers the omitted middle");
+    return response("只读结果核对完成。");
+  }, { shouldMockEvents: true });
+  const archiveRun = await api.startAgentRun({ config: compactionConfig, mode: "read-only", userInput: "Inspect the diagnostic fixture using the available tool.", history: [], sessionId: rawScope }).promise;
+  assert.equal(archiveRun.outcome, "answer", archiveRun.finalAnswer); assert.equal(mutationRuns, 1); assert.equal(archiveRounds, 3);
+  assert(archiveRun.replacementHistory.some(message => message.toolOutputRef?.ref === archivedReference.ref));
+  const rawShaped = api.shapeHistoryForLLM([{ id: "raw-ui", role: "assistant", content: archiveRun.finalAnswer, timestamp: 1, agentTrace: archiveRun }]);
+  assert(rawShaped.some(message => message.toolOutputRef?.ref === archivedReference.ref));
+  assert.equal((await api.readToolOutput("other-session", archivedReference.ref)).status, "missing");
+  clearMocks();
+  let continuedRounds = 0;
+  mockIPC((cmd, args) => {
+    if (cmd !== "llm_proxy_stream") throw new Error(cmd);
+    continuedRounds++;
+    if (continuedRounds === 1) return response(JSON.stringify({ tool_calls: [{ id: "read-next-turn", name: "search_tool_outputs", arguments: { query: rawMarker, maxScanChars: 200000 } }] }));
+    assert(JSON.stringify(args.request.body.messages.findLast(message => message.role === "tool")).includes(rawMarker));
+    return response("已从原执行记录找到细节。");
+  }, { shouldMockEvents: true });
+  const archiveNext = await api.startAgentRun({ config: compactionConfig, mode: "read-only", userInput: "Find the original middle detail again.", history: [{ id: "raw-ui", role: "assistant", content: archiveRun.finalAnswer, timestamp: 1, agentTrace: archiveRun }], sessionId: rawScope }).promise;
+  assert.equal(archiveNext.outcome, "answer", archiveNext.finalAnswer); assert.equal(mutationRuns, 1);
+  clearMocks(); api.TOOL_REGISTRY.read_file = originalReadFileTool;
+  await api.clearToolOutputs(rawScope);
+  console.log("PASS actual runner archives before truncation, read-only recovery of omitted middle, cross-turn search and session isolation");
+
+
+  const pageScope = "tool-output-page-budget";
+  const pageRef = await api.archiveToolOutput(pageScope, "page-run", { toolCallId: "page-result", toolName: "read_file", ok: true, durationMs: 1, content: { rows: Array.from({ length: 100 }, (_, index) => "PAGE_MATCH_" + index + " ".repeat(30)) } });
+  const pageContext = { sessionId: pageScope, toolOutputScope: pageScope, toolOutputMaxChars: 2400, allowDialog: false, readOnly: true };
+  const pageResult = await api.executeTool("read_tool_output", "page-read", { ref: pageRef.ref, maxLines: 200, maxChars: 6400 }, pageContext);
+  assert.equal(pageResult.ok, true); assert(JSON.stringify(pageResult.content).length <= pageContext.toolOutputMaxChars);
+  const pageMessage = JSON.parse(api.toolResultToMessage(pageResult, compactionConfig).content);
+  assert.deepEqual(pageMessage.content, pageResult.content, "whole read page and nextCursor must survive model conversion");
+  assert(pageResult.content.nextCursor);
+  let pageCursor; const allPageMatches = [];
+  for (let page = 0; page < 50; page++) {
+    const result = await api.executeTool("search_tool_outputs", "page-search-" + page, { query: "PAGE_MATCH_", maxResults: 33, maxChars: 6400, ...(pageCursor ? { cursor: pageCursor } : {}) }, pageContext);
+    assert.equal(result.ok, true, result.error); assert(JSON.stringify(result.content).length <= pageContext.toolOutputMaxChars);
+    assert.deepEqual(JSON.parse(api.toolResultToMessage(result, compactionConfig).content).content, result.content, "search cursor cannot skip matches removed by generic truncation");
+    allPageMatches.push(...result.content.matches); pageCursor = result.content.nextCursor; if (!pageCursor) break;
+  }
+  assert.equal(allPageMatches.length, 100);
+  assert.equal(new Set(allPageMatches.map(match => match.line + ":" + match.offset)).size, 100);
+  await api.clearToolOutputs(pageScope);
+  console.log("PASS model-facing read/search budgets retain whole pages and cursors without losing any match");
+
+  const failedArchiveScope = "failed-tool-output-fixture";
+  const healthyFileTool = api.TOOL_REGISTRY.read_file;
+  api.TOOL_REGISTRY.read_file = { readOnly: true, definition: { name: "read_file", description: "fixture", parameters: { type: "object", properties: {} } }, executor: async () => { globalThis.toolOutputIdbFixture.failNext("get"); return { success: true, stdout: rawText }; } };
+  let failedArchiveRounds = 0; const failedArchiveStatuses = [];
+  mockIPC((cmd, args) => {
+    if (cmd !== "llm_proxy_stream") throw new Error(cmd); failedArchiveRounds++;
+    if (failedArchiveRounds === 1) return response(JSON.stringify({ tool_calls: [{ id: "failed-archive-call", name: "read_file", arguments: {} }] }));
+    const observed = JSON.parse(args.request.body.messages.findLast(message => message.role === "tool").content);
+    assert.equal(observed.output_ref, undefined); assert.equal(observed.content.stdout, rawText, "failed archive must preserve all prompt bytes");
+    return response("原始诊断已保留。");
+  }, { shouldMockEvents: true });
+  const failedArchive = await api.startAgentRun({ config: { ...compactionConfig, contextWindow: 128000 }, mode: "read-only", userInput: "Inspect the tool result.", history: [], sessionId: failedArchiveScope, onStatus: status => failedArchiveStatuses.push(status) }).promise;
+  assert.equal(failedArchive.outcome, "answer", failedArchive.finalAnswer); assert(failedArchiveStatuses.some(status => status.includes("工具原文保存失败")));
+  assert.equal(failedArchive.steps[0].toolResults[0].outputArchiveFailed, true);
+  assert.equal((await api.searchToolOutputs(failedArchiveScope, rawMarker)).coverage.totalRecords, 0);
+  api.TOOL_REGISTRY.read_file = healthyFileTool; clearMocks();
+  const failedCommitScope = "failed-local-commit-fixture"; const oldToolHistory = [];
+  for (let index = 0; index < 5; index++) {
+    const id = "persist-call-" + index;
+    const result = { toolCallId: id, toolName: "read_file", ok: true, content: { success: true, stdout: "completed-read-".repeat(600) }, durationMs: 1 };
+    result.outputRef = await api.archiveToolOutput(failedCommitScope, "persist-seed", result);
+    oldToolHistory.push({ id: "persist-assistant-" + index, role: "assistant", content: "Inspect tool results.", timestamp: index, toolCalls: [{ id, name: "read_file", arguments: {} }] }, api.toolResultToMessage(result, { ...compactionConfig, contextWindow: 128000 }));
+  }
+  let prematureMainRequests = 0; globalThis.failCompactedSnapshot = true;
+  mockIPC((cmd) => { if (cmd === "llm_proxy_stream") prematureMainRequests++; throw new Error("model must not run after failed local commit"); }, { shouldMockEvents: true });
+  const failedCommit = await api.startAgentRun({ config: { ...compactionConfig, contextWindow: 128000 }, mode: "read-only", userInput: "Analyze the existing observations.", history: oldToolHistory, sessionId: failedCommitScope }).promise;
+  assert.equal(failedCommit.outcome, "error"); assert(failedCommit.finalAnswer.includes("compacted checkpoint commit failed")); assert.equal(prematureMainRequests, 0);
+  assert.equal(globalThis.failCompactedSnapshot, false, "failure must reach the candidate persist callback");
+  const repairedSnapshot = JSON.parse(globalThis.fixtureIdb.get("eaicoding-agent-execution:" + failedCommitScope));
+  assert(!repairedSnapshot.conversation.some(message => message.toolOutputCompacted));
+  for (const original of oldToolHistory.filter(message => message.role === "tool")) assert.equal(repairedSnapshot.conversation.find(message => message.id === original.id).content, original.content);
+  assert(!failedCommit.replacementHistory.some(message => message.toolOutputCompacted));
+  await api.clearToolOutputs(failedCommitScope); await api.clearToolOutputs(failedArchiveScope); globalThis.fixtureIdb.delete("eaicoding-agent-execution:" + failedCommitScope);
+  delete globalThis.failCompactedSnapshot; clearMocks();
+  console.log("PASS actual runner archive failure keeps full output; candidate checkpoint failure preserves history and blocks inference");
 } finally {
   clearMocks(); delete globalThis.window;
   await rm(temp, { recursive: true, force: true });
