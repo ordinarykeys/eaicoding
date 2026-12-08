@@ -18,10 +18,12 @@ const { chromium } = process.env.EAICODING_PLAYWRIGHT_MODULE
   ? await import(pathToFileURL(process.env.EAICODING_PLAYWRIGHT_MODULE).href)
   : await import("playwright");
 const root = process.cwd();
+const environment = Object.fromEntries(["TMP", "TEMP", "TMPDIR"].map(name => [name, process.env[name]]));
+for (const name of Object.keys(environment)) process.env[name] = path.join(root, ".tmp");
 const sourceRoot = path.join(root, "src").replaceAll("\\", "/");
 await mkdir(path.join(root, ".tmp"), { recursive: true });
 const fixture = await mkdtemp(path.join(root, ".tmp/ui-smoke-"));
-const screenshots = path.join(root, ".tmp/ui-validation");
+const screenshots = path.join(root, ".tmp/ui-validation", path.basename(fixture));
 await mkdir(screenshots, { recursive: true });
 await writeFile(
   path.join(fixture, "index.html"),
@@ -333,7 +335,21 @@ const server = createServer(async (req, res) => {
     res.end();
   }
 });
-let browser;
+let browser, page;
+async function expandProcesses(flow) {
+  const toggles = flow.locator(".dsh-process-title");
+  for (let index = 0; index < await toggles.count(); index++) {
+    const toggle = toggles.nth(index);
+    if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+  }
+}
+async function expandReasoning(flow) {
+  const toggles = flow.locator(".dsh-reasoning-toggle");
+  for (let index = 0; index < await toggles.count(); index++) {
+    const toggle = toggles.nth(index);
+    if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+  }
+}
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -343,6 +359,7 @@ try {
       ? { channel: process.env.EAICODING_BROWSER_CHANNEL }
       : {}),
   });
+  console.log("Smoke fixture: " + JSON.stringify({ url: `http://127.0.0.1:${server.address().port}/`, css: builtCss, worker: productionWorker, browser: browser.version(), screenshots }));
   const context = await browser.newContext({
     viewport: { width: 1366, height: 900 },
     permissions: ["clipboard-read", "clipboard-write"],
@@ -359,7 +376,7 @@ try {
       void window.__TAURI_INTERNALS__.invoke("plugin:opener|open_url", { url: link.href });
     });
   });
-  const page = await context.newPage();
+  page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -1790,16 +1807,12 @@ try {
       "用户在打招呼。\n\n用简短的中文回复，并说明可以继续编写易语言窗口。",
     ),
   );
-  const reasoningToggle = reply.locator(".assistant-reasoning-toggle");
+  const reasoningToggle = reply.locator(".dsh-reasoning-toggle");
   await reasoningToggle.waitFor();
-  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "upstream reasoning disclosure stays collapsed by default");
+  assert.equal(await reply.locator(".dsh-reasoning-body > *").count(), 0, "reasoning content mounts lazily inside a stable body container");
   assert.equal(
-    await reply.locator(".assistant-reasoning-body").count(),
-    0,
-    "reasoning stays lazy and collapsed by default",
-  );
-  assert.equal(
-    await reply.locator(".assistant-response").textContent(),
+    (await reply.locator(".assistant-response").allTextContents()).join(""),
     "",
     "reasoning must never paint into the answer",
   );
@@ -1809,17 +1822,18 @@ try {
     "reasoning replaces the generic waiting indicator",
   );
   await reasoningToggle.click();
-  await reply
-    .locator(".assistant-reasoning-body")
-    .getByText("用户在打招呼。", { exact: true })
-    .waitFor();
+  await reply.locator(".dsh-reasoning-body").getByText("用户在打招呼。", { exact: true }).waitFor();
+  await reasoningToggle.click();
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await reply.locator(".dsh-reasoning-body").count(), 1, "folding retains the reasoning DOM");
+  assert.equal(await reply.locator(".dsh-reasoning-body").isVisible(), false);
   await page.evaluate(() =>
     window.fixtureEmitReasoning("\n\n等待用户提供具体需求。"),
   );
-  await reply
-    .locator(".assistant-reasoning-body")
-    .getByText("等待用户提供具体需求。", { exact: true })
-    .waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("等待用户提供具体需求。"));
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "new reasoning tokens preserve a manual fold");
+  await reasoningToggle.click();
+  await reply.locator(".dsh-reasoning-body").getByText("等待用户提供具体需求。", { exact: true }).waitFor();
   await page.screenshot({
     path: path.join(screenshots, "reasoning-streaming.png"),
     animations: "disabled",
@@ -1852,7 +1866,7 @@ try {
     1,
     "opening and closing settings must not stop a live model request",
   );
-  assert.equal(await reply.locator(".agent-trace-panel").count(), 0);
+  assert.equal(await reply.locator(".agent-tool-row").count(), 0, "a greeting must not invent tool activity");
   await page.screenshot({
     path: path.join(screenshots, "greeting-streaming.png"),
     fullPage: true,
@@ -1862,16 +1876,14 @@ try {
   await reply.getByRole("button", { name: "复制回复", exact: true }).waitFor();
   assert.equal(
     await reply
-      .locator(".assistant-reasoning-body")
+      .locator(".dsh-reasoning-body")
       .getByText("用户在打招呼。", { exact: true })
       .count(),
     1,
     "settling must preserve reasoning without duplication",
   );
-  assert.equal(
-    await reply.locator('.assistant-reasoning[data-running="true"]').count(),
-    0,
-  );
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "settling folds reasoning automatically");
+  assert.equal(await reply.locator(".dsh-reasoning-body").isVisible(), false);
   const storedReasoning = await page.evaluate(() =>
     window.fixtureChat
       .getState()
@@ -1888,7 +1900,7 @@ try {
     /等待用户提供具体需求/,
   );
   assert.equal(await reply.locator(".assistant-activity").count(), 0);
-  assert.equal(await reply.locator(".agent-trace-panel").count(), 0);
+  assert.equal(await reply.locator(".agent-tool-row").count(), 0, "a greeting must not invent tool activity");
   await reply.getByRole("button", { name: "复制回复", exact: true }).click();
   assert.equal(
     await page.evaluate(() => navigator.clipboard.readText()),
@@ -2003,7 +2015,7 @@ try {
     window.fixtureQueueRequest = window.fixturePendingRequest.requestId;
     return window.fixtureEmitReasoning("VeryLongReasoningWithoutSpaces".repeat(400));
   });
-  const longReasoning = page.locator(".assistant-reasoning-toggle").last();
+  const longReasoning = page.locator(".dsh-reasoning-toggle").last();
   await longReasoning.waitFor();
   const assertChatWidth = async () => {
     const widths = await page.evaluate(() => {
@@ -2368,6 +2380,30 @@ try {
     "PASS streaming code: stable DOM and heights, pre-paint bottom alignment, small upward scroll retains reading position " +
       JSON.stringify(streamLayout),
   );
+  const scrollSession = await page.evaluate(() => window.fixtureChat.getState().activeSessionId);
+  await viewport.evaluate(element => { element.scrollTop = 100; });
+  await page.getByRole("button", { name: "回到最新", exact: true }).waitFor();
+  const switchedSession = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const sid = state.createSession("独立滚动夹具");
+    state.appendMessage(sid, { role: "assistant", content: Array.from({ length: 80 }, (_, i) => "新会话滚动段落 " + i).join("\n\n") });
+    return sid;
+  });
+  await page.waitForFunction(() => { const v = document.querySelector(".chat-message-scroll [data-radix-scroll-area-viewport]"); return v && v.scrollHeight > v.clientHeight && v.scrollHeight - v.clientHeight - v.scrollTop <= 1; });
+  assert.equal(await page.getByRole("button", { name: "回到最新", exact: true }).count(), 0, "a new session resets the previous session reading lock");
+  await page.evaluate(sid => {
+    const state = window.fixtureChat.getState();
+    const message = state.sessions.find(session => session.id === sid).messages.at(-1);
+    state.updateMessage(sid, message.id, { content: message.content + "\n\n后台会话新增内容".repeat(20) });
+  }, scrollSession);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByText("后台会话新增内容", { exact: true }).count(), 0, "background content must not paint into the active session");
+  assert(await viewport.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 1));
+  await page.evaluate(sid => window.fixtureChat.getState().setActiveSession(sid), scrollSession);
+  await page.waitForFunction(() => { const v = document.querySelector(".chat-message-scroll [data-radix-scroll-area-viewport]"); return v && v.scrollHeight - v.clientHeight - v.scrollTop <= 1; });
+  assert.equal(await page.getByText("新会话滚动段落 79", { exact: true }).count(), 0);
+  await page.evaluate(sid => window.fixtureChat.getState().deleteSession(sid), switchedSession);
+  console.log("PASS per-session scroll reset, background output isolation and resumed tail following after session switches");
   const protocolExample =
     '下面是 JSON 协议示例：\n```json\n{"thought":"这是字段示例","tool_calls":[{"name":"save_text_file"}]}\n```';
   await page.evaluate((content) => {
@@ -2383,6 +2419,141 @@ try {
     await page.locator(".source-card").last().textContent(),
     /save_text_file/,
   );
+
+  const largeHistory = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const original = state.activeSessionId;
+    const sessionId = state.createSession("长会话分页夹具");
+    for (let index = 0; index < 281; index++) state.appendMessage(sessionId, { role: "assistant", content: "HISTORY_ROW_" + index });
+    return { original, sessionId };
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".assistant-message-content").length === 140);
+  assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 0);
+  assert.equal(await page.getByText("HISTORY_ROW_141", { exact: true }).count(), 1);
+  const earlier = page.getByRole("button", { name: /^加载更早的消息/ });
+  assert.match(await earlier.textContent(), /还有 141 条/);
+  const historyGeometry = [];
+  for (const batch of [{ anchor: 141, count: 280 }, { anchor: 1, count: 281 }]) {
+    await viewport.evaluate(element => { element.scrollTop = 0; });
+    await page.getByRole("button", { name: "回到最新", exact: true }).waitFor();
+    const anchor = page.getByText("HISTORY_ROW_" + batch.anchor, { exact: true });
+    const before = await anchor.boundingBox();
+    await earlier.click();
+    await page.waitForFunction(count => document.querySelectorAll(".assistant-message-content").length === count, batch.count);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const after = await anchor.boundingBox();
+    assert(before && after && Math.abs(after.y - before.y) <= 2, "loading earlier messages preserves the existing message viewport position");
+    historyGeometry.push({ count: batch.count, beforeY: before.y, afterY: after.y });
+  }
+  assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 1, "the oldest message is reachable");
+  assert.equal(await earlier.count(), 0, "the history control disappears after all messages are loaded");
+  await page.screenshot({ path: path.join(screenshots, "dsh-history-expanded.png"), animations: "disabled" });
+  await page.evaluate(({ original }) => window.fixtureChat.getState().setActiveSession(original), largeHistory);
+  await page.evaluate(({ sessionId }) => window.fixtureChat.getState().setActiveSession(sessionId), largeHistory);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant-message-content").length === 140);
+  assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 0, "returning to the session resets its history window to 140 messages");
+  assert.match(await earlier.textContent(), /还有 141 条/);
+  await page.evaluate(({ original, sessionId }) => { const state = window.fixtureChat.getState(); state.setActiveSession(original); state.deleteSession(sessionId); }, largeHistory);
+  console.log("PASS 281-message history: 140 initial, 280/281 after prepend, stable viewport anchor, oldest content reachable and reset on session switch " + JSON.stringify(historyGeometry));
+
+  // A second browser page must reconstruct exactly the same visible steps from IndexedDB.
+  const dshFixture = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const original = state.activeSessionId;
+    const sessionId = state.createSession("DSH chronological fixture");
+    state.appendMessage(sessionId, { role: "system", content: "INTERNAL_SYSTEM_ONLY" });
+    state.appendMessage(sessionId, { role: "user", contextOrigin: "runtime", content: "用户也可能发送相同的交接正文" });
+    state.appendMessage(sessionId, { role: "tool", content: "INTERNAL_TOOL_ONLY" });
+    state.appendMessage(sessionId, { role: "user", content: "用户也可能发送相同的交接正文" });
+    const step = (index, reasoningContent, assistantText, id) => ({
+      index, reasoningContent, assistantText, startedAt: index, endedAt: index + 1, finishReason: "tool_call",
+      toolCalls: [{ id, name: "read_file", arguments: { file_path: "D:/fixture/" + id + ".txt" } }],
+      toolResults: [{ toolCallId: id, toolName: "read_file", ok: true, durationMs: 1, content: { path: "D:/fixture/" + id + ".txt", content: "fixture " + id } }],
+    });
+    window.fixtureDshStep = step;
+    window.fixtureDshTrace = { goal: "DSH order", startedAt: 1, toolCallCount: 1, outcome: "max_steps", finalAnswer: "", steps: [step(1, "DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE")] };
+    const messageId = state.appendMessage(sessionId, { role: "assistant", content: "DSH_BODY_TWO", reasoningContent: "DSH_REASON_TWO", isStreaming: true, agentTrace: window.fixtureDshTrace });
+    return { original, sessionId, messageId };
+  });
+  const chronological = page.locator(".dsh-assistant-flow").last();
+  await chronological.getByText("DSH_BODY_TWO", { exact: true }).waitFor();
+  assert.equal(await page.getByText("INTERNAL_SYSTEM_ONLY", { exact: true }).count(), 0);
+  assert.equal(await page.getByText("INTERNAL_TOOL_ONLY", { exact: true }).count(), 0);
+  assert.equal(await page.locator(".user-message-content").filter({ hasText: "用户也可能发送相同的交接正文" }).count(), 1, "runtime-origin user handoffs stay hidden while real user text remains visible");
+  async function assertChronology(flow, markers) {
+    const text = await flow.locator(".dsh-reasoning-body, .assistant-response, .agent-tool-line").evaluateAll(nodes => nodes.filter(node => !nodes.some(other => other !== node && other.contains(node))).map(node => node.textContent).join("\n"));
+    let previous = -1;
+    for (const marker of markers) {
+      assert.equal(text.split(marker).length - 1, 1, marker + " must render exactly once");
+      const position = text.indexOf(marker);
+      assert(position > previous, marker + " must follow the preceding step content");
+      previous = position;
+    }
+  }
+  await expandReasoning(chronological);
+  await assertChronology(chronological, ["DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE.txt", "DSH_REASON_TWO", "DSH_BODY_TWO"]);
+  const liveProcess = chronological.locator(".dsh-process-title").last();
+  assert.equal(await liveProcess.getAttribute("aria-expanded"), "true");
+  await liveProcess.click();
+  await page.evaluate(({ sessionId, messageId }) => {
+    window.fixtureChat.getState().updateMessage(sessionId, messageId, { reasoningContent: "DSH_REASON_TWO continued" });
+  }, dshFixture);
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("continued"));
+  assert.equal(await liveProcess.getAttribute("aria-expanded"), "false", "live updates preserve a manually collapsed process");
+  await liveProcess.click();
+  await page.evaluate(({ sessionId, messageId }) => {
+    const trace = structuredClone(window.fixtureDshTrace);
+    trace.steps.push(window.fixtureDshStep(2, "DSH_REASON_TWO continued", "DSH_BODY_TWO", "DSH_TOOL_TWO"));
+    trace.steps[1].toolResults = []; trace.toolCallCount = 2; window.fixtureDshTrace = trace;
+    window.fixtureChat.getState().updateMessage(sessionId, messageId, { content: "", reasoningContent: "", agentTrace: trace, activeToolCallId: "DSH_TOOL_TWO" });
+  }, dshFixture);
+  await chronological.locator('.agent-tool-row[data-state="running"]').waitFor();
+  await expandReasoning(chronological);
+  await assertChronology(chronological, ["DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE.txt", "DSH_REASON_TWO", "DSH_BODY_TWO", "DSH_TOOL_TWO.txt"]);
+  await page.screenshot({ path: path.join(screenshots, "dsh-chronology-live.png"), animations: "disabled" });
+  await page.evaluate(({ sessionId, messageId }) => {
+    const trace = structuredClone(window.fixtureDshTrace);
+    trace.steps[1] = window.fixtureDshStep(2, "DSH_REASON_TWO continued", "DSH_BODY_TWO", "DSH_TOOL_TWO");
+    trace.steps.push({ index: 3, reasoningContent: "DSH_REASON_FINAL", assistantText: "DSH_FINAL_ANSWER", toolCalls: [], toolResults: [], startedAt: 4, endedAt: 5, finishReason: "answer" });
+    trace.finalAnswer = "DSH_FINAL_ANSWER"; trace.outcome = "answer"; trace.endedAt = 5;
+    window.fixtureChat.getState().updateMessage(sessionId, messageId, { content: "DSH_FINAL_ANSWER", reasoningContent: "DSH_REASON_FINAL", agentTrace: trace, activeToolCallId: undefined, isStreaming: false });
+  }, dshFixture);
+  const chronologyMarkers = ["DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE.txt", "DSH_REASON_TWO", "DSH_BODY_TWO", "DSH_TOOL_TWO.txt", "DSH_REASON_FINAL", "DSH_FINAL_ANSWER"];
+  await chronological.getByText("DSH_FINAL_ANSWER", { exact: true }).waitFor();
+  assert((await chronological.locator(".dsh-process-title").evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-expanded")))).every(value => value === "false"), "all completed process groups collapse");
+  await expandProcesses(chronological);
+  await expandReasoning(chronological);
+  await assertChronology(chronological, chronologyMarkers);
+  const processCount = await chronological.locator(".dsh-process-title").count();
+  assert(processCount >= 2, "body boundaries create independent process groups");
+  await chronological.locator(".dsh-process-title").first().click();
+  assert.equal(await chronological.locator('.dsh-process-title[aria-expanded="true"]').count(), processCount - 1, "collapsing one group does not fold the others");
+  assert.equal(await chronological.locator("[data-step-process-content]").getByText("DSH_FINAL_ANSWER", { exact: true }).count(), 0);
+  assert.equal(await chronological.locator(".assistant-response").getByText("DSH_FINAL_ANSWER", { exact: true }).count(), 1);
+  await page.evaluate(() => window.fixtureFlushChat());
+  const historyPage = await context.newPage();
+  historyPage.on("pageerror", error => errors.push("history: " + error.message));
+  try {
+    await historyPage.goto(`http://127.0.0.1:${server.address().port}/`);
+    await historyPage.waitForFunction(() => Boolean(window.fixtureChat && window.fixtureAccountStore));
+    await historyPage.evaluate(sessionId => {
+      window.fixtureAccountView = { ...window.fixtureAccountView, signedIn: true, phase: "signed-in", name: "History fixture" };
+      window.fixtureAccountStore.setState({ view: window.fixtureAccountView });
+      window.fixtureChat.getState().setActiveSession(sessionId);
+    }, dshFixture.sessionId);
+    const restored = historyPage.locator(".dsh-assistant-flow").last();
+    await restored.getByText("DSH_FINAL_ANSWER", { exact: true }).waitFor();
+    await expandProcesses(restored);
+    await expandReasoning(restored);
+    await assertChronology(restored, chronologyMarkers);
+    assert.equal(await restored.locator(".agent-tool-row").count(), 2);
+    assert.equal(await historyPage.locator(".user-message-content").filter({ hasText: "用户也可能发送相同的交接正文" }).count(), 1);
+    assert.equal(await historyPage.getByText("INTERNAL_SYSTEM_ONLY", { exact: true }).count(), 0);
+    assert.equal(await historyPage.getByText("INTERNAL_TOOL_ONLY", { exact: true }).count(), 0);
+    await historyPage.screenshot({ path: path.join(screenshots, "dsh-history-reloaded.png"), animations: "disabled" });
+  } finally { await historyPage.close(); }
+  await page.evaluate(({ original }) => window.fixtureChat.getState().setActiveSession(original), dshFixture);
+  console.log("PASS DSH step reasoning/body/tool order, live-to-trace deduplication, independent folds, actual page reload and internal-handoff projection");
 
   await page.getByRole("button", { name: "新建任务", exact: true }).click();
   await page.getByRole("button", { name: "选择模型", exact: true }).click();
@@ -2446,13 +2617,11 @@ try {
       },
     });
   }, source);
-  const tracePanel = page.locator(".agent-trace-panel").last();
-  assert.equal(
-    await tracePanel.locator(".agent-step").count(),
-    0,
-    "tools stay compact until expanded",
-  );
-  await tracePanel.getByRole("button").first().click();
+  const tracePanel = page.locator(".dsh-assistant-flow").filter({ has: page.locator(".agent-tool-row") }).last();
+  assert.equal(await tracePanel.locator(".dsh-process-title").getAttribute("aria-expanded"), "false");
+  assert.equal(await tracePanel.locator(".agent-tool-row:visible").count(), 0, "tools stay compact until expanded");
+  assert.equal(await tracePanel.locator(".agent-tool-row").count(), 1, "folding retains tool DOM");
+  await tracePanel.locator(".dsh-process-title").click();
   assert.match(
     await tracePanel.locator(".agent-tool-line").textContent(),
     /查询精易模块.*窗口 按钮 事件/,
@@ -2460,7 +2629,10 @@ try {
   assert.equal(await tracePanel.locator(".agent-tool-details").count(), 0);
   await tracePanel.locator(".agent-tool-toggle").click();
   assert.equal(await tracePanel.locator(".agent-tool-details").count(), 1);
-  await tracePanel.getByRole("button").first().click();
+  const retainedTool = await tracePanel.locator(".agent-tool-row").elementHandle();
+  await tracePanel.locator(".dsh-process-title").click();
+  assert.equal(await tracePanel.locator(".agent-tool-row").evaluate((node, original) => node === original, retainedTool), true, "folding preserves expanded tool state and DOM");
+  assert.equal(await tracePanel.locator(".agent-tool-details").isVisible(), false);
   console.log(
     "PASS native JSON examples stay intact and compact tool activity expands to readable arguments and details",
   );
@@ -2583,10 +2755,10 @@ try {
       .sessions.find((s) => s.id === state.activeSessionId)
       .messages.at(-1).id;
   });
-  const executionPanel = page.locator(".agent-trace-panel").last();
+  const executionPanel = page.locator(".dsh-assistant-flow").filter({ has: page.locator(".agent-tool-row") }).last();
   assert.equal(
     await executionPanel
-      .locator(".agent-process-toggle")
+      .locator(".dsh-process-title")
       .getAttribute("aria-expanded"),
     "true",
   );
@@ -2890,13 +3062,7 @@ try {
       activeToolCallId: undefined,
     });
   });
-  assert.equal(
-    await executionPanel
-      .locator(".agent-process-toggle")
-      .getAttribute("aria-expanded"),
-    "false",
-    "settled process collapses",
-  );
+  assert.deepEqual(await executionPanel.locator(".dsh-process-title").evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-expanded"))), ["false", "false"], "each settled process collapses");
   assert.equal(
     await page.locator(".agent-artifacts button").count(),
     2,
@@ -2907,9 +3073,9 @@ try {
     "_启动窗口.form.json",
     "finishing must not switch the selected file",
   );
-  await executionPanel.locator(".agent-process-toggle").click();
+  await expandProcesses(executionPanel);
   assert.equal(
-    await executionPanel
+    await executionPanel.locator("[data-step-process-content]")
       .getByText("窗口和事件代码已完成，编译通过。", { exact: true })
       .count(),
     0,
@@ -2969,10 +3135,11 @@ try {
       0,
     );
   }
-  assert.match(
-    await executionPanel.locator(".agent-process-summary").textContent(),
-    /7 次工具调用/,
-  );
+  assert.equal(await executionPanel.locator(".agent-tool-row").count(), 7, "all seven tool calls remain present across the independent process groups");
+  assert.equal(await executionPanel.locator(".assistant-response").getByText("窗口和事件代码已完成，编译通过。", { exact: true }).count(), 1, "later tool-only steps must not duplicate the persisted final-answer projection");
+  const editProcessTitle = await executionPanel.locator(".dsh-process-title").last().textContent();
+  assert.match(editProcessTitle, /已修改文件/, "apply_search_replace belongs to the edit process category");
+  assert.doesNotMatch(editProcessTitle, /已检索/, "editing must not be classified as a search operation");
   assert.equal(
     await executionPanel
       .locator(".agent-tool-file")
@@ -3221,16 +3388,8 @@ try {
         ?.isStreaming === false
     );
   });
-  await executionPanel
-    .locator(".agent-process-toggle")
-    .filter({ hasText: "已停止" })
-    .waitFor();
-  if (
-    (await executionPanel
-      .locator(".agent-process-toggle")
-      .getAttribute("aria-expanded")) === "false"
-  )
-    await executionPanel.locator(".agent-process-toggle").click();
+  await executionPanel.locator('.agent-tool-row[data-state="stopped"]').waitFor({ state: "attached" });
+  await expandProcesses(executionPanel);
   assert.equal(
     await executionPanel.locator('[data-state="running"]').count(),
     0,
@@ -3628,8 +3787,20 @@ try {
     "PASS Chinese fence, source copy, wrap toggle, IDE toggle, light/dark rendering and no page errors",
   );
   console.log(`Screenshots: ${screenshots}`);
+} catch (error) {
+  if (page && !page.isClosed()) {
+    await page.screenshot({ path: path.join(screenshots, "failure.png"), animations: "disabled" }).catch(() => {});
+    const layout = await page.evaluate(() => [...document.querySelectorAll(".chat-message-scroll [data-radix-scroll-area-viewport], .assistant-message-content, .dsh-assistant-flow, [data-step-process], .dsh-reasoning, .dsh-reasoning-body")].slice(-24).map(node => { const style = getComputedStyle(node); const bounds = node.getBoundingClientRect(); return { tag: node.tagName, className: node.className, hidden: node.hidden, width: bounds.width, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, scrollTop: node.scrollTop, scrollHeight: node.scrollHeight, whiteSpace: style.whiteSpace, wordBreak: style.wordBreak, overflowWrap: style.overflowWrap, minWidth: style.minWidth, maxWidth: style.maxWidth }; })).catch(() => []);
+    await writeFile(path.join(screenshots, "failure.json"), JSON.stringify({ error: String(error.stack ?? error), layout }, null, 2));
+  }
+  console.error(`Failure screenshots: ${screenshots}`);
+  throw error;
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
   await rm(fixture, { recursive: true, force: true });
+  for (const [name, value] of Object.entries(environment)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 }

@@ -15,6 +15,7 @@ import {
   memo,
   useRef,
   useEffect,
+  useLayoutEffect,
   useState,
   useCallback,
   useMemo,
@@ -22,7 +23,6 @@ import {
 } from "react";
 import {
   CircleNotch,
-  Brain,
   FileText,
   ListChecks,
   MagnifyingGlass,
@@ -45,6 +45,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { MarkdownView } from "@/components/markdown-view";
 import { CodeBlock } from "@/components/code-block";
+import { DshAssistantFlow } from "@/components/conversation/dsh-assistant-flow";
 import { DocumentPreview } from "@/components/document-preview";
 import { DocumentPreviewContext, documentLanguage, fileName, isTextPath, type PreviewDocument } from "@/components/document-preview-context";
 import { useChatStore, useActiveSession } from "@/stores/chat";
@@ -60,7 +61,6 @@ import { useTranslation } from "react-i18next";
 import { deriveSessionTitle, getSessionDisplayTitle } from "@/lib/session-title";
 import { useVirtualWindow } from "@/hooks/use-virtual-window";
 import type {
-  AgentStep,
   AgentTrace,
   AgentUserChoiceRequest,
   ChatMessage,
@@ -138,10 +138,29 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   }, [accountSignedIn]);
   const sessionTitle = session ? getSessionDisplayTitle(session) : "EAiCoding";
   const visibleMessages = useMemo(
-    () => session?.messages.filter((m) => m.role !== "tool") ?? [],
+    () => session?.messages.filter(message => message.role === "assistant" || message.role === "user" && message.contextOrigin !== "runtime") ?? [],
     [session?.messages],
   );
-  const virtualMessages = useVirtualWindow(visibleMessages, 140);
+  const [historyWindow, setHistoryWindow] = useState({ sessionId: activeSessionId, count: 140 });
+  useLayoutEffect(() => {
+    setHistoryWindow(previous => previous.sessionId === activeSessionId ? previous : { sessionId: activeSessionId, count: 140 });
+  }, [activeSessionId]);
+  const historyCount = historyWindow.sessionId === activeSessionId ? historyWindow.count : 140;
+  const virtualMessages = useVirtualWindow(visibleMessages, historyCount);
+  const historyAnchor = useRef<{ sessionId: string; top: number; height: number } | null>(null);
+  const loadEarlierMessages = () => {
+    const viewport = scrollRootRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]');
+    if (!viewport || !activeSessionId) return;
+    historyAnchor.current = { sessionId: activeSessionId, top: viewport.scrollTop, height: viewport.scrollHeight };
+    setHistoryWindow({ sessionId: activeSessionId, count: Math.min(visibleMessages.length, historyCount + 140) });
+  };
+  useLayoutEffect(() => {
+    const anchor = historyAnchor.current;
+    historyAnchor.current = null;
+    if (!anchor || anchor.sessionId !== activeSessionId) return;
+    const viewport = scrollRootRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]');
+    if (viewport) viewport.scrollTop = anchor.top + viewport.scrollHeight - anchor.height;
+  }, [activeSessionId, historyCount]);
   const lastAssistantMessageIndex = useMemo(() => {
     for (let index = visibleMessages.length - 1; index >= 0; index -= 1) {
       if (visibleMessages[index].role === "assistant") return index;
@@ -545,8 +564,8 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
               )}
 
               {virtualMessages.truncated && (
-                <div className="mx-auto max-w-sm rounded-md border border-border/60 bg-muted/35 px-3 py-1.5 text-center text-xs text-muted-foreground">
-                  已省略更早的 {virtualMessages.offset} 条消息
+                <div className="chat-history-control">
+                  <button type="button" onClick={loadEarlierMessages}>加载更早的消息<span>还有 {virtualMessages.offset} 条</span></button>
                 </div>
               )}
 
@@ -665,7 +684,7 @@ function renderTraceForBubble(trace: AgentTrace, isFinal: boolean): string {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// MessageBubble: assistant turns get a collapsible trace panel underneath.
+// MessageBubble connects the shared flow to EAiCoding actions.
 // ---------------------------------------------------------------------------
 
 const MessageBubble = memo(function MessageBubble({
@@ -679,21 +698,12 @@ const MessageBubble = memo(function MessageBubble({
   onReview: (id: string) => void;
   onResume: () => void;
 }) {
-  const { t } = useTranslation();
   const codeWorkView = useSettingsStore(s => s.codeWorkView);
   const changes = useMemo(() => turnChanges(message.agentTrace), [message.agentTrace]);
   const isUser = message.role === "user";
   const trace = message.agentTrace;
   const pendingChoice = !isUser ? trace?.pendingUserChoice : undefined;
   const displayContent = message.content;
-  // Settled reasoning is saved both on the message (replay) and the final
-  // trace step (execution history). Render that final step only once.
-  const additionalReasoning = message.reasoningContent !== trace?.steps.at(-1)?.reasoningContent
-    ? message.reasoningContent : undefined;
-  const reasoning = [
-    ...(trace?.steps.map(step => step.reasoningContent).filter(Boolean) ?? []),
-    additionalReasoning,
-  ].filter(Boolean).join("\n\n");
 
   return (
     <div
@@ -710,19 +720,17 @@ const MessageBubble = memo(function MessageBubble({
             : "assistant-message-content bg-transparent px-0 text-foreground",
         )}
       >
-        {!isUser && reasoning && <ReasoningDisclosure text={reasoning} running={Boolean(message.isStreaming && !displayContent && !message.activeToolCallId)} />}
-        {!isUser && trace && trace.toolCallCount > 0 && (
-          <AgentTracePanel trace={trace} running={Boolean(message.isStreaming)} activeToolId={message.activeToolCallId} />
-        )}
         {isUser ? (
           <p className="user-message-bubble whitespace-pre-wrap break-words px-4 py-3">{displayContent}</p>
         ) : (
-          <div className="assistant-response">
-            {displayContent && <MarkdownView content={displayContent} />}
-            {message.isStreaming && (!trace?.toolCallCount || displayContent) && (!reasoning || displayContent) && <div className="assistant-activity" role="status" aria-label={displayContent ? "正在生成回复" : "正在思考"}><span className="assistant-activity-dot" />{!displayContent && "正在思考"}</div>}
-          </div>
+          <DshAssistantFlow
+            message={message}
+            renderMarkdown={text => <MarkdownView content={text} />}
+            renderTool={(call, result, running, active) => <ToolCallRow key={call.id} call={call} result={result} running={running} active={active} />}
+          />
         )}
 
+        {!isUser && trace && <AgentArtifacts trace={trace} />}
         {!message.isStreaming && displayContent && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} />}
         {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={onResume}>从执行检查点恢复</button>}
         {codeWorkView && changes.length > 0 && <button type="button" className="turn-changes-summary" onClick={() => onReview(message.id)}><Code size={14} />{changes.length} 个文件已更改<span>查看本轮改动</span></button>}
@@ -739,19 +747,6 @@ const MessageBubble = memo(function MessageBubble({
     </div>
   );
 });
-
-function ReasoningDisclosure({ text, running }: { text: string; running: boolean }) {
-  const [open, setOpen] = useState(false);
-  const summary = text.split(/\r?\n/).filter(line => line.trim()).at(-1)?.replace(/[*`#]/g, "");
-  return <div className="assistant-reasoning" data-running={running} data-expanded={open}>
-    <button type="button" className="assistant-reasoning-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-      <Brain size={15} /><span>{running ? "思考中" : "思考过程"}</span>
-      {!open && <span className="assistant-reasoning-summary">{summary}</span>}
-      <CaretRight size={12} className={open ? "is-expanded" : ""} />
-    </button>
-    {open && <div className="assistant-reasoning-body"><MarkdownView content={text} /></div>}
-  </div>;
-}
 
 function ReplyActions({ text, isUser, timestamp }: { text: string; isUser: boolean; timestamp: number }) {
   const [copied, setCopied] = useState(false);
@@ -803,69 +798,17 @@ function AgentChoicePrompt({
   );
 }
 
-// ---------------------------------------------------------------------------
-// AgentTracePanel: a compact, collapsible visualisation of all ReAct steps.
-// ---------------------------------------------------------------------------
-
-function AgentTracePanel({ trace, running, activeToolId }: { trace: AgentTrace; running: boolean; activeToolId?: string }) {
-  const [disclosure, setDisclosure] = useState<{ phase: boolean; open: boolean } | null>(null);
-  const open = disclosure?.phase === running ? disclosure.open : running;
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [running]);
-  const elapsedMs = Math.max(0, (running ? now : trace.endedAt) - trace.startedAt);
-  const steps = trace.steps.filter(step => step.toolCalls.length > 0);
-  const currentCall = activeToolId ? steps.flatMap(step => step.toolCalls).find(call => call.id === activeToolId) : null;
-  const completedItems = trace.plan?.items.filter(item => item.status === "done" || item.status === "skipped").length ?? 0;
-  const summary = currentCall ? toolLabel(currentCall.name)
-    : trace.plan?.items.length ? `${completedItems}/${trace.plan.items.length} 项计划已完成`
-      : `${trace.toolCallCount} 次工具调用`;
-  const usageSummary = trace.usage ? `${trace.usage.input.toLocaleString()} 输入 · ${trace.usage.output.toLocaleString()} 输出 Token` : '';
-  const artifacts = useMemo(() => {
-    const paths = new Set<string>();
+function AgentArtifacts({ trace }: { trace: AgentTrace }) {
+  const paths = useMemo(() => {
+    const files = new Set<string>();
     for (const step of trace.steps) for (const result of step.toolResults) {
-      const rc = extractResultContent(result.content);
-      if (result.ok && rc.success !== false && rc.outputPath && /\.(e|exe|ec)$/i.test(rc.outputPath)) paths.add(rc.outputPath);
+      const content = extractResultContent(result.content);
+      if (result.ok && content.success !== false && content.outputPath && /\.(e|exe|ec)$/i.test(content.outputPath)) files.add(content.outputPath);
     }
-    return [...paths];
+    return [...files];
   }, [trace]);
-  let previousThought = "";
-  return <>
-    <div className="agent-trace-panel" data-running={running} data-expanded={open}>
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setDisclosure({ phase: running, open: !open })}
-        className="agent-process-toggle"
-      >
-        {running ? <CircleNotch size={14} className="animate-spin" /> : <Check size={14} className={trace.outcome === "answer" ? "" : "invisible"} />}
-        <span>{running ? activeToolId ? "正在执行" : "正在思考" : outcomeLabel(trace.outcome)}</span>
-        <span className="agent-process-summary">{summary}</span>
-        {usageSummary && <span className="agent-process-summary" aria-label="累计 Token 用量">{usageSummary}</span>}
-        <span className="agent-process-duration">{formatMs(elapsedMs)}</span>
-        {open ? <CaretDown size={12} /> : <CaretRight size={12} />}
-      </button>
-      {open && (
-        <div className="agent-process-body">
-          {steps.map(step => {
-            const thought = parseThought(step.assistantText);
-            const showThought = thought && thought !== previousThought && thought !== trace.finalAnswer;
-            if (thought) previousThought = thought;
-            return <Fragment key={step.index}>
-              {showThought && <div className="agent-preamble"><MarkdownView content={thought} /></div>}
-              {step.usage && <div className="agent-next-status">本步 Token：{step.usage.input.toLocaleString()} 输入 · {step.usage.output.toLocaleString()} 输出</div>}
-              <AgentStepSummary step={step} running={running} activeToolId={activeToolId} />
-            </Fragment>;
-          })}
-          {running && !activeToolId && <div className="agent-next-status" role="status"><span className="assistant-activity-dot" />正在整理下一步…</div>}
-        </div>
-      )}
-    </div>
-    {artifacts.length > 0 && <div className="agent-artifacts">{artifacts.map(path => <button type="button" key={path} onClick={() => void openPath(path).catch(error => toast.error(`打开失败：${String(error)}`))}><FileText size={14} />{fileName(path)}<span>打开</span></button>)}</div>}
-  </>;
+  if (!paths.length) return null;
+  return <div className="agent-artifacts">{paths.map(path => <button type="button" key={path} onClick={() => void openPath(path).catch(error => toast.error(`打开失败：${String(error)}`))}><FileText size={14} />{fileName(path)}<span>打开</span></button>)}</div>;
 }
 
 // ---------------------------------------------------------------------------
@@ -920,39 +863,6 @@ function planStatusIcon(status: string) {
     default:
       return <span className="opacity-50">○</span>;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Parse thought from step's assistantText (it's JSON with a thought field)
-// ---------------------------------------------------------------------------
-
-function parseThought(text: string): string | null {
-  if (!text) return null;
-  try {
-    const trimmed = text.trim();
-    if (!trimmed.startsWith("{")) return trimmed;
-    const start = trimmed.indexOf("{");
-    if (start < 0) return null;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    for (let i = start; i < trimmed.length; i++) {
-      const c = trimmed[i];
-      if (esc) { esc = false; continue; }
-      if (c === "\\") { esc = true; continue; }
-      if (c === '"') { inStr = !inStr; continue; }
-      if (inStr) continue;
-      if (c === "{") depth++;
-      else if (c === "}") {
-        depth--;
-        if (depth === 0) {
-          const json = JSON.parse(trimmed.slice(start, i + 1));
-          return typeof json.thought === "string" ? json.thought : null;
-        }
-      }
-    }
-  } catch { /* ignore */ }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,17 +1044,6 @@ function FileActions({ filePath }: { filePath: string }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// AgentStepSummary: detailed view of a single ReAct step.
-// ---------------------------------------------------------------------------
-
-function AgentStepSummary({ step, running, activeToolId }: { step: AgentStep; running: boolean; activeToolId?: string }) {
-  return <div className="agent-step">{step.toolCalls.map(call => {
-    const result = step.toolResults.find(item => item.toolCallId === call.id) ?? null;
-    return <ToolCallRow key={call.id} call={call} result={result} running={running} active={activeToolId === call.id} />;
-  })}</div>;
-}
-
 function toolIcon(name: string) {
   if (name === "update_plan") return ListChecks;
   if (/gui/.test(name)) return Layout;
@@ -1253,37 +1152,8 @@ function extractEplPreviewItems(trace: AgentTrace | null): PreviewDocument[] {
   return [...files.values()];
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function formatMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const m = Math.floor(ms / 60_000);
-  const s = Math.floor((ms % 60_000) / 1000);
-  return `${m}m${s}s`;
-}
-
 function shortenPath(fullPath: string): string {
   const parts = fullPath.split(/[\\/]/);
   if (parts.length <= 3) return fullPath;
   return "…/" + parts.slice(-3).join("/");
-}
-
-function outcomeLabel(outcome: AgentTrace["outcome"]): string {
-  switch (outcome) {
-    case "answer":
-      return "已完成";
-    case "needs_input":
-      return "等待选择";
-    case "max_steps":
-      return "已达到上限";
-    case "aborted":
-      return "已停止";
-    case "error":
-      return "失败";
-    default:
-      return outcome;
-  }
 }
