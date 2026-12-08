@@ -23,6 +23,8 @@ export type ChatRole = "user" | "assistant" | "system" | "tool";
 export interface ChatMessage {
   id: string;
   role: ChatRole;
+  /** Distinguishes user input from runtime reminders carried in user-role messages. */
+  contextOrigin?: 'user' | 'runtime';
   content: string;
   timestamp: number;
   isStreaming?: boolean;
@@ -203,7 +205,11 @@ export interface AgentPlan {
 /** Full agent execution trace, persisted on the assistant message. */
 export interface AgentTrace {
   usage?: TokenUsage;
-  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number };
+  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number };
+  /** Model-facing replacement transcript; execution evidence remains in steps. */
+  replacementHistory?: ChatMessage[];
+  /** UI steering messages already included in the persisted model transcript. */
+  steeringMessageIds?: string[];
   goal: string;
   steps: AgentStep[];
   finalAnswer: string;

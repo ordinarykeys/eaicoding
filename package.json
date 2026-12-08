@@ -17,6 +17,7 @@
     "test:agent-retrieval": "node scripts/test-agent-retrieval.mjs",
     "test:agent-runtime": "node scripts/test-agent-runtime.mjs",
     "test:agent-extensions": "node scripts/test-agent-extensions.mjs",
+    "test:context-compaction": "node scripts/test-context-compaction.mjs",
     "test:code-highlight": "node scripts/test-code-highlight.mjs",
     "test:code-work": "node scripts/test-code-work.mjs",
     "test:ui": "node scripts/test-ui-smoke.mjs",

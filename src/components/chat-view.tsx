@@ -406,8 +406,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     const sid = items[0].sessionId;
     const run = runs.current.get(sid);
     const correction = items.map(item => messageWithFiles(item.text, item.files)).join("\n\n");
-    if (run?.cancelled || !run?.handle?.steer(correction)) { toast.error("当前暂时无法插话，请稍后重试"); return false; }
-    appendMessage(sid, { role: "user", content: correction });
+    if (run?.cancelled || !run?.handle?.steer(correction, () => appendMessage(sid, { role: "user", contextOrigin: "user", content: correction }))) { toast.error("当前暂时无法插话，请稍后重试"); return false; }
     const ids = new Set(items.map(item => item.id));
     setPendingMessages(previous => previous.filter(item => !ids.has(item.id)));
     return true;

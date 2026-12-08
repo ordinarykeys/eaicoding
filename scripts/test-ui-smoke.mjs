@@ -928,6 +928,11 @@ try {
   await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).click();
   assert.equal(await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).inputValue(), 'low', 'default reasoning level survives reopening the provider');
   await page.setViewportSize({ width: 960, height: 600 });
+  // Repositioning runs in the resize handler and commits on a later React render.
+  await page.waitForFunction(element => {
+    const box = element.getBoundingClientRect();
+    return box.width > 0 && box.x >= 0 && box.y >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+  }, await reasoningDialog.elementHandle());
   const pickerBounds = await reasoningDialog.boundingBox();
   assert(pickerBounds.x >= 0 && pickerBounds.y >= 0 && pickerBounds.x + pickerBounds.width <= 960 && pickerBounds.y + pickerBounds.height <= 600, 'level picker stays within the narrow viewport');
   await page.screenshot({ path: path.join(screenshots, 'model-reasoning-narrow.png'), animations: 'disabled' });
