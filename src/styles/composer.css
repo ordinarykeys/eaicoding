@@ -8,11 +8,6 @@
 .harness-composer-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; padding: 2px 8px 6px; }
 .harness-composer-tools, .harness-composer-trailing { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .harness-composer-trailing { margin-left: auto; flex: none; }
-.harness-context-meter { display: grid; flex: none; place-items: center; width: 20px; height: 20px; color: var(--muted-foreground); }
-.harness-context-track { fill: none; stroke: currentColor; stroke-opacity: .2; stroke-width: 2; }
-.harness-context-arc { fill: none; stroke: currentColor; stroke-width: 2; transform: rotate(-90deg); transform-origin: 50% 50%; transition: stroke-dasharray 240ms ease; }
-.harness-context-meter[data-pressure="high"] { color: var(--dsw-static-amber-500); }
-.harness-context-meter[data-pressure="critical"] { color: var(--dsw-static-red-500); }
 .harness-composer-add { display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 50%; background: var(--secondary); color: var(--foreground); cursor: pointer; }
 .harness-model-trigger { display: flex; align-items: center; justify-content: center; gap: 4px; height: 28px; min-width: 0; max-width: min(360px, 52vw); padding: 0 4px 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--muted-foreground); font: 13px/20px var(--font-sans); cursor: pointer; }
 .harness-composer-add:hover, .harness-model-trigger:hover { background: var(--accent); }

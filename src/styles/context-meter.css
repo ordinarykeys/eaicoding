@@ -1,0 +1,189 @@
+/* Adapted from DSH ContextMeter.module.css, da0d984, MIT © 2026 DeepSeek.
+ * Portal placement follows the host ModelPicker geometry for WebView compatibility. */
+/* Context-occupancy control below the composer plus its click-open breakdown
+   panel (menu surface: elevation-prominent). */
+
+.harness-context-root {
+  display: inline-flex;
+  flex: none;
+}
+
+.harness-context-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 1px 8px;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 5px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: inherit;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.harness-context-meter[aria-expanded='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
+}
+
+@media (hover: hover) {
+  .harness-context-meter:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+.harness-context-track {
+  fill: none;
+  stroke: var(--dsw-alias-border-l3);
+  stroke-width: 2;
+}
+
+.harness-context-arc {
+  fill: none;
+  stroke: var(--dsw-alias-label-tertiary);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.harness-context-panel {
+  position: fixed;
+  z-index: 1100;
+  box-sizing: border-box;
+  width: min(264px, calc(100vw - 24px));
+  padding: 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-specific-menu);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent);
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+  cursor: default;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 56px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  /* Anchor insets stay linear because scroll compensation runs after layout;
+     a clamp would drift from a sticky trigger while the transcript grows. */
+  height: fit-content;
+  min-height: 0;
+  margin: 0;
+}
+
+.harness-context-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.harness-context-figures {
+  margin-left: auto;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary);
+}
+
+.harness-context-percent {
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.harness-context-headline {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* The headline brackets the reading, so the side a locale leaves empty must
+   drop out of the flex row rather than spend a gap. */
+.harness-context-headline:empty {
+  display: none;
+}
+
+.harness-context-bar {
+  display: flex;
+  gap: 1px;
+  margin: 10px 0 12px;
+  height: 4px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-interactive-bg-hover);
+  overflow: hidden;
+}
+
+.harness-context-segment {
+  flex: none;
+  min-width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--meter-tint, var(--dsw-alias-label-tertiary));
+}
+
+.harness-context-swatch {
+  display: inline-block;
+  margin-right: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--meter-tint);
+  vertical-align: baseline;
+}
+
+.harness-context-color-system {
+  --meter-tint: var(--dsw-alias-chart-system);
+}
+
+.harness-context-color-tools {
+  --meter-tint: var(--dsw-alias-chart-tools);
+}
+
+.harness-context-color-messages {
+  --meter-tint: var(--dsw-alias-chart-messages);
+}
+
+.harness-context-rows {
+  margin: 6px 0 0;
+}
+
+.harness-context-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+
+.harness-context-row dt {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.harness-context-row dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary);
+}
+
+.harness-context-meter { min-height: 28px; color: var(--dsw-alias-label-tertiary, var(--muted-foreground)); }
+.harness-context-meter:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.harness-context-meter[data-pressure='high'] { color: var(--dsw-static-amber-500, #a56b15); }
+.harness-context-meter[data-pressure='critical'] { color: var(--dsw-static-red-500, #cc3939); }
+.harness-context-arc { stroke: currentColor; }
+.harness-context-panel { background: var(--popover); box-shadow: var(--dsw-elevation-prominent, 0 0 0 .5px var(--border), 0 3px 16px #00000018); }
+.harness-context-color-system { --meter-tint: var(--dsw-alias-chart-system, #7592c5); }
+.harness-context-color-tools { --meter-tint: var(--dsw-alias-chart-tools, #c09a63); }
+.harness-context-color-messages { --meter-tint: var(--dsw-alias-chart-messages, #719f92); }
+.harness-context-totals { margin: 10px 0 0; padding-top: 8px; border-top: .5px solid var(--border); }
+.harness-context-note { margin: 8px 0 0; color: var(--muted-foreground); font: 12px/20px var(--font-sans); overflow-wrap: anywhere; }
+.harness-context-overflow { margin: 8px 0 0; color: var(--destructive); }
+.harness-context-tooltip { position: fixed; z-index: 1100; display: flex; flex-direction: column; box-sizing: border-box; width: max-content; max-width: calc(100vw - 24px); max-height: calc(100dvh - 56px); overflow: hidden; padding: 5px 9px; border-radius: var(--dsw-radius-sm, 5px); background: var(--dsw-alias-tooltip-bg, #202124); color: var(--dsw-alias-tooltip-label, white); font: 12px/20px var(--font-sans); font-variant-numeric: tabular-nums; white-space: pre-line; overflow-wrap: anywhere; pointer-events: none; }
+.harness-context-tooltip strong { font-weight: 400; }
+.harness-context-tooltip span { opacity: .8; }
