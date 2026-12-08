@@ -25,9 +25,8 @@ import {
   isReadOnlyTool,
   type ToolExecContext,
 } from "@/services/agent/tools";
-import {
-  summarizeTraceForHistory,
-} from "@/services/agent/memory";
+import { captureReplacementHistory, shapeHistoryForLLM } from './context-history';
+import { createContextSummarizer } from './context-compaction';
 import { saveAgentCheckpoint } from "@/services/agent/checkpoint";
 import {
   selectAgentToolTransport,
@@ -49,7 +48,7 @@ import { JINGYI_MODULE_SUMMARY } from "@/services/agent/knowledge/jingyi-module"
 import { extractLocalPathsByExtension } from "@/services/agent/tools";
 import { useSettingsStore } from "@/stores/settings";
 import { prepareExtensions, extensionRequest, type PreparedExtensions } from './extensions';
-import { compactAgentContext } from './context-budget';
+import { compactAgentContext, toolOutputTokenLimit, truncateToolMessage } from './context-budget';
 import { clearExecutionSnapshot, recoverConversation, writeExecutionSnapshot, type ExecutionSnapshot } from './execution-store';
 import { addUsage } from '@/services/llm/usage';
 import type { TokenUsage } from '@/types/llm';
@@ -99,7 +98,7 @@ export interface AgentRunOptions {
 
 export interface AgentRunHandle {
   /** Add a user correction at the next safe model/tool boundary. */
-  steer: (content: string) => boolean;
+  steer: (content: string, onAccepted?: () => string) => boolean;
   /** Resolves with the final trace once the loop terminates. */
   promise: Promise<AgentTrace>;
   /** Aborts the underlying provider stream and stops the loop ASAP. */
@@ -117,7 +116,6 @@ export interface AgentRunHandle {
 
 const LLM_IDLE_TIMEOUT_MS = 600_000;
 const LLM_MAX_DURATION_MS = 3_600_000;
-const TOOL_TEXT_PROMPT_LIMIT = 6_000;
 const LLM_MAX_RETRIES = 2;
 const LLM_OUTPUT_RECOVERY_ATTEMPTS = 2;
 const LLM_RETRY_BASE_MS = 1_000;
@@ -179,32 +177,11 @@ function makeSystemMessage(extraSystem: string | undefined, maxSteps: number): C
   };
 }
 
-/** Map a ToolResult into a `tool` role message that the LLM can read. */
-function limitTextForPrompt(text: string, maxChars = TOOL_TEXT_PROMPT_LIMIT): string {
-  if (text.length <= maxChars) return text;
-  const head = text.slice(0, Math.floor(maxChars * 0.55));
-  const tail = text.slice(-Math.floor(maxChars * 0.35));
-  return `${head}\n\n... [content trimmed for the next model turn: ${text.length - maxChars} chars omitted] ...\n\n${tail}`;
-}
-
 function compactToolContentForPrompt(content: unknown): unknown {
   if (!content || typeof content !== "object" || Array.isArray(content)) return content;
   const obj = content as Record<string, unknown>;
   const compacted: Record<string, unknown> = { ...obj };
 
-  if (typeof compacted.content === "string") {
-    // Source pages are already bounded by read_file. Keep every character and offset.
-    if (typeof obj.code_hash !== "string") compacted.content = limitTextForPrompt(compacted.content);
-  }
-  if (typeof compacted.output_excerpt === "string") {
-    compacted.output_excerpt = limitTextForPrompt(compacted.output_excerpt);
-  }
-  if (typeof compacted.stdout === "string") {
-    compacted.stdout = limitTextForPrompt(compacted.stdout, 2_000);
-  }
-  if (typeof compacted.stderr === "string") {
-    compacted.stderr = limitTextForPrompt(compacted.stderr, 3_000);
-  }
 
   // 精易检索结果里同一批条目最多重复 5 份（matches / related_implementations /
   // implementation_options / lexical / semantic）。只保留 matches 和
@@ -230,7 +207,7 @@ function compactToolContentForPrompt(content: unknown): unknown {
   return compacted;
 }
 
-function toolResultToMessage(result: ToolResult): ChatMessage {
+function toolResultToMessage(result: ToolResult, config?: LLMConfig): ChatMessage {
   const payload = {
     tool: result.toolName,
     tool_call_id: result.toolCallId,
@@ -239,7 +216,7 @@ function toolResultToMessage(result: ToolResult): ChatMessage {
     content: compactToolContentForPrompt(result.content),
     error: result.error,
   };
-  return {
+  return truncateToolMessage({
     id: `tr_${nanoid(8)}`,
     role: "tool",
     // Compact JSON: pretty-printed indentation on multi-KB tool payloads is
@@ -248,56 +225,20 @@ function toolResultToMessage(result: ToolResult): ChatMessage {
     timestamp: Date.now(),
     toolCallId: result.toolCallId,
     toolName: result.toolName,
-  };
+  }, toolOutputTokenLimit(config));
 }
 
 /** Automatic preflight tools are application observations, not model-authored
  *  assistant turns. Fabricated tool_use turns have no provider thinking state. */
-function runtimeToolResultToMessage(call: ToolCall, result: ToolResult): ChatMessage {
-  const observation = toolResultToMessage(result);
+function runtimeToolResultToMessage(call: ToolCall, result: ToolResult, config?: LLMConfig): ChatMessage {
+  const observation = toolResultToMessage(result, config);
   return {
-    id: observation.id, role: "user", timestamp: observation.timestamp,
+    id: observation.id, role: "user", contextOrigin: "runtime", timestamp: observation.timestamp,
     content: `【应用自动预检工具结果】\n${JSON.stringify({
       invocation: { name: call.name, arguments: call.arguments },
       observation: JSON.parse(observation.content),
     })}`,
   };
-}
-
-/** Strip a non-textual / non-tool history field out so we can re-send messages
- *  to the LLM. We keep role + content for normal messages, and add structured
- *  envelopes for tool messages (so e.g. OpenAI/Anthropic adapters can map
- *  them however they like). */
-function shapeHistoryForLLM(history: ChatMessage[]): ChatMessage[] {
-  const shaped: ChatMessage[] = [];
-  const recent = new Set(history.filter(m => m.role === "assistant").slice(-2).map(m => m.id));
-  for (const message of history.slice(-24)) {
-    if (message.role === "system") continue; // reset; we inject our own system
-    // Recover old saved sessions where onStep cleared the UI reasoning buffer.
-    // Only the final answer's state belongs to this aggregated assistant message.
-    const lastStep = message.agentTrace?.steps.at(-1);
-    const answerStep = lastStep?.finishReason === "answer" ? lastStep : undefined;
-    const replay = message.providerMessage ?? answerStep?.providerMessage;
-    // DeepSeek replays thinking separately from the summarized text. Whole-
-    // message replay from other adapters would undo the older-answer summary.
-    const keepReplay = !message.agentTrace || recent.has(message.id)
-      || (replay && typeof replay === "object" && "deepseekBlocks" in replay);
-    shaped.push({
-      id: message.id,
-      role: message.role,
-      content:
-        message.role === "assistant" && message.agentTrace
-          ? recent.has(message.id) ? message.content : summarizeTraceForHistory(message)
-          : message.content,
-      timestamp: message.timestamp,
-      toolCallId: message.toolCallId,
-      toolName: message.toolName,
-      toolCalls: message.toolCalls,
-      reasoningContent: message.reasoningContent || answerStep?.reasoningContent,
-      providerMessage: keepReplay ? replay : undefined,
-    });
-  }
-  return shaped;
 }
 
 function toolResultSucceeded(result: ToolResult | undefined): boolean {
@@ -575,7 +516,7 @@ export function buildSelectedImplementationEvidenceQuery(
 function makeSelectedImplementationReminder(selectedImplementation: string): ChatMessage {
   return {
     id: `selected_impl_${nanoid(8)}`,
-    role: "user",
+    role: "user", contextOrigin: "runtime",
     content:
       `【用户已选择实现方式】${selectedImplementation}\n` +
       "请基于刚刚查询到的精易模块工具证据继续回答用户原问题。不要再次要求用户选择；如果只是普通案例问答，直接输出完整 final_answer。",
@@ -1483,7 +1424,7 @@ function makeContinueReminder(
 
   return {
     id: `guard_${nanoid(8)}`,
-    role: "user",
+    role: "user", contextOrigin: "runtime",
     content:
       "【继续执行提醒】上一轮回答不是最终结果。" + hint +
       (answer ? "\n\n上一轮未完成的回答就在你上一条消息中，直接在其基础上继续，不要重复粘贴。" : ""),
@@ -1656,7 +1597,7 @@ function makeAnswerSelfCheckReminder(
 
   return {
     id: `self_check_retry_${nanoid(8)}`,
-    role: "user",
+    role: "user", contextOrigin: "runtime",
     content:
       `【需要修正：第 ${iteration} 次检查】\n` +
       `置信度：${decision.confidence}\n` +
@@ -1777,13 +1718,14 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
   const scopeId = 'run_' + nanoid();
   let extensions: PreparedExtensions | undefined;
   let snapshot: ExecutionSnapshot | undefined;
+  let activeConversation: ChatMessage[] | undefined;
   const providerRef: { current: BaseLLMProvider | null } = { current: null };
   let aborted = false;
   let finished = false;
-  const pendingSteering: string[] = [];
-  const steer = (content: string) => {
+  const pendingSteering: Array<{ content: string; id: string }> = [];
+  const steer = (content: string, onAccepted?: () => string) => {
     if (aborted || finished || !content.trim()) return false;
-    pendingSteering.push(content);
+    pendingSteering.push({ content, id: onAccepted?.() ?? nanoid() });
     return true;
   };
   const controller = new AbortController();
@@ -1889,19 +1831,18 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
     if (restricted) systemMsg.content += options.mode === "plan"
       ? "\n【当前模式：计划】此项限制优先于项目闭环要求：只读取和分析，输出目标、步骤、依赖与验收方案。不要执行修改、生成、构建或编译，不要声称已经实现。"
       : "\n【当前模式：只读】此项限制优先于项目闭环要求：只读取和分析，给出建议。禁止修改、生成、构建或编译，不要声称已修改。";
-    // 历史中的每条 agentTrace 消息已由 shapeHistoryForLLM 压缩为 summarizeTrace
-    // 摘要；此前这里还会再附加一份 makeAgentMemoryMessage（同一函数对同一批
-    // trace 的第二份摘要），纯重复注入，已移除。
+    // Restore the latest compacted history, then append only the newer UI messages.
     const conversation: ChatMessage[] = options.resumeSnapshot ? recoverConversation(options.resumeSnapshot) : [
       systemMsg,
       ...(socialTurn ? [] : shapeHistoryForLLM(options.history)),
       {
         id: `u_${nanoid(8)}`,
-        role: "user",
+        role: "user", contextOrigin: "user",
         content: options.userInput,
         timestamp: Date.now(),
       },
     ];
+    activeConversation = conversation;
 
     if (options.workspaceRoot && !socialTurn) {
       options.onStatus?.('准备工作区、Skills 与 MCP');
@@ -1929,6 +1870,12 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
     if (options.sessionId && options.workspaceRoot) snapshot = { version: 1, sessionId: options.sessionId, runId: options.resumeSnapshot?.runId ?? scopeId,
       workspaceRoot: options.workspaceRoot, goal: trace.goal, conversation, trace, updatedAt: Date.now(), state: 'running', journal: options.resumeSnapshot?.journal ?? {} };
     const checkpoint = async () => { if (snapshot) { snapshot.trace = trace; snapshot.goal = trace.goal; snapshot.conversation = conversation; await writeExecutionSnapshot(snapshot); } };
+    const summarize = createContextSummarizer(options.config, {
+      signal, onStatus: options.onStatus,
+      idleTimeoutMs: (extensions?.settings.idleTimeoutSeconds ?? LLM_IDLE_TIMEOUT_MS / 1000) * 1000,
+      onUsage: usage => { trace.usage = addUsage(trace.usage, usage); },
+      onProvider: provider => { providerRef.current = provider; },
+    });
     const executeDurableTool: typeof executeTool = async (name, id, args, ctx) => {
       const previous = snapshot?.journal[id];
       if (previous?.state === 'completed' && previous.result) {
@@ -1965,7 +1912,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         });
         toolResults.push(result);
         rememberModules(call, result);
-        conversation.push(runtimeToolResultToMessage(call, result));
+        conversation.push(runtimeToolResultToMessage(call, result, options.config));
         trace.toolCallCount += 1;
       }
 
@@ -2006,7 +1953,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         signal,
       });
       rememberModules(call, result);
-      conversation.push(runtimeToolResultToMessage(call, result));
+      conversation.push(runtimeToolResultToMessage(call, result, options.config));
       if (selectedImplementation) {
         conversation.push(makeSelectedImplementationReminder(selectedImplementation));
       }
@@ -2047,7 +1994,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         signal,
       });
       rememberModules(call, result);
-      conversation.push(runtimeToolResultToMessage(call, result));
+      conversation.push(runtimeToolResultToMessage(call, result, options.config));
       trace.toolCallCount += 1;
 
       const step: AgentStep = {
@@ -2088,7 +2035,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         break;
       }
 
-      for (const content of pendingSteering.splice(0)) {
+      for (const { content, id } of pendingSteering.splice(0)) {
         if (socialTurn) {
           socialTurn = false;
           maxSteps = options.maxSteps ?? Number.POSITIVE_INFINITY;
@@ -2096,13 +2043,16 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
           if (options.workspaceRoot) conversation[0].content += `\n当前会话工作区：${JSON.stringify(options.workspaceRoot)}`;
         }
         trace.goal += `\n用户补充：${content}`;
-        conversation.push({ id: nanoid(), role: "user", content, timestamp: Date.now() });
+        conversation.push({ id, role: "user", contextOrigin: "user", content, timestamp: Date.now() });
+        (trace.steeringMessageIds ??= []).push(id);
       }
 
       await waitWhilePaused();
       throwIfAborted(signal);
-      trace.contextBudget = compactAgentContext(conversation, options.config, socialTurn ? [] : toolDefinitions, trace);
       await checkpoint();
+      trace.contextBudget = await compactAgentContext(conversation, options.config, socialTurn ? [] : toolDefinitions, trace, { summarize, signal });
+      await checkpoint();
+      if (pendingSteering.length) { stepIndex--; continue; }
 
       options.onStatus?.(`模型推理中`);
 
@@ -2279,7 +2229,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
 
           conversation.push({
             id: `blank_${nanoid(8)}`,
-            role: "user",
+            role: "user", contextOrigin: "runtime",
             content: makeBlankResponseReminder(),
             timestamp: Date.now(),
           });
@@ -2404,7 +2354,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
           });
           conversation.push({
             id: `fmt_${nanoid(8)}`,
-            role: "user",
+            role: "user", contextOrigin: "runtime",
             content:
               "【格式提醒】你的上一轮输出不是合法 JSON。请严格按照协议输出 JSON 对象（包含 tool_calls 或 final_answer）。" +
               "如果你需要读取 .e/.ec 文件，请调用 parse_efile 工具而不是 read_file。",
@@ -2531,7 +2481,7 @@ ${selfCheck.followup}
 
           if (pendingSteering.length) {
             const skipped: ToolResult = { toolCallId: call.id, toolName: call.name, ok: false, content: { error: "用户已插话，取消尚未开始的工具调用；请先处理最新指令。" }, durationMs: 0 };
-            toolResults.push(skipped); conversation.push(toolResultToMessage(skipped));
+            toolResults.push(skipped); conversation.push(toolResultToMessage(skipped, options.config));
             continue;
           }
           // Honor a pause requested between/within steps before doing anything.
@@ -2555,7 +2505,7 @@ ${selfCheck.followup}
             if (decision.verdict === "reject") {
               const rejection = makeRejectedToolResult(call, decision.reason);
               toolResults.push(rejection);
-              conversation.push(toolResultToMessage(rejection));
+              conversation.push(toolResultToMessage(rejection, options.config));
               continue;
             }
           }
@@ -2563,7 +2513,7 @@ ${selfCheck.followup}
           // A correction can also arrive while paused or awaiting an approval.
           if (pendingSteering.length) {
             const skipped: ToolResult = { toolCallId: call.id, toolName: call.name, ok: false, content: { error: "用户已插话，取消尚未开始的工具调用；请先处理最新指令。" }, durationMs: 0 };
-            toolResults.push(skipped); conversation.push(toolResultToMessage(skipped));
+            toolResults.push(skipped); conversation.push(toolResultToMessage(skipped, options.config));
             continue;
           }
           options.onStatus?.(
@@ -2597,7 +2547,7 @@ ${selfCheck.followup}
 
           toolResults.push(result);
           rememberModules(call, result);
-      conversation.push(toolResultToMessage(result));
+      conversation.push(toolResultToMessage(result, options.config));
           trace.toolCallCount += 1;
           applyPlanUpdateFromToolResult(trace, call, result);
           publishToolProgress();
@@ -2797,6 +2747,8 @@ ${selfCheck.followup}
     trace.endedAt = Date.now();
     return trace;
   }).then(async result => {
+    finished = true;
+    if (activeConversation) captureReplacementHistory(activeConversation, result, snapshot?.journal);
     if (snapshot) {
       if (result.outcome === 'answer' || result.outcome === 'needs_input') await clearExecutionSnapshot(snapshot.sessionId);
       else { snapshot.trace = result; snapshot.state = 'interrupted'; await writeExecutionSnapshot(snapshot); }

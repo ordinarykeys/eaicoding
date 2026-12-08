@@ -10,7 +10,13 @@
 
 ## Agent 上下文、恢复与扩展
 
-自定义模型可分别填写上下文窗口和最大输出 Token；历史兼容迁移将旧自定义输出默认值提升到 32768 Token，并保留每个模型显式设置。每次请求会估算上下文、保留输出预算，防止 SDK 静默把可用输出降到极少 Token；Agent 超限前会按完整工具调用/结果组压缩较早轮次，保留最新用户指令、目标、计划和有限工具证据。文件和模型原始对话仍保存在会话记录。压缩后仍装不下系统提示、工具架构或当前输入时，会返回具体上下文错误。
+自定义模型可分别填写上下文窗口和最大输出 Token；历史兼容迁移将旧自定义输出默认值提升到 32768 Token，并保留每个模型显式设置。每次请求使用 pi-ai 的实际 usage 锚点和新增消息估算，计入系统提示与工具 Schema，并预留输出及安全空间。
+
+Agent 采用 Codex 风格的客户端模型交接摘要：历史装载不再固定截取 24 条，也不按最后 3 组淘汰；按 token 预算从近到远选择完整工具调用/结果组，并保留原文用户输入。近期 carryover 最多 64000 Token、历史用户输入最多 20000 Token，二者均受实际窗口和摘要预算约束，当前真实用户输入完整保护。自动预检、继续提醒和恢复说明标记为运行时资料，不冒充用户指令。
+
+工具结果进入模型历史前按模型窗口限长；结构化结果保持有效 JSON 和定位、错误等元数据，原始工具结果仍保存在执行轨迹中。超大历史在生成摘要前进一步降载，交接摘要限制总 token；摘要输入过大时分批更新同一份摘要。摘要请求复用当前供应商，禁用工具，具备取消和超时，usage 计入本次任务用量。
+
+压缩前保存完整执行检查点，只有完整、非空且符合预算的摘要才替换模型历史；失败或取消保留旧历史。替换后的历史随 AgentTrace.replacementHistory 保存，后续轮次从最新检查点追加新消息，避免把已淘汰的历史再次装回。该实现不依赖 OpenAI 专用的远端不透明压缩接口；模型摘要仍可能有信息损失，精确源码及构建状态须按当前文件和执行轨迹核实。
 
 Agent 检查点在 IndexedDB 持久化工作区、模型对话、执行轨迹和每个工具调用的开始/完成日志。重启或进程中断后，失败消息可选择“从执行检查点恢复”。已完成操作复用记录；恰好在副作用期间中断的调用标记为状态未知，提示先检查当前文件，不自动重放。对模型请求设置可调空闲超时（默认 600 秒，60–3600 秒）和一小时绝对上限。
 
@@ -18,7 +24,7 @@ Agent 检查点在 IndexedDB 持久化工作区、模型对话、执行轨迹和
 
 Skills 从 .agents/skills、.skills、.claude/skills 和设置目录扫描 SKILL.md；检查 YAML 元数据、重名和资源路径，只有模型需要时才读取正文/参考文件。MCP 支持本地 stdio 与 Streamable HTTP，连接后发现并验证工具 Schema，也可读取资源、获取提示；按服务器 ID 隔离动态工具，支持工具白名单和只读工具列表。HTTP 请求头和 stdio 环境变量与模型授权一样在本机加密保存。MCP 服务器按用户配置运行，并不继承文件工具的沙箱；只配置可信服务器，返回数据按不可信外部资料处理。
 
-验证：npm run test:agent-extensions 使用本地 stdio/HTTP MCP fixture 检查目录逃逸拦截、技能资源边界、命令白名单/工作目录、Schema 校验、工具授权、MCP 资源/提示与调用；npm run test:agent-runtime 覆盖会话重放、工具阶段和旧模型会话。没有使用个人凭据或真实第三方模型。
+验证：npm run test:context-compaction 使用真实预算与恢复代码、合成摘要模型，检查多次压缩的用户约束、完整调用配对、摘要硬预算、工具结果 JSON 降载、原子替换、取消/超时和跨轮恢复；npm run test:agent-extensions 使用本地 stdio/HTTP MCP fixture 检查目录逃逸拦截、技能资源边界、命令白名单/工作目录、Schema 校验、工具授权、MCP 资源/提示与调用；npm run test:agent-runtime 覆盖会话重放、工具阶段和旧模型会话。没有使用个人凭据或真实第三方模型。
 
 相关验证：`npm run test:model-providers` 检查思考参数、加密持久化、删除请求头和失效默认值；`npm run test:model-auth` 检查随包 SDK 的自定义头；`npm run test:ui` 覆盖多选、搜索、默认值回退、重开编辑器、重复头校验与窄窗口。Rust 的 `model_providers::tests` 还会向本地 HTTP fixture 发送请求，检查模型隔离、加密和原生请求头注入。测试不使用个人密钥或请求商业模型。
 
@@ -50,6 +56,7 @@ node scripts/prepare-ort.mjs
 ```powershell
 npm run build
 npm run test:agent-runtime
+npm run test:context-compaction
 npm run test:agent-extensions
 npm run test:model-providers
 npm run test:model-auth

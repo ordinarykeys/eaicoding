@@ -599,6 +599,69 @@ try {
   assert(!('source_change' in mutation.content));
   assert(!api.toolResultToMessage(mutation).content.includes('旧源码'), 'review snapshots must not inflate model observations');
   console.log('PASS safe steering, stale-tool cancellation, greeting continuation and UI-only exact mutation snapshots');
+
+  const compactionConfig = { ...config, contextWindow: 32_000, maxTokens: 2000 };
+  const compactionHistory = [
+    { id: 'initial-rule', role: 'user', content: 'Keep the existing storage format; do not repeat completed writes.', timestamp: 1 },
+    ...Array.from({ length: 70 }, (_, index) => ({ id: 'archive-' + index, role: 'assistant', content: ('ARCHIVE_' + index + ': ' + 'observed fixture state; '.repeat(120)), timestamp: index + 2 })),
+  ];
+  const rawHistory = JSON.stringify(compactionHistory);
+  const summarySentinel = 'HANDOFF_KEEP_STORAGE_AND_VERIFY_UNKNOWN_WRITES';
+  let summaryRequests = 0, mainRequests = 0;
+  let nextRequest;
+  const statuses = [];
+  const isSummary = body => JSON.stringify(body.messages[0]).includes('为正在执行的编程任务生成交接摘要');
+  mockIPC((cmd, args) => {
+    if (cmd !== 'llm_proxy_stream') throw new Error('Unexpected compaction backend: ' + cmd);
+    const body = args.request.body;
+    if (isSummary(body)) {
+      summaryRequests++;
+      assert(!body.tools?.length, 'summary request must not expose agent tools');
+      const reply = response(summarySentinel);
+      const parsed = JSON.parse(reply.text);
+      parsed.usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 };
+      return { ...reply, text: JSON.stringify(parsed) };
+    }
+    mainRequests++; nextRequest = body;
+    assert(JSON.stringify(body.messages).includes(summarySentinel), 'normal inference receives the completed handoff');
+    assert(!JSON.stringify(body.messages).includes('ARCHIVE_0:'), 'evicted history must not return to normal inference');
+    return response('Read-only architecture analysis complete.');
+  }, { shouldMockEvents: true });
+  const compactedRun = await api.startAgentRun({ config: compactionConfig, mode: 'read-only', userInput: 'Analyze the current architecture without changing files.', history: compactionHistory, sessionId: null, onStatus: value => statuses.push(value) }).promise;
+  assert.equal(compactedRun.outcome, 'answer', compactedRun.finalAnswer);
+  assert(summaryRequests > 0); assert.equal(mainRequests, 1);
+  assert(compactedRun.contextBudget.compactions > 0);
+  assert(compactedRun.replacementHistory.some(item => item.id === 'agent_compacted_memory'));
+  assert(compactedRun.usage.input >= summaryRequests * 100, 'summary usage belongs to the task total');
+  assert.equal(JSON.stringify(compactionHistory), rawHistory, 'runner cannot modify original saved UI history');
+  assert(statuses.some(status => status.includes('交接摘要')));
+  const priorSummaryRequests = summaryRequests;
+  const continuation = await api.startAgentRun({ config: compactionConfig, mode: 'read-only', userInput: 'Explain the retained design decision.', history: [...compactionHistory, { id: 'compacted-ui-answer', role: 'assistant', content: compactedRun.finalAnswer, agentTrace: compactedRun, timestamp: Date.now() }], sessionId: null }).promise;
+  assert.equal(continuation.outcome, 'answer', continuation.finalAnswer);
+  assert.equal(mainRequests, 2); assert.equal(summaryRequests, priorSummaryRequests, 'restored compacted history must fit without re-summarizing the evicted prefix');
+  assert(JSON.stringify(nextRequest.messages).includes('Explain the retained design decision.'));
+  clearMocks();
+
+  let summaryStarted;
+  const summaryReady = new Promise(resolve => { summaryStarted = resolve; });
+  let releaseLateSummary;
+  let cancelledMainRequests = 0;
+  mockIPC((cmd, args) => {
+    if (cmd === 'cancel_agent_task') return null;
+    if (cmd !== 'llm_proxy_stream') throw new Error(cmd);
+    if (!isSummary(args.request.body)) { cancelledMainRequests++; return response('This main request must not run.'); }
+    summaryStarted();
+    return new Promise(resolve => { releaseLateSummary = () => resolve(response('LATE_HANDOFF_MUST_NOT_COMMIT')); });
+  }, { shouldMockEvents: true });
+  const cancelledCompaction = api.startAgentRun({ config: compactionConfig, mode: 'read-only', userInput: 'Analyze the architecture.', history: compactionHistory, sessionId: null });
+  await summaryReady; cancelledCompaction.abort();
+  const cancelledTrace = await cancelledCompaction.promise;
+  assert.equal(cancelledTrace.outcome, 'aborted'); assert.equal(cancelledMainRequests, 0);
+  assert.equal(cancelledTrace.replacementHistory, undefined, 'cancelled summary cannot replace the original transcript');
+  releaseLateSummary(); await Promise.resolve();
+  assert.equal(JSON.stringify(compactionHistory), rawHistory);
+  clearMocks();
+  console.log('PASS actual runner compaction, summary usage, cross-turn replacement and cancellation before main inference');
 } finally {
   clearMocks(); delete globalThis.window;
   await rm(temp, { recursive: true, force: true });

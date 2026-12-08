@@ -16,24 +16,32 @@ export async function readExecutionSnapshot(sessionId: string): Promise<Executio
 }
 export const writeExecutionSnapshot = (snapshot: ExecutionSnapshot) => idbStorage.setItem(key(snapshot.sessionId), JSON.stringify({ ...snapshot, updatedAt: Date.now() }));
 export const clearExecutionSnapshot = (sessionId: string) => idbStorage.removeItem(key(sessionId));
-export function recoverConversation(snapshot: ExecutionSnapshot): ChatMessage[] {
-  const conversation = structuredClone(snapshot.conversation);
-  const results = new Set(conversation.filter(message => message.role === 'tool').map(message => message.toolCallId));
+export function repairToolResults(messages: ChatMessage[], journal: ExecutionSnapshot['journal'] = {}, unknownIfMissing = false): ChatMessage[] {
+  const conversation = structuredClone(messages);
   for (let index = 0; index < conversation.length; index++) {
     const message = conversation[index];
     if (!message.toolCalls?.length) continue;
     let end = index + 1;
     while (conversation[end]?.role === 'tool') end++;
+    const results = new Set(conversation.slice(index + 1, end).map(result => result.toolCallId));
     const missing: ChatMessage[] = [];
     for (const call of message.toolCalls) {
       if (results.has(call.id)) continue;
-      const journal = snapshot.journal[call.id];
-      const result = journal?.result;
-      missing.push({ id: 'recovered_' + call.id, role: 'tool', toolCallId: call.id, toolName: call.name, timestamp: Date.now(), content: JSON.stringify(result ?? { error: journal?.state === 'started' ? '应用中断，该调用是否生效未知。禁止直接重复副作用操作，先读取文件/检查结果再决定下一步。' : '该调用在中断前未执行，请基于当前文件状态重新决定操作。', executionUncertain: journal?.state === 'started' }) });
+      const entry = journal[call.id];
+      const matches = entry?.call?.name === call.name && JSON.stringify(entry.call.arguments) === JSON.stringify(call.arguments);
+      const result = matches && entry.state === 'completed' ? entry.result : undefined;
+      const uncertain = entry ? !result : unknownIfMissing;
+      missing.push({ id: 'recovered_' + call.id, role: 'tool', toolCallId: call.id, toolName: call.name, timestamp: Date.now(),
+        content: JSON.stringify(result ?? { error: uncertain ? '应用中断，该调用是否生效未知。禁止直接重复副作用操作，先读取文件/检查结果再决定下一步。' : '该调用在中断前未执行，请基于当前文件状态重新决定操作。', executionUncertain: uncertain }) });
     }
     conversation.splice(end, 0, ...missing);
     index = end + missing.length - 1;
   }
-  conversation.push({ id: 'recovery_note', role: 'user', content: '从持久化检查点恢复任务。已完成的工具不要重复执行；状态未知的操作先核实结果，源码与构建状态以当前文件为准。', timestamp: Date.now() });
+  return conversation;
+}
+
+export function recoverConversation(snapshot: ExecutionSnapshot): ChatMessage[] {
+  const conversation = repairToolResults(snapshot.conversation, snapshot.journal);
+  conversation.push({ id: 'recovery_note', role: 'user', contextOrigin: 'runtime', content: '从持久化检查点恢复任务。已完成的工具不要重复执行；状态未知的操作先核实结果，源码与构建状态以当前文件为准。', timestamp: Date.now() });
   return conversation;
 }
