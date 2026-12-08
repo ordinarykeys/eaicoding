@@ -266,4 +266,9 @@
 .sidebar-group-toggle {display:flex;align-items:center;gap:6px;width:100%;padding:9px 7px;background:none;border:0;text-align:left;color:var(--muted-foreground);font-size:11px;cursor:pointer}
 .sidebar-group-toggle span {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .sidebar-group-toggle small {margin-left:auto}
+.sidebar-workspace-row {display:flex;align-items:center;gap:2px}
+.sidebar-workspace-row .sidebar-group-toggle {flex:1;min-width:0;width:auto}
+.sidebar-workspace-add {display:grid;flex:none;place-items:center;width:22px;height:22px;margin-right:4px;border:0;border-radius:5px;background:none;color:var(--muted-foreground);opacity:.55;cursor:pointer}
+.sidebar-workspace-add:hover {background:var(--sidebar-accent);color:var(--sidebar-foreground);opacity:1}
+.sidebar-workspace-add:focus-visible {opacity:1;outline:2px solid var(--primary);outline-offset:1px}
 .sidebar-empty {font-size:12px;color:var(--muted-foreground);padding:12px}
