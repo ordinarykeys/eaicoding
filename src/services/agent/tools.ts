@@ -1,4 +1,6 @@
 import { webTools } from "./web-tools";
+import { checkToolPaths, checkScopedPaths, grantSelectedPath } from './extensions';
+import { validateToolArguments } from './tool-schema';
 import { invoke } from "@tauri-apps/api/core";
 import { abortError, invokeTask, throwIfAborted } from "@/services/tauri-task";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -242,6 +244,8 @@ interface EasyLanguageEnvScanResult extends EasyLanguageEnvScan {}
 // ---------------------------------------------------------------------------
 
 export interface ToolExecContext {
+  scopeId?: string;
+  extensionTools?: Record<string, RegisteredTool>;
   workspaceRoot?: string;
   /** Dependencies discovered from module evidence during this run. */
   modulePaths?: string[];
@@ -263,6 +267,7 @@ export type ToolExecutor = (
 ) => Promise<unknown>;
 
 export interface RegisteredTool {
+  readOnly?: boolean;
   definition: ToolDefinition;
   executor: ToolExecutor;
 }
@@ -4375,6 +4380,7 @@ const pickFile: RegisteredTool = {
     });
     if (!result) return { picked: null, cancelled: true };
     const path = typeof result === "string" ? result : (result as { path: string }).path;
+    await grantSelectedPath(ctx.scopeId, path, false, ctx.signal);
     return { picked: path, cancelled: false };
   },
 };
@@ -4411,6 +4417,7 @@ const pickSavePath: RegisteredTool = {
       filters: [{ name: "保存为", extensions: exts }],
     });
     if (!target) return { picked: null, cancelled: true };
+    await grantSelectedPath(ctx.scopeId, target, true, ctx.signal);
     return { picked: target, cancelled: false };
   },
 };
@@ -4457,7 +4464,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = Object.values(TOOL_REGISTRY).m
  *  even for invalid tool names — this lets the model see the failure on the
  *  next turn and recover (instead of crashing the whole run). */
 const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "parse_efile", "export_efile_to_ecode", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
-export const isReadOnlyTool = (name: string) => READ_ONLY_TOOLS.has(name);
+export const isReadOnlyTool = (name: string, extensions?: Record<string, RegisteredTool>) => extensions?.[name]?.readOnly ?? READ_ONLY_TOOLS.has(name);
 
 const TOOL_EXEC_TIMEOUT_MS = 420_000;
 
@@ -4468,7 +4475,7 @@ export async function executeTool(
   ctx: ToolExecContext,
 ): Promise<ToolResult> {
   const startedAt = Date.now();
-  if (ctx.readOnly && !isReadOnlyTool(toolName)) {
+  if (ctx.readOnly && !isReadOnlyTool(toolName, ctx.extensionTools)) {
     return { toolCallId, toolName, ok: false, content: { error: "当前为只读/计划模式，只能分析和给出建议，不能修改、生成或编译项目。" }, error: "只读模式禁止该操作", durationMs: 0 };
   }
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -4476,7 +4483,7 @@ export async function executeTool(
   const cancel = () => controller.abort();
   ctx.signal?.addEventListener("abort", cancel, { once: true });
   if (ctx.signal?.aborted) controller.abort();
-  const entry = TOOL_REGISTRY[toolName];
+  const entry = ctx.extensionTools?.[toolName] ?? TOOL_REGISTRY[toolName];
   if (!entry) {
     ctx.signal?.removeEventListener("abort", cancel);
     return {
@@ -4488,10 +4495,19 @@ export async function executeTool(
       durationMs: Date.now() - startedAt,
     };
   }
+  const baseExecutor = entry.executor;
   try {
     throwIfAborted(controller.signal);
+    validateToolArguments(entry.definition, args);
+    if (ctx.scopeId) {
+      if (toolName === 'apply_search_replace') {
+        const patch = typeof args.patch === 'string' ? parseSearchReplaceBlock(args.patch) : null;
+        const target = patch?.path ?? (typeof args.path === 'string' ? args.path : null);
+        if (target) await checkScopedPaths(ctx.scopeId, [{ path: target, write: true }], controller.signal);
+      } else await checkToolPaths(toolName, args, { ...ctx, signal: controller.signal });
+    }
     const content = await Promise.race([
-      entry.executor(args, { ...ctx, signal: controller.signal }),
+      baseExecutor(args, { ...ctx, signal: controller.signal }),
       new Promise<never>((_, reject) => {
         controller.signal.addEventListener("abort", () => reject(abortError()), { once: true });
         timeoutId = setTimeout(

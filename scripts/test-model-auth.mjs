@@ -116,13 +116,14 @@ try{
 }finally{await new Promise(r=>server.close(r));}
 const longText='长文本完整输出'.repeat(30000);
 const streaming=createServer((req,res)=>{
+  assert.equal(req.headers['x-model-fixture'], 'fixture-runtime-header');
   req.resume();res.writeHead(200,{'content-type':'text/event-stream'});
   const events=[{type:'message_start',message:{id:'fixture',type:'message',role:'assistant',model:model.id,content:[],usage:{input_tokens:1,output_tokens:0}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:longText}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:1}},{type:'message_stop'}];
   res.end(events.map(event=>'event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n').join(''));
 });
 streaming.listen(0,'127.0.0.1');await once(streaming,'listening');
 try{
-  const long=await runHost({operation:'stream',provider:'anthropic',credential:{type:'api_key',key:'fixture-key'},baseUrl:`http://127.0.0.1:${streaming.address().port}`,config:{model:model.id,maxTokens:128},context:{messages:[{role:'user',content:'hi',timestamp:1}]}},()=> '');
+  const long=await runHost({operation:'stream',provider:'anthropic',credential:{type:'api_key',key:'fixture-key'},models:[{...model,headers:{'X-Model-Fixture':'fixture-runtime-header'}}],baseUrl:`http://127.0.0.1:${streaming.address().port}`,config:{model:model.id,maxTokens:128},context:{messages:[{role:'user',content:'hi',timestamp:1}]}},()=> '');
   assert(long.rows.some(row=>row.type==='result'&&row.result.completed));
   assert.equal(long.rows.find(row=>row.type==='done').message.content.find(part=>part.type==='text').text,longText);
 }finally{await new Promise(r=>streaming.close(r));}

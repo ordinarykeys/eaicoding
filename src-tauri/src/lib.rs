@@ -1,3 +1,4 @@
+mod agent_runtime;
 mod crypto;
 mod deepseek_account;
 mod deepseek_web;
@@ -11,6 +12,7 @@ mod llm_proxy;
 mod local_files;
 mod model_providers;
 mod model_runtime;
+mod process_tree;
 mod system_tray;
 mod task_cancel;
 mod window_effects;
@@ -99,6 +101,9 @@ pub fn run() {
                 llm_proxy_request,
                 llm_proxy_stream,
                 cancel_agent_task,
+                agent_runtime::agent_runtime_settings,
+                agent_runtime::agent_runtime_save_settings,
+                agent_runtime::agent_runtime_request,
                 write_text_file,
                 apply_text_patch_for_agent,
                 read_text_file_for_agent,

@@ -10,6 +10,7 @@ import {
   Key,
   MagnifyingGlass,
   Moon,
+  PuzzlePiece,
   Sun,
   WarningCircle,
   X,
@@ -37,6 +38,7 @@ import {
   type EasyLanguageEnvScan,
 } from "@/services/easy-language-env";
 const AgentCheckpointPanel = lazy(() => import("./agent-checkpoint-panel"));
+const AgentSettings = lazy(() => import('./agent-settings'));
 const ModuleLibraryPanel = lazy(() => import("@/components/module-library-panel"));
 const AccountCenter = lazy(() => import("@/components/account-center"));
 
@@ -60,7 +62,7 @@ export function SettingsView({ section, onSectionChange }: { section: string; on
           if (returnFocus.current?.isConnected) { event.preventDefault(); returnFocus.current.focus(); }
         }}>
         <DialogPrimitive.Description className="sr-only">
-          管理 DeepSeek 官方授权账号、第三方模型与中转接口、易语言环境、模块库和界面外观。
+          管理模型、Agent 执行权限、Skills 与 MCP 扩展、易语言环境、模块库和界面外观。
         </DialogPrimitive.Description>
         <SettingsPanel section={section} onSectionChange={onSectionChange} />
       </DialogPrimitive.Content>
@@ -68,10 +70,14 @@ export function SettingsView({ section, onSectionChange }: { section: string; on
   );
 }
 
+// Skills and MCP share one settings page; keep old deep links working.
+const normalizeSection = (value: string) => (value === "skills" || value === "mcp" ? "extensions" : value);
+
 function SettingsPanel({ section, onSectionChange }: { section: string; onSectionChange: (value: string) => void }) {
   const { t } = useTranslation();
+  const active = normalizeSection(section);
   // Mount a section on its first visit; keep its draft and scroll until the modal closes.
-  const [visited, setVisited] = useState(() => new Set([section]));
+  const [visited, setVisited] = useState(() => new Set([active]));
   const selectSection = (value: string) => {
     setVisited(previous => previous.has(value) ? previous : new Set([...previous, value]));
     onSectionChange(value);
@@ -92,13 +98,15 @@ function SettingsPanel({ section, onSectionChange }: { section: string; onSectio
 
   return (
 
-      <Tabs value={section} onValueChange={selectSection} orientation="vertical" className="settings-layout">
+      <Tabs value={active} onValueChange={selectSection} orientation="vertical" className="settings-layout">
         <nav className="settings-nav" aria-label="设置分类">
           <DialogPrimitive.Title className="settings-title">{t("settings.title")}</DialogPrimitive.Title>
           <TabsList className="settings-navigation" aria-label="设置分类">
             <TabsTrigger value="account"><User size={16} />个人中心</TabsTrigger>
             <TabsTrigger value="appearance"><GearSix size={16} />通用</TabsTrigger>
             <TabsTrigger value="providers"><Key size={16} />模型</TabsTrigger>
+            <TabsTrigger value="agent"><Code size={16} />Agent</TabsTrigger>
+            <TabsTrigger value="extensions"><PuzzlePiece size={16} />扩展</TabsTrigger>
             <TabsTrigger value="environment"><Code size={16} />易语言环境</TabsTrigger>
             <TabsTrigger value="knowledge"><Books size={16} />模块库</TabsTrigger>
           </TabsList>
@@ -110,6 +118,8 @@ function SettingsPanel({ section, onSectionChange }: { section: string; onSectio
             </DialogPrimitive.Close>
           </header>
           <div className="settings-options">
+            {visited.has("agent") && <TabsContent forceMount value="agent" className="settings-pane"><Suspense fallback={<p role="status">正在打开 Agent 设置…</p>}><AgentSettings section="agent" /></Suspense></TabsContent>}
+            {visited.has("extensions") && <TabsContent forceMount value="extensions" className="settings-pane"><Suspense fallback={<p role="status">正在打开扩展设置…</p>}><AgentSettings section="extensions" initialTab={section === "mcp" ? "mcp" : "skills"} /></Suspense></TabsContent>}
             {visited.has("account") && <TabsContent forceMount value="account" className="settings-pane">
               <Suspense fallback={<p role="status">正在打开个人中心…</p>}><AccountCenter /></Suspense>
             </TabsContent>}

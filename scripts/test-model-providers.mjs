@@ -14,7 +14,7 @@ const root = process.cwd(),
 try {
   await build({
     stdin: {
-      contents: `export {createLLMProvider} from './src/services/llm/index'; export {useSettingsStore} from './src/stores/settings'; export {webTools} from './src/services/agent/web-tools'; export {createBonusNoticeController} from './src/lib/account-notices';`,
+      contents: `export {createLLMProvider} from './src/services/llm/index'; export {useSettingsStore} from './src/stores/settings'; export {webTools} from './src/services/agent/web-tools'; export {createBonusNoticeController} from './src/lib/account-notices'; export {parseRequestHeaders} from './src/lib/model-headers'; export {withReasoningLevels,resolveReasoningEffort} from './src/lib/model-reasoning';`,
       resolveDir: root,
       loader: "ts",
     },
@@ -66,6 +66,7 @@ try {
       if (cmd !== "llm_proxy_stream") return null;
       latest = args.request;
       assert.equal(latest.profileId, official ? undefined : "fixture-route");
+      if (!official) assert.equal(latest.modelId, config.model, 'transport identifies the model for native header injection');
       if (official) {
         assert.equal(latest.body.output_config.effort, "high");
         assert.equal(latest.body.thinking.type, "enabled");
@@ -421,6 +422,16 @@ try {
     assert(!truncated.complete);
   }
   mode = "text";
+  config.modelMetadata = { reasoning: true, thinkingLevelMap: { off: 'none', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, ultra: 'ultra' } };
+  for (const effort of ['low', 'ultra', 'off']) {
+    config.reasoningEffort = effort;
+    for (const protocol of ['openai-chat-completions', 'openai-responses']) {
+      assert.ifError((await run(protocol)).error);
+      assert.equal(protocol === 'openai-responses' ? latest.body.reasoning.effort : latest.body.reasoning_effort, effort === 'off' ? 'none' : effort);
+    }
+  }
+  delete config.reasoningEffort; delete config.modelMetadata;
+  console.log('PASS selected reasoning values including none and ultra reach the OpenAI wire unchanged');
   const foreign = {
     id: "foreign",
     role: "assistant",
@@ -516,6 +527,34 @@ try {
     clearMocks();
   }
   console.log("PASS native SDK provider transport isolates requests and gates tools on complete, untruncated responses");
+  const encrypted = new Map();
+  let savedProvider;
+  mockIPC(async (cmd, args) => {
+    if (cmd === 'encrypt_secret') { const token = 'fixture-encrypted-' + encrypted.size; encrypted.set(token, args.plaintext); return token; }
+    if (cmd === 'model_provider_save') { savedProvider = args.input; return null; }
+    return null;
+  });
+  const configuredModel = { id: 'header-coder', name: 'Header Coder', ownedBy: null, reasoning: true, defaultEffort: 'high',
+    thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, ultra: null },
+    headers: { 'X-Tenant': 'fixture-private-header' } };
+  const profileId = await api.useSettingsStore.getState().addProfile({ ...config, name: 'Header Fixture', custom: true, authMode: 'api-key', model: configuredModel.id, models: [configuredModel] });
+  const savedModel = savedProvider.models[0];
+  assert.equal(savedModel.headers, undefined);
+  assert.equal(JSON.parse(encrypted.get(savedModel.headersEncrypted))['X-Tenant'], 'fixture-private-header');
+  assert(!JSON.stringify(globalThis.fixtureIdb).includes('fixture-private-header'));
+  assert(!JSON.stringify([...globalThis.fixtureIdb.values()]).includes('fixture-private-header'), 'plaintext request headers stay out of IndexedDB');
+  await api.useSettingsStore.getState().selectModel(profileId, configuredModel.id);
+  assert.equal((await api.useSettingsStore.getState().resolveLLMConfig()).reasoningEffort, 'high');
+  await api.useSettingsStore.getState().updateProfile(profileId, { models: [{ ...savedModel, ...api.withReasoningLevels(savedModel, ['low']) }], reasoningEffort: 'high' });
+  assert.equal(api.useSettingsStore.getState().profiles.find(p => p.id === profileId).reasoningEffort, undefined, 'removing a supported/default level clears stale selections');
+  assert.equal((await api.useSettingsStore.getState().resolveLLMConfig()).reasoningEffort, undefined);
+  assert.equal(savedProvider.models[0].headersEncrypted, savedModel.headersEncrypted, 'unrelated model edits retain encrypted headers');
+  await api.useSettingsStore.getState().updateProfile(profileId, { models: [{ ...savedModel, headers: {} }] });
+  assert.equal(savedProvider.models[0].headersEncrypted, undefined, 'deleting all header rows clears saved headers');
+  for (const rows of [[{ name: 'X-Tenant', value: 'a' }, { name: 'x-tenant', value: 'b' }], [{ name: 'Host', value: 'example.invalid' }], [{ name: 'X-Tenant', value: String.fromCharCode(10) }]]) assert.throws(() => api.parseRequestHeaders(rows));
+  assert.deepEqual(api.parseRequestHeaders([{ name: '', value: '' }, { name: ' X-Tenant ', value: 'a' }]), { 'X-Tenant': 'a' });
+  clearMocks();
+  console.log('PASS encrypted per-model headers, clearing/preserving saved values, header validation and stale reasoning defaults');
   let published = [],
     batch = {
       accountId: "A",

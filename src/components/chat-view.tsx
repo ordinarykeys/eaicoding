@@ -51,6 +51,7 @@ import { useChatStore, useActiveSession } from "@/stores/chat";
 import { flushChatStorage, setChatPersistThrottling } from "@/stores/chat-storage";
 import { useSettingsStore } from "@/stores/settings";
 import { startAgentRun } from "@/services/agent/runner";
+import { readExecutionSnapshot, type ExecutionSnapshot } from '@/services/agent/execution-store';
 import { DesktopPet, emitPet } from "@/components/desktop-pet";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -284,6 +285,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     text: string;
     files?: string[];
     sessionId?: string;
+    resumeSnapshot?: ExecutionSnapshot;
     onAccepted?: () => void;
   }) => {
     const text = options.text.trim();
@@ -331,11 +333,11 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       appendMessage(sid, { role: "user", content: userContent });
       assistantMsgId = appendMessage(sid, { role: "assistant", content: "", isStreaming: true });
       const sessionSnapshot = useChatStore.getState().sessions.find(item => item.id === sid);
-      const runWorkspace = sessionSnapshot?.workspacePath ?? defaultWorkspace;
+      const runWorkspace = options.resumeSnapshot?.workspaceRoot ?? sessionSnapshot?.workspacePath ?? defaultWorkspace;
       if (runWorkspace && !sessionSnapshot?.workspacePath) useChatStore.getState().setWorkspace(sid, runWorkspace);
       const history = (sessionSnapshot?.messages ?? []).filter(message => message.id !== assistantMsgId).slice(0, -1);
       const handle = startAgentRun({
-        config, mode: "agent", userInput: userContent, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true,
+        config, mode: "agent", userInput: userContent, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
         onStatus: status => {
           if (run.cancelled) return;
           run.status = status.replace(/^第 \d+\/\d+ 步：/, "").replace("模型推理中", "正在思考").replace(/^执行 ([a-z_]+)/, (_match, name: string) => toolLabel(name));
@@ -479,6 +481,15 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   }, [notifyRuns]);
 
   const handleReview = useCallback((id: string) => { setReviewMessageId(id); setWorkspaceTab("review"); setPreviewVisible(true); }, []);
+  const handleResume = useCallback(async () => {
+    const sid = useChatStore.getState().activeSessionId;
+    if (!sid || runs.current.has(sid)) return;
+    try {
+      const snapshot = await readExecutionSnapshot(sid);
+      if (!snapshot) { toast.info('没有可恢复的任务检查点，请直接发送消息继续。'); return; }
+      await runAgentMessage({ text: '恢复并继续上次中断的任务。', sessionId: sid, resumeSnapshot: snapshot });
+    } catch (error) { toast.error('读取执行检查点失败：' + (error instanceof Error ? error.message : String(error))); }
+  }, [runAgentMessage]);
 
   return (
     <DocumentPreviewContext.Provider value={openPreview}>
@@ -542,7 +553,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
 
               {virtualMessages.items.map((msg, index) => (
                 <Fragment key={msg.id}>
-                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} />
+                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} />
                   {virtualMessages.offset + index === lastAssistantMessageIndex && (
                     <div className="message-enter chat-pet-row flex justify-start">
                       <DesktopPet placement="chat" />
@@ -662,10 +673,12 @@ const MessageBubble = memo(function MessageBubble({
   message,
   onChoice,
   onReview,
+  onResume,
 }: {
   message: ChatMessage;
   onChoice: (choice: string, request: AgentUserChoiceRequest) => void;
   onReview: (id: string) => void;
+  onResume: () => void;
 }) {
   const { t } = useTranslation();
   const codeWorkView = useSettingsStore(s => s.codeWorkView);
@@ -712,6 +725,7 @@ const MessageBubble = memo(function MessageBubble({
         )}
 
         {!message.isStreaming && displayContent && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} />}
+        {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={onResume}>从执行检查点恢复</button>}
         {codeWorkView && changes.length > 0 && <button type="button" className="turn-changes-summary" onClick={() => onReview(message.id)}><Code size={14} />{changes.length} 个文件已更改<span>查看本轮改动</span></button>}
 
         {pendingChoice && (
@@ -810,6 +824,7 @@ function AgentTracePanel({ trace, running, activeToolId }: { trace: AgentTrace; 
   const summary = currentCall ? toolLabel(currentCall.name)
     : trace.plan?.items.length ? `${completedItems}/${trace.plan.items.length} 项计划已完成`
       : `${trace.toolCallCount} 次工具调用`;
+  const usageSummary = trace.usage ? `${trace.usage.input.toLocaleString()} 输入 · ${trace.usage.output.toLocaleString()} 输出 Token` : '';
   const artifacts = useMemo(() => {
     const paths = new Set<string>();
     for (const step of trace.steps) for (const result of step.toolResults) {
@@ -830,6 +845,7 @@ function AgentTracePanel({ trace, running, activeToolId }: { trace: AgentTrace; 
         {running ? <CircleNotch size={14} className="animate-spin" /> : <Check size={14} className={trace.outcome === "answer" ? "" : "invisible"} />}
         <span>{running ? activeToolId ? "正在执行" : "正在思考" : outcomeLabel(trace.outcome)}</span>
         <span className="agent-process-summary">{summary}</span>
+        {usageSummary && <span className="agent-process-summary" aria-label="累计 Token 用量">{usageSummary}</span>}
         <span className="agent-process-duration">{formatMs(elapsedMs)}</span>
         {open ? <CaretDown size={12} /> : <CaretRight size={12} />}
       </button>
@@ -841,6 +857,7 @@ function AgentTracePanel({ trace, running, activeToolId }: { trace: AgentTrace; 
             if (thought) previousThought = thought;
             return <Fragment key={step.index}>
               {showThought && <div className="agent-preamble"><MarkdownView content={thought} /></div>}
+              {step.usage && <div className="agent-next-status">本步 Token：{step.usage.input.toLocaleString()} 输入 · {step.usage.output.toLocaleString()} 输出</div>}
               <AgentStepSummary step={step} running={running} activeToolId={activeToolId} />
             </Fragment>;
           })}

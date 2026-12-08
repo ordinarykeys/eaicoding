@@ -1,7 +1,7 @@
 {
   "name": "eaicoding-desktop",
   "private": true,
-  "version": "0.1.10",
+  "version": "0.1.12",
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/prepare-ort.mjs",
@@ -16,6 +16,7 @@
     "test:agent-epl": "node scripts/test-epl-diagnostics.mjs",
     "test:agent-retrieval": "node scripts/test-agent-retrieval.mjs",
     "test:agent-runtime": "node scripts/test-agent-runtime.mjs",
+    "test:agent-extensions": "node scripts/test-agent-extensions.mjs",
     "test:code-highlight": "node scripts/test-code-highlight.mjs",
     "test:code-work": "node scripts/test-code-work.mjs",
     "test:ui": "node scripts/test-ui-smoke.mjs",
@@ -31,11 +32,13 @@
     "test:native-workbench": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-native-workbench.ps1",
     "prepare:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-installer.ps1",
     "test:model-providers": "node scripts/test-model-providers.mjs",
-    "test:model-auth": "node scripts/test-model-auth.mjs"
+    "test:model-auth": "node scripts/test-model-auth.mjs",
+    "test:mcp-json": "node scripts/test-mcp-json.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.1.0",
     "@huggingface/transformers": "^4.2.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@phosphor-icons/react": "^2.1.9",
     "@radix-ui/react-dialog": "^1.1.6",
     "@radix-ui/react-scroll-area": "^1.2.3",
@@ -51,6 +54,7 @@
     "@tauri-apps/plugin-store": "^2",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "ajv": "8.20.0",
     "big.js": "^7.0.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -66,6 +70,7 @@
     "shiki": "^3.0.0",
     "sonner": "^2.0.0",
     "tailwind-merge": "^3.0.2",
+    "yaml": "2.9.1",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

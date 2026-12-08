@@ -8,6 +8,7 @@ import { setBedrockProviderModule } from '@earendil-works/pi-ai/api/bedrock-conv
 import { access } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
+import { outputBudget } from './token-budget.mjs';
 
 // Explicit static hooks are provided by the SDK for bundled desktop hosts.
 // Variable-specifier Node imports cannot resolve once folded into one file.
@@ -82,23 +83,40 @@ export async function operate(input, bridge, dependencies = {}) {
   const known = models.getModel(provider.id, config.model);
   const override = (input.models ?? []).find(m => m.id === config.model);
   if (!known && !override) throw new Error('模型不存在，请重新获取模型列表。');
-  const model = { type: 'chat', name: config.model, input: ['text'], contextWindow: 128000, maxTokens: 8192,
+  const model = { type: 'chat', name: config.model, input: ['text'], contextWindow: 128000, maxTokens: 32768,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...known, ...override, provider: provider.id, id: config.model };
   // Catalog metadata, including protocol, is native-registered at settings save.
   delete model.protocol;
   delete model.ownedBy;
+  delete model.headersEncrypted;
+  delete model.headerNames;
+  if (known?.headers || override?.headers) {
+    const headers = new Headers(known?.headers);
+    for (const [name, value] of Object.entries(override?.headers ?? {})) headers.set(name, value);
+    model.headers = Object.fromEntries(headers);
+  }
   if (!model.api) model.api = provider.getModels()[0]?.api;
   if (!model.api) throw new Error('缺少模型协议，请重新保存提供商。');
   if (input.baseUrl && input.baseUrl !== provider.baseUrl) model.baseUrl = input.baseUrl;
-  const options = { signal: bridge.signal, maxTokens: config.maxTokens, temperature: config.temperature, reasoning: config.reasoningEffort, maxRetries: 0 };
+  if (config.contextWindow !== undefined) model.contextWindow = config.contextWindow;
+  if (config.maxTokens !== undefined) model.maxTokens = config.maxTokens;
+  const budget = outputBudget(input.context, model.contextWindow, model.maxTokens);
+  let actualMaxTokens = budget.maxTokens;
+  let reasoning = config.reasoningEffort;
+  if (reasoning === 'ultra') { model.thinkingLevelMap = { ...model.thinkingLevelMap, max: 'ultra' }; reasoning = 'max'; }
+  if (reasoning === 'off') reasoning = undefined;
+  const options = { signal: bridge.signal, maxTokens: budget.maxTokens, temperature: config.temperature, reasoning, maxRetries: 0,
+    onPayload: payload => { const actual = payload.max_tokens ?? payload.max_completion_tokens ?? payload.max_output_tokens; if (typeof actual === 'number') actualMaxTokens = actual; } };
   const events = models.streamSimple(model, input.context, options);
   let done = false;
   for await (const event of events) {
+    if (event.type !== 'text_delta' && event.type !== 'thinking_delta' && event.type !== 'done' && event.type !== 'error') bridge.emit({ type: 'activity' });
     bridge.signal.throwIfAborted();
     if (event.type === 'text_delta' || event.type === 'thinking_delta') bridge.emit({ type: event.type, delta: event.delta });
     if (event.type === 'error') throw new Error(event.error.errorMessage || '模型请求失败');
     if (event.type === 'done') {
-      if (event.message.stopReason === 'length') { const e = new Error('模型输出达到 Token 上限，本轮工具未执行。'); e.code = 'output_limit'; throw e; }
+      bridge.emit({ type: 'usage', message: { usage: event.message.usage } });
+      if (event.message.stopReason === 'length') { const e = new Error(`模型输出达到 Token 上限（本轮上限 ${actualMaxTokens} Token，设置值 ${model.maxTokens}，上下文窗口 ${model.contextWindow}），本轮工具未执行。`); e.code = 'output_limit'; throw e; }
       done = true;
       bridge.emit({ type: 'done', message: event.message });
     }

@@ -10,6 +10,9 @@ import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { LLMConfig, ChatMessage, StreamCallbacks, StreamOptions } from "@/types/llm";
 import { BaseLLMProvider, LLMOutputLimitError } from "./base";
 import { providerFetch } from "./provider-fetch";
+import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { normalizeUsage } from './usage';
 
 const zeroUsage = {
   input: 0,
@@ -41,6 +44,7 @@ export class PiProvider extends BaseLLMProvider {
             : await import("@earendil-works/pi-ai/api/openai-completions");
       if (controller.signal.aborted) return;
       const metadata = config.modelMetadata ?? {};
+      const limits = resolveModelLimits({ contextWindow: config.contextWindow ?? metadata.contextWindow as number | undefined, maxTokens: config.maxTokens ?? metadata.maxTokens as number | undefined });
       const model = {
         ...metadata,
         id: config.model,
@@ -51,18 +55,27 @@ export class PiProvider extends BaseLLMProvider {
         baseUrl: config.baseUrl,
         reasoning: metadata.reasoning ?? false,
         input: ["text"],
-        contextWindow: metadata.contextWindow ?? 128000,
-        maxTokens: config.maxTokens ?? metadata.maxTokens ?? 8192,
+        contextWindow: limits.contextWindow,
+        maxTokens: limits.maxTokens,
         cost: zeroUsage.cost,
       } as unknown as Model<Api>;
+      // The SDK's neutral enum ends at max; preserve the configured wire value for ultra.
+      if (config.reasoningEffort === 'ultra') model.thinkingLevelMap = { ...model.thinkingLevelMap, max: 'ultra' };
       const context = piContext(messages, config, options);
+      const budget = outputBudget(context, limits.contextWindow, limits.maxTokens);
+      let actualMaxTokens = budget.maxTokens;
       const streamOptions: SimpleStreamOptions = {
         signal: controller.signal,
         apiKey: "native-provider-key",
-        fetch: providerFetch(config.profileId, config.protocol),
-        maxTokens: config.maxTokens,
+        fetch: providerFetch(config.profileId, config.protocol, config.model),
+        maxTokens: budget.maxTokens,
+        onPayload: payload => {
+          const body = payload as Record<string, unknown>;
+          const actual = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens;
+          if (typeof actual === 'number') actualMaxTokens = actual;
+        },
         temperature: config.temperature,
-        reasoning: config.reasoningEffort as SimpleStreamOptions["reasoning"],
+        reasoning: (config.reasoningEffort === 'off' ? undefined : config.reasoningEffort === 'ultra' ? 'max' : config.reasoningEffort) as SimpleStreamOptions['reasoning'],
         maxRetries: 0,
       };
       let text = "",
@@ -74,6 +87,7 @@ export class PiProvider extends BaseLLMProvider {
         streamOptions,
       );
       for await (const event of stream) {
+        callbacks.onActivity?.();
         if (controller.signal.aborted) return;
         if (event.type === "text_delta") {
           text += event.delta;
@@ -86,8 +100,9 @@ export class PiProvider extends BaseLLMProvider {
         if (event.type === "error")
           throw new Error(event.error.errorMessage || "模型请求失败");
         if (event.type === "done") {
+          const usage = normalizeUsage(event.message.usage); if (usage) callbacks.onUsage?.(usage);
           if (event.message.stopReason === "length")
-            throw new LLMOutputLimitError(config.maxTokens);
+            throw new LLMOutputLimitError(actualMaxTokens, limits.maxTokens, limits.contextWindow);
           for (const part of event.message.content)
             if (part.type === "toolCall")
               callbacks.onToolCall?.({

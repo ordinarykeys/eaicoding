@@ -13,6 +13,7 @@ export interface LLMConfig {
   baseUrl: string;
   model: string;
   maxTokens?: number;
+  contextWindow?: number;
   temperature?: number;
   systemPrompt?: string;
 }
@@ -51,6 +52,8 @@ export interface ChatSession {
 }
 
 export interface StreamCallbacks {
+  onUsage?: (usage: TokenUsage) => void;
+  onActivity?: () => void;
   onToken: (token: string) => void;
   /** Provider-supplied reasoning deltas, rendered separately from the answer. */
   onReasoningToken?: (token: string) => void;
@@ -163,6 +166,7 @@ export type AgentApprovalDecision =
 /** A single step inside a ReAct trace: an assistant turn that may
  *  contain tool calls plus the tool results that followed. */
 export interface AgentStep {
+  usage?: TokenUsage;
   index: number;
   /** Visible reasoning / answer tokens streamed from the assistant. */
   assistantText: string;
@@ -198,6 +202,8 @@ export interface AgentPlan {
 
 /** Full agent execution trace, persisted on the assistant message. */
 export interface AgentTrace {
+  usage?: TokenUsage;
+  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number };
   goal: string;
   steps: AgentStep[];
   finalAnswer: string;
@@ -211,3 +217,5 @@ export interface AgentTrace {
   /** Total tool-call count across all steps. */
   toolCallCount: number;
 }
+
+export interface TokenUsage { input: number; output: number; reasoning?: number; cacheRead: number; cacheWrite: number; total: number }

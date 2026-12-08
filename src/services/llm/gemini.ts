@@ -7,6 +7,10 @@ import type {
 import { BaseLLMProvider, LLMOutputLimitError, LLMError } from "./base";
 import { providerFetch } from "./provider-fetch";
 import { createSseJsonEventParser } from "./openai-shared";
+import { piContext } from './pi-provider';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { normalizeUsage } from './usage';
 
 // pi-ai google-shared wire mapping (MIT), kept local to avoid its Node auth imports.
 function usesGoogleThinkingLevel(model: { id: string }) {
@@ -56,6 +60,8 @@ export class GeminiProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
+      const budget = outputBudget(piContext(messages, this.config, options), limits.contextWindow, limits.maxTokens);
       const contents: { role: string; parts: Part[] }[] = [];
       const names = new Map(
         messages.flatMap((m) =>
@@ -92,7 +98,7 @@ export class GeminiProvider extends BaseLLMProvider {
       const body: Record<string, unknown> = {
         contents,
         generationConfig: {
-          maxOutputTokens: this.config.maxTokens,
+          maxOutputTokens: budget.maxTokens,
           temperature: this.config.temperature,
         },
       };
@@ -141,6 +147,7 @@ export class GeminiProvider extends BaseLLMProvider {
       const response = await providerFetch(
         this.config.profileId,
         this.config.protocol,
+        this.config.model,
       )(
         `${this.config.baseUrl.replace(/\/+$/, "")}/models/${encodeURIComponent(this.config.model)}:streamGenerateContent?alt=sse`,
         {
@@ -156,9 +163,12 @@ export class GeminiProvider extends BaseLLMProvider {
         reasoning = "",
         length = false,
         finished = false;
+      let latestUsage: import('@/types/llm').TokenUsage | undefined;
       const parts: Part[] = [];
       const calls: ToolCall[] = [];
       const parser = createSseJsonEventParser((json) => {
+        callbacks.onActivity?.();
+        const usage = normalizeUsage((json as { usageMetadata?: unknown }).usageMetadata); if (usage) latestUsage = usage;
         const chunk = json as {
           candidates?: {
             content?: { parts?: Part[] };
@@ -200,7 +210,8 @@ export class GeminiProvider extends BaseLLMProvider {
       }
       parser.feed(decoder.decode());
       parser.flush();
-      if (length) throw new LLMOutputLimitError(this.config.maxTokens);
+      if (latestUsage) callbacks.onUsage?.(latestUsage);
+      if (length) throw new LLMOutputLimitError(budget.maxTokens, limits.maxTokens, limits.contextWindow);
       if (!finished)
         throw new Error("模型响应在结束标记之前中断，本轮工具未执行。");
       for (const call of calls) callbacks.onToolCall?.(call);
