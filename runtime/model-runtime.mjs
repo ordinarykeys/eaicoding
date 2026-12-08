@@ -83,7 +83,7 @@ export async function operate(input, bridge, dependencies = {}) {
   const known = models.getModel(provider.id, config.model);
   const override = (input.models ?? []).find(m => m.id === config.model);
   if (!known && !override) throw new Error('模型不存在，请重新获取模型列表。');
-  const model = { type: 'chat', name: config.model, input: ['text'], contextWindow: 128000, maxTokens: 32768,
+  const model = { type: 'chat', name: config.model, input: ['text'], contextWindow: 1_000_000, maxTokens: 128_000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...known, ...override, provider: provider.id, id: config.model };
   // Catalog metadata, including protocol, is native-registered at settings save.
   delete model.protocol;

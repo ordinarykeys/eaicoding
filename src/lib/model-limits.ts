@@ -1,7 +1,7 @@
 import type { ProviderModel, ProviderProfile } from '@/stores/settings';
 
-export const DEFAULT_CONTEXT_WINDOW = 128_000;
-export const DEFAULT_CUSTOM_MAX_TOKENS = 32_768;
+export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+export const DEFAULT_CUSTOM_MAX_TOKENS = 128_000;
 
 const positiveInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;

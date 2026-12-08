@@ -27,7 +27,7 @@ const traceOf = steps => ({ goal: '优化工程', steps, finalAnswer: '', outcom
 const code = '.版本 2\n.程序集 程序集1\n.子程序 _启动子程序, 整数型\n返回 (0)';
 try {
   await build({
-    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
+    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings'; export { DEFAULT_CONTEXT_WINDOW, DEFAULT_CUSTOM_MAX_TOKENS, resolveModelLimits } from '../lib/model-limits';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
     outfile: path.join(temp, 'runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
     external: ['@huggingface/transformers', 'onnxruntime-node'],
     plugins: [{ name: 'inspect-runner-policies', setup(b) {
@@ -101,14 +101,17 @@ try {
     assert.deepEqual(migrated.modelCatalogs.old.map(model => model.id), ['deepseek-flash', 'deepseek-v4-pro']);
   }
   console.log('PASS supported model migration retains model parameters, clears old keys and fixes the official origin');
-  assert.equal(api.DEFAULT_PROVIDER_PROFILE.maxTokens, 256000);
+  assert.equal(api.DEFAULT_PROVIDER_PROFILE.maxTokens, 128000);
+  assert.equal(api.DEFAULT_CONTEXT_WINDOW, 1_000_000);
+  assert.equal(api.DEFAULT_CUSTOM_MAX_TOKENS, 128_000);
+  assert.deepEqual(api.resolveModelLimits(), { contextWindow: 1_000_000, maxTokens: 128_000 });
   const oldProfile = { id: 'default', ...api.DEFAULT_PROVIDER_PROFILE, apiKeyEncrypted: 'KEEP_KEY', maxTokens: 8192 };
   for (const [baseUrl, version, budget, expected] of [
-    ['https://api.deepseek.com', 6, 8192, 256000],
+    ['https://api.deepseek.com', 6, 8192, 128000],
     ['https://api.deepseek.com', 6, 4096, 4096],
     ['https://api.deepseek.com', 7, 8192, 8192],
     ['https://proxy.example/v1', 6, 8192, 8192],
-    ['https://api.deepseek.com', 6, undefined, 256000],
+    ['https://api.deepseek.com', 6, undefined, 128000],
   ]) {
     const migrated = migrate({ profiles: [{ ...oldProfile, baseUrl, maxTokens: budget }] }, version);
     assert.equal(migrated.profiles[0].maxTokens, expected);
@@ -123,7 +126,7 @@ try {
     mockIPC((cmd, args) => {
       if (cmd !== 'llm_proxy_stream') assert.fail('social turn reached tool backend: ' + cmd);
       requests++;
-      assert.equal(args.request.body.max_tokens, 256000);
+      assert.equal(args.request.body.max_tokens, 128000);
       assert.equal(args.request.body.tools, undefined);
       assert.equal(args.request.body.messages.length, 2, 'stale uploads or failed project turns must not hijack greetings');
       return response(answer);
@@ -770,6 +773,40 @@ try {
   await api.clearToolOutputs(failedCommitScope); await api.clearToolOutputs(failedArchiveScope); globalThis.fixtureIdb.delete("eaicoding-agent-execution:" + failedCommitScope);
   delete globalThis.failCompactedSnapshot; clearMocks();
   console.log("PASS actual runner archive failure keeps full output; candidate checkpoint failure preserves history and blocks inference");
+
+  let foldRequests = 0;
+  mockIPC((cmd, args) => {
+    if (cmd !== "llm_proxy_stream") throw new Error(cmd);
+    foldRequests++;
+    const body = args.request.body;
+    assert(body.messages.some(message => typeof message.content === "string" && message.content.includes("request-0")), "enabled folding must send the archive in the provider request");
+    assert(body.messages.some(message => typeof message.content === "string" && message.content.includes("[Archived conversation:")), "provider request must contain the quoted fold marker");
+    const assistantMessages = body.messages.filter(message => message.role === "assistant");
+    assert(assistantMessages.length <= 12, "folding must keep at most the configured recent assistant tail");
+    return response("轮次折叠回归完成。");
+  }, { shouldMockEvents: true });
+  const foldHistory = Array.from({ length: 90 }, (_, index) => [
+    { id: "fold-user-" + index, role: "user", contextOrigin: "user", content: "request-" + index, timestamp: index },
+    { id: "fold-assistant-" + index, role: "assistant", content: "analysis-" + index, timestamp: index },
+  ]).flat();
+  const foldHistoryBefore = JSON.stringify(foldHistory);
+  const foldTrace = await api.startAgentRun({ config: { ...config, contextWindow: 1_000_000, maxTokens: 128_000, foldHistoryForTurnLimit: true }, mode: "read-only", userInput: "Inspect the retained architecture.", history: foldHistory, sessionId: null }).promise;
+  assert.equal(foldTrace.outcome, "answer", foldTrace.finalAnswer); assert.equal(foldRequests, 1);
+  assert.equal(JSON.stringify(foldHistory), foldHistoryBefore, "folding only projects a provider request and never rewrites UI history");
+  assert(!foldTrace.replacementHistory || foldTrace.replacementHistory.every(message => !message.id.startsWith("__turn_fold_archive__:")), "fold archive must not be persisted in the durable transcript");
+  clearMocks();
+  let disabledFoldRequests = 0;
+  mockIPC((cmd, args) => {
+    if (cmd !== "llm_proxy_stream") throw new Error(cmd); disabledFoldRequests++;
+    const body = args.request.body;
+    assert.equal(body.messages.some(message => typeof message.content === "string" && message.content.includes("[Archived conversation:")), false);
+    assert.equal(body.messages.filter(message => message.role === "assistant").length, 90);
+    return response("默认未启用。");
+  }, { shouldMockEvents: true });
+  const disabledTrace = await api.startAgentRun({ config: { ...config, contextWindow: 1_000_000, maxTokens: 128_000 }, mode: "read-only", userInput: "Continue without folding.", history: foldHistory, sessionId: null }).promise;
+  assert.equal(disabledTrace.outcome, "answer", disabledTrace.finalAnswer); assert.equal(disabledFoldRequests, 1);
+  clearMocks();
+  console.log("PASS model-level turn folding is opt-in, request-only, and leaves durable run history unchanged");
 } finally {
   clearMocks(); delete globalThis.window;
   await rm(temp, { recursive: true, force: true });

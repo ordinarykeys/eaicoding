@@ -127,6 +127,11 @@ function count(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition
   return reuseUsage ? Math.max(estimated, estimateContextTokens(context).tokens) : estimated;
 }
 
+/** Estimate the complete wire-shaped request, including system prompt and tool schemas. */
+export function estimateAgentRequestTokens(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[] = []): number {
+  return count(messages.map(resetUsageAnchor), config, tools, true);
+}
+
 function resetUsageAnchor(message: ChatMessage): ChatMessage {
   const provider = message.providerMessage as { role?: string; usage?: Record<string, unknown> } | undefined;
   if (message.role !== 'assistant' || provider?.role !== 'assistant' || !provider.usage) return message;

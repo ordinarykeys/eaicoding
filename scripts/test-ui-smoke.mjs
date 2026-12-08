@@ -860,9 +860,14 @@ try {
   await modelSettings
     .getByRole("textbox", { name: "API 地址", exact: true })
     .fill("https://gateway.invalid/prefix/v1");
-  await modelSettings
-    .getByRole("button", { name: "获取模型列表", exact: true })
-    .click();
+  await modelSettings.getByRole("button", { name: "添加模型", exact: true }).click();
+  await modelSettings.getByLabel("模型 ID 1", { exact: true }).last().fill("manual-default-test");
+  assert.equal(await modelSettings.getByLabel("上下文窗口 1", { exact: true }).last().inputValue(), "1000000");
+  assert.equal(await modelSettings.getByLabel("最大输出 Token 1", { exact: true }).last().inputValue(), "128000");
+  assert.equal(await modelSettings.getByLabel("折叠历史轮次 1", { exact: true }).last().isChecked(), false, "folding is disabled on newly added models");
+  assert.equal(await modelSettings.getByText("按服务商公布的模型额度填写", { exact: false }).count(), 0, "budget hint is removed");
+  await modelSettings.getByRole("button", { name: "移除模型 manual-default-test", exact: true }).last().click();
+  await modelSettings.getByRole("button", { name: "获取模型列表", exact: true }).click();
   const discovered = page.getByRole("dialog", {
     name: "选择要添加的模型",
     exact: true,
@@ -871,6 +876,7 @@ try {
   await discovered
     .getByRole("button", { name: "添加所选", exact: true })
     .click();
+  await modelSettings.getByLabel("折叠历史轮次 1", { exact: true }).last().check();
   await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).click();
   const reasoningDialog = page.getByRole('dialog', { name: '选择思考等级 1', exact: true });
   await reasoningDialog.waitFor();
@@ -921,6 +927,7 @@ try {
   assert.equal(await page.evaluate(async () => JSON.stringify(await window.fixtureSettings.persist.getOptions().storage.getItem('eaicoding-settings')).includes('fixture-header-secret')), false, 'custom headers are encrypted before frontend persistence');
   assert.equal(await page.evaluate(() => window.fixtureSavedProvider.models[0].headers), undefined, 'only encrypted headers reach the saved native profile');
   await modelSettings.getByRole('button', { name: '编辑 测试中转', exact: true }).click();
+  assert.equal(await modelSettings.getByLabel('折叠历史轮次 1', { exact: true }).last().isChecked(), true, 'model fold switch survives save and reopen');
   assert.equal(await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).textContent(), 'low → high');
   await modelSettings.locator('summary:visible').filter({ hasText: '自定义请求头' }).first().click();
   await modelSettings.getByLabel('请求头值 1-1', { exact: true }).waitFor();
@@ -949,6 +956,7 @@ try {
     await page.evaluate(() => window.fixtureResolvedConfig.profileId),
     customId,
   );
+  assert.equal(await page.evaluate(() => window.fixtureResolvedConfig.foldHistoryForTurnLimit), true, 'effective model config resolves the saved fold switch');
   assert.equal(
     await page.evaluate(() => window.fixtureResolvedConfig.baseUrl),
     "https://gateway.invalid/prefix/v1",

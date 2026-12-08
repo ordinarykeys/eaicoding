@@ -1,6 +1,6 @@
 /** Keep settings, the composer and API requests on the same supported catalog. */
-// Same output allowance as deepseek-harness; this is a ceiling, not a target.
-export const DEEPSEEK_DEFAULT_MAX_TOKENS = 256_000;
+// Default ceiling when no model-specific output allowance is supplied.
+export const DEEPSEEK_DEFAULT_MAX_TOKENS = 128_000;
 
 export const DEEPSEEK_MODELS = [
   { id: "deepseek-flash", name: "DeepSeek-V4.1-Flash", ownedBy: "DeepSeek" },

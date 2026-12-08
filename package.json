@@ -1,7 +1,7 @@
 {
   "name": "eaicoding-desktop",
   "private": true,
-  "version": "0.1.12",
+  "version": "0.1.13",
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/prepare-ort.mjs",
@@ -20,6 +20,7 @@
     "test:context-compaction": "node scripts/test-context-compaction.mjs",
     "test:tool-output-store": "node scripts/test-tool-output-store.mjs",
     "test:tool-output-compaction": "node scripts/test-tool-output-compaction.mjs",
+    "test:turn-folding": "node scripts/test-turn-folding.mjs",
     "test:tool-output-browser": "node scripts/test-tool-output-browser.mjs",
     "test:code-highlight": "node scripts/test-code-highlight.mjs",
     "test:code-work": "node scripts/test-code-work.mjs",

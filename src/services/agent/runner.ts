@@ -48,11 +48,12 @@ import { JINGYI_MODULE_SUMMARY } from "@/services/agent/knowledge/jingyi-module"
 import { extractLocalPathsByExtension } from "@/services/agent/tools";
 import { useSettingsStore } from "@/stores/settings";
 import { prepareExtensions, extensionRequest, type PreparedExtensions } from './extensions';
-import { compactAgentContext, toolOutputTokenLimit, truncateToolMessage } from './context-budget';
+import { compactAgentContext, estimateAgentRequestTokens, toolOutputTokenLimit, truncateToolMessage } from './context-budget';
 import { clearExecutionSnapshot, recoverConversation, writeExecutionSnapshot, type ExecutionSnapshot } from './execution-store';
 import { addUsage } from '@/services/llm/usage';
 import { archiveToolOutput, verifyToolOutput, clearToolOutputs } from './tool-output-store';
 import { classifyToolOutput } from './tool-output-compaction';
+import { foldHistoryForTurnLimit } from './turn-folding';
 import type { TokenUsage } from '@/types/llm';
 
 // ---------------------------------------------------------------------------
@@ -2125,10 +2126,23 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         providerRef.current = provider;
         // Discard the incomplete assistant turn entirely. Only this retry gets
         // the instruction; completed tools and their results remain unchanged.
-        const requestConversation = outputRecoveries === 0 ? conversation : conversation.map((message, index) => index === 0 ? {
+        const requestBase = outputRecoveries === 0 ? conversation : conversation.map((message, index) => index === 0 ? {
           ...message,
           content: message.content + `\n【输出截断恢复 ${outputRecoveries}/${LLM_OUTPUT_RECOVERY_ATTEMPTS}】上一轮因输出 Token 上限被丢弃，该轮没有执行任何工具。不要续写截断内容，也不要重做已有成功工具结果中的工作。请缩小本轮操作：${outputRecoveries === 1 ? "只调用一个工具，优先修改单个文件中的一个小片段" : "只处理一个最小子程序或补丁，省略进度正文和重复说明"}。保证参数 JSON 完整；其余工作留到工具返回后的下一轮继续。若只需回答，直接简洁作答。`,
         } : message);
+        const turnFold = options.config.foldHistoryForTurnLimit ? foldHistoryForTurnLimit(requestBase, { maxAssistantTurns: 90, keepRecentAssistantTurns: 12 }) : undefined;
+        const foldedTokens = turnFold?.folded ? estimateAgentRequestTokens(turnFold.messages, options.config, socialTurn ? [] : toolDefinitions) : undefined;
+        const foldBudget = trace.contextBudget;
+        const foldAllowance = foldBudget ? foldBudget.contextWindow - foldBudget.outputReserve - 4096 : 0;
+        const foldFitsBudget = foldedTokens !== undefined && foldAllowance > 0 && foldedTokens <= foldAllowance;
+        const requestConversation = foldFitsBudget && turnFold ? turnFold.messages : requestBase;
+        if (foldFitsBudget && turnFold?.folded && foldedTokens !== undefined && trace.contextBudget) {
+          trace.contextBudget = { ...trace.contextBudget, inputTokens: foldedTokens };
+          await checkpoint();
+        }
+        if (foldFitsBudget && turnFold?.folded) options.onStatus?.(`轮数兼容：已折叠 ${turnFold.foldedAssistantTurns} 条旧回复，保留 ${turnFold.retainedAssistantTurns} 条近期回复`);
+        else if (turnFold?.folded && foldedTokens !== undefined) options.onStatus?.("轮数兼容：折叠结果超过上下文预算，保留完整原历史");
+        else if (options.config.foldHistoryForTurnLimit && turnFold && turnFold.totalAssistantTurns >= 90) options.onStatus?.("轮数兼容：没有安全的用户轮次边界，保留完整原历史");
 
         let accepting = true;
         let timeoutId: ReturnType<typeof setTimeout> | undefined;

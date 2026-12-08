@@ -30,7 +30,11 @@ export function ModelTokenLimits({ model, index, disabled, onChange }: {
         aria-label={`最大输出 Token ${index + 1}`} value={model.maxTokensInput} disabled={disabled}
         onChange={event => onChange({ maxTokensInput: event.target.value })} />
     </label>
-    <p className={css.modelLimitHint}>按服务商公布的模型额度填写。输出额度还可能包含思考 Token；提高此值不会扩大服务商的实际限制。</p>
+    <label className={css.turnFoldingToggle}>
+      <input type="checkbox" aria-label={`折叠历史轮次 ${index + 1}`} checked={model.foldHistoryForTurnLimit === true}
+        disabled={disabled} onChange={event => onChange({ foldHistoryForTurnLimit: event.target.checked })} />
+      <span>折叠旧轮次（兼容网关轮数上限）</span>
+    </label>
   </>;
 }
 
