@@ -13,6 +13,9 @@ import catalogData from "@/lib/provider-catalog.json";
 import css from "./ModelsSection.module.css";
 import authCatalog from "@/lib/provider-auth-catalog.json";
 import { ProviderAuthorization } from "./provider-authorization";
+import { ModelReasoningSelect, ModelRequestHeaders, ModelTokenLimits, modelDrafts, type ModelDraft } from './model-options';
+import { parseRequestHeaders } from '@/lib/model-headers';
+import { DEFAULT_CUSTOM_MAX_TOKENS, validateModelLimits } from '@/lib/model-limits';
 
 export const PROVIDER_CATALOG = catalogData as unknown as {
   id: string;
@@ -320,8 +323,8 @@ function ProviderForm({
     );
   const [key, setKey] = useState(""),
     [showKey, setShowKey] = useState(false),
-    [models, setModels] = useState<ProviderModel[]>(
-      profile?.models ?? entry?.models ?? [],
+    [models, setModels] = useState<ModelDraft[]>(
+      () => modelDrafts(profile?.models ?? entry?.models ?? [], profile?.maxTokens),
     ),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -353,7 +356,7 @@ function ProviderForm({
       />
     </label>
   );
-  const patchModel = (index: number, patch: Partial<ProviderModel>) =>
+  const patchModel = (index: number, patch: Partial<ModelDraft>) =>
     setModels((ms) => ms.map((m, i) => (i === index ? { ...m, ...patch } : m)));
   const validate = () => {
     const url = base ? new URL(base) : null;
@@ -380,13 +383,17 @@ function ProviderForm({
     try {
       validate();
       setBusy(true);
-      const normalized = models.map((m) => ({
+      const normalized = models.map(({ draftKey: _key, headerRows, contextWindowInput, maxTokensInput, ...m }) => ({
         ...m,
+        contextWindow: Number(contextWindowInput),
+        maxTokens: Number(maxTokensInput),
+        headers: headerRows === undefined ? m.headers : parseRequestHeaders(headerRows),
         protocol: custom ? m.protocol : "pi-ai" as const,
         baseUrl: custom ? undefined : m.baseUrl,
         id: m.id.trim(),
         name: m.name?.trim() || m.id.trim(),
       }));
+      normalized.forEach(validateModelLimits);
       const value = {
         name: name.trim() || route || entry?.name || "自定义",
         provider: custom ? route : (entry?.id ?? profile!.provider),
@@ -396,7 +403,7 @@ function ProviderForm({
         model: normalized.some((m) => m.id === profile?.model)
           ? profile!.model
           : normalized[0]?.id ?? "",
-        maxTokens: profile?.maxTokens ?? normalized[0]?.maxTokens ?? 8192,
+        maxTokens: normalized[0]?.maxTokens ?? profile?.maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS,
         temperature: profile?.temperature ?? 0.2,
         custom,
         envKey: entry?.envKey,
@@ -526,7 +533,7 @@ function ProviderForm({
       </div>}
       {authorization && <ProviderAuthorization profileId={authorization.id} name={name || entry?.name || "提供商"} method={authorization.method} onClose={() => setAuthorization(null)} onSuccess={async (found) => {
         await update(authorization.id, { credentialConfigured: true });
-        if (found.length) { setModels(found); await update(authorization.id, { models: found, model: found.some(m => m.id === profile?.model) ? profile!.model : found[0].id }); }
+        if (found.length) { setModels(modelDrafts(found)); await update(authorization.id, { models: found, model: found.some(m => m.id === profile?.model) ? profile!.model : found[0].id }); }
         onClose(true);
       }} />}
       <CustomSettings custom={custom}>
@@ -565,7 +572,7 @@ function ProviderForm({
             <span />
           </div>
           {filteredModels.slice(0, 40).map(({ m, index }) => (
-            <div className={css.modelEntry} key={index}>
+            <div className={css.modelEntry} key={m.draftKey}>
               <div className={css.modelRow}>
                 <input
                   className={css.input}
@@ -593,40 +600,11 @@ function ProviderForm({
                   <X size={14} />
                 </button>
               </div>
-              {custom && (
-                <details>
-                  <summary className={css.advancedHint}>推理强度</summary>
-                  <input
-                    className={css.input}
-                    aria-label={`推理强度 ${index + 1}`}
-                    placeholder="例如 low,medium,high（留空为不支持）"
-                    value={Object.entries(m.thinkingLevelMap ?? {})
-                      .filter(([, v]) => v !== null)
-                      .map(([k]) => k)
-                      .join(",")}
-                    onChange={(e) => {
-                      const levels = e.target.value
-                        .split(",")
-                        .map((v) => v.trim())
-                        .filter(Boolean);
-                      patchModel(index, {
-                        reasoning: levels.length > 0,
-                        thinkingLevelMap: Object.fromEntries(
-                          [
-                            "off",
-                            "minimal",
-                            "low",
-                            "medium",
-                            "high",
-                            "xhigh",
-                            "max",
-                          ].map((v) => [v, levels.includes(v) ? v : null]),
-                        ),
-                      });
-                    }}
-                  />
-                </details>
-              )}
+              <div className={css.modelAdvanced}>
+                <ModelTokenLimits model={m} index={index} disabled={busy} onChange={patch => patchModel(index, patch)} />
+                <ModelReasoningSelect model={m} index={index} disabled={busy} onChange={patch => patchModel(index, patch)} />
+              </div>
+              <ModelRequestHeaders model={m} index={index} disabled={busy} onChange={headerRows => patchModel(index, { headerRows })} />
             </div>
           ))}
           {filteredModels.length > 40 && (
@@ -644,7 +622,7 @@ function ProviderForm({
             disabled={busy}
             onClick={() => {
               setQuery("");
-              setModels((ms) => [{ id: "", name: "", ownedBy: null }, ...ms]);
+              setModels((ms) => [...modelDrafts([{ id: '', name: '', ownedBy: null }]), ...ms]);
             }}
           >
             <Plus size={14} />
@@ -755,11 +733,11 @@ function ProviderForm({
                 onClick={() => {
                   setModels((ms) => [
                     ...ms,
-                    ...(candidates ?? []).filter(
+                    ...modelDrafts((candidates ?? []).filter(
                       (m) =>
                         picked.has(m.id) &&
                         !ms.some((saved) => saved.id === m.id),
-                    ),
+                    )),
                   ]);
                   setCandidates(null);
                 }}

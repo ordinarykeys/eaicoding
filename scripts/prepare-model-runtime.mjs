@@ -8,11 +8,12 @@ await mkdir(destination, { recursive: true });
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Windows x64 打包需要同架构的 Node.js。');
 if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('模型认证运行时需要 Node.js 22.19 或更新版本。');
 const result = await build({ entryPoints: ['runtime/host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/host.cjs', metafile: true, logLevel: 'warning' });
+const agentResult = await build({ entryPoints: ['runtime/agent-host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/agent-host.cjs', metafile: true, logLevel: 'warning' });
 await copyFile(process.execPath, destination + '/node.exe');
 const nodeLicense = await readFile(join(dirname(process.execPath), 'LICENSE'), 'utf8');
 await writeFile(destination + '/NODE-LICENSE.txt', nodeLicense);
 // Derive notices from the files actually bundled, including Node-only AWS/ADC.
-const roots = [...new Set(Object.keys(result.metafile.inputs).map(p => p.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)(?:\/|$)/)?.[1]).filter(Boolean))].sort();
+const roots = [...new Set(Object.keys({ ...result.metafile.inputs, ...agentResult.metafile.inputs }).map(p => p.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)(?:\/|$)/)?.[1]).filter(Boolean))].sort();
 const notices = ['Third-party components bundled in EAiCoding model-runtime/host.cjs.\nNode.js and its dependencies: see NODE-LICENSE.txt.\n'];
 for (const root of roots) {
   const pkg = JSON.parse(await readFile(root + '/package.json', 'utf8'));

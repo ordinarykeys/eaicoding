@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "0.1.10"
+version = "0.1.12"
 description = "易语言 AI Coding Agent"
 authors = ["eaicoding"]
 edition = "2021"
@@ -49,6 +49,9 @@ encoding_rs = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
   "Win32_Graphics_Dwm",
   "Win32_UI_Controls",
   "Win32_UI_Input_KeyboardAndMouse",

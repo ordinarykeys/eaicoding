@@ -6,6 +6,10 @@ import type {
 } from "@/types/llm";
 import { BaseLLMProvider, LLMError, LLMOutputLimitError } from "./base";
 import { providerFetch } from "./provider-fetch";
+import { piContext } from './pi-provider';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { normalizeUsage } from './usage';
 /** Bedrock's bearer-token Converse API; native AWS profile/SigV4 login is not advertised. */
 export class BedrockProvider extends BaseLLMProvider {
   async stream(
@@ -16,6 +20,8 @@ export class BedrockProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
+      const budget = outputBudget(piContext(messages, this.config, options), limits.contextWindow, limits.maxTokens);
       const conversation: { role: string; content: unknown[] }[] = [];
       for (const m of messages.filter((m) => m.role !== "system")) {
         const content: unknown[] =
@@ -50,7 +56,7 @@ export class BedrockProvider extends BaseLLMProvider {
           .filter((m) => m.role === "system")
           .map((m) => ({ text: m.content })),
         inferenceConfig: {
-          maxTokens: this.config.maxTokens,
+          maxTokens: budget.maxTokens,
           temperature: this.config.temperature,
         },
       };
@@ -67,6 +73,7 @@ export class BedrockProvider extends BaseLLMProvider {
       const response = await providerFetch(
         this.config.profileId,
         this.config.protocol,
+        this.config.model,
       )(
         `${this.config.baseUrl.replace(/\/+$/, "")}/model/${encodeURIComponent(this.config.model)}/converse`,
         {
@@ -79,8 +86,10 @@ export class BedrockProvider extends BaseLLMProvider {
       if (!response.ok)
         throw new LLMError(`Bedrock HTTP ${response.status}`, response.status);
       const value = await response.json();
+      callbacks.onActivity?.();
+      const usage = normalizeUsage(value.usage); if (usage) callbacks.onUsage?.(usage);
       if (value.stopReason === "max_tokens")
-        throw new LLMOutputLimitError(this.config.maxTokens);
+        throw new LLMOutputLimitError(budget.maxTokens, limits.maxTokens, limits.contextWindow);
       if (!["end_turn", "tool_use", "stop_sequence"].includes(value.stopReason))
         throw new Error(`Bedrock 停止：${value.stopReason ?? "响应不完整"}`);
       let text = "";

@@ -235,7 +235,8 @@ pub async fn run_host(
                     .to_string());
             }
             Some(
-                "notice" | "prompt" | "prompt_cancel" | "text_delta" | "thinking_delta" | "done",
+                "notice" | "prompt" | "prompt_cancel" | "text_delta" | "thinking_delta" | "done"
+                | "activity" | "usage",
             ) => {
                 app.emit(
                     "model-runtime-event",

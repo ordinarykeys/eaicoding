@@ -49,6 +49,8 @@ window.fixtureEmit = emit;
 window.fixtureIpc = [];
 window.fixtureRequests = [];
 window.fixtureStreams = new Map();
+window.fixtureEncryptedHeaders = new Map();
+window.fixtureAgentSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['node'], mcpServers: [], idleTimeoutSeconds: 600 };
 window.fixtureAccountView = { signedIn: false, name: null, contact: null, phase: 'signed-out', error: null, attemptId: null };
 window.fixtureAccountNumber = 0;
 const writeSettings = idbStorage.setItem.bind(idbStorage);
@@ -68,6 +70,14 @@ mockIPC((cmd, args) => {
     return { ...window.fixtureAccountView };
   }
   if (cmd === 'model_provider_status') return window.fixtureProviderStatus ?? {};
+  if (cmd === 'agent_runtime_settings') return structuredClone(window.fixtureAgentSettings);
+  if (cmd === 'agent_runtime_save_settings') { window.fixtureAgentSettings = structuredClone(args.config); return structuredClone(args.config); }
+  if (cmd === 'agent_runtime_request') {
+    if (args.input.operation === 'skills.list') return { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/.agents/skills/fixture/SKILL.md', directory: 'D:/fixture/.agents/skills/fixture' }], errors: [] };
+    if (args.input.operation === 'mcp.tools') return { tools: [{ name: 'echo' }] };
+    if (['validate', 'scope.open', 'scope.close', 'scope.check', 'scope.grant'].includes(args.input.operation)) return {};
+    return {};
+  }
   if (cmd === 'model_provider_save') { window.fixtureSavedProvider = args.input; window.fixtureProviderStatus = {...window.fixtureProviderStatus,[args.input.id]: !!args.input.apiKey || !!window.fixtureProviderStatus?.[args.input.id]}; return null; }
   if (cmd === 'model_provider_logout') { window.fixtureProviderStatus[args.id] = false; return null; }
   if (cmd === 'model_runtime_run' && args.input.operation === 'login') return new Promise((resolve, reject) => {
@@ -155,8 +165,8 @@ mockIPC((cmd, args) => {
     return { status: 200, statusText: 'OK', text: fixtureSse({type:'content_block_start',index:0,content_block:{type:'text',text:''}})+fixtureSse({type:'content_block_delta',index:0,delta:{type:'text_delta',text:'开发步骤已整理。'}})+fixtureSse({type:'content_block_stop',index:0})+fixtureSse({type:'message_delta',delta:{stop_reason:'end_turn'}})+fixtureSse({type:'message_stop'}) };
   }
   if (cmd === 'plugin:dialog|open') return args.options?.directory ? 'D:/fixture/selected-workspace' : ['D:\\\\fixture\\\\示例.ec'];
-  if (cmd === 'encrypt_secret') { if (window.fixtureFailSave) throw new Error('fixture save failed'); return 'encrypted-fixture'; }
-  if (cmd === 'decrypt_secret') return 'fixture-key';
+  if (cmd === 'encrypt_secret') { if (window.fixtureFailSave) throw new Error('fixture save failed'); const token = 'encrypted-fixture-' + crypto.randomUUID(); window.fixtureEncryptedHeaders.set(token, args.plaintext); return token; }
+  if (cmd === 'decrypt_secret') return window.fixtureEncryptedHeaders.get(args.encrypted) ?? 'fixture-key';
   if (cmd === 'fetch_llm_models') {
     const result = { models: (window.fixtureLegacyCatalog ? ['deepseek-chat', 'deepseek-reasoner'] : ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'unsupported-fixture']).map(id => ({ id, ownedBy: 'DeepSeek' })) };
     if (window.fixtureDeferModels) return new Promise(resolve => { window.fixtureResolveModels = () => { window.fixtureDeferModels = false; resolve(result); }; });
@@ -592,9 +602,39 @@ try {
     "个人中心",
     "通用",
     "模型",
+    "Agent",
+    "扩展",
     "易语言环境",
     "模块库",
   ]);
+  await settingsDialog.getByRole('tab', { name: 'Agent', exact: true }).click();
+  assert.equal(await settingsDialog.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).inputValue(), '600');
+  await settingsDialog.getByLabel('启用命令与测试工具', { exact: true }).check();
+  await settingsDialog.getByRole('button', { name: '保存设置', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.fixtureAgentSettings.commandsEnabled), true);
+  await settingsDialog.getByRole('tab', { name: '扩展', exact: true }).click();
+  await settingsDialog.getByRole('tab', { name: 'Skills', exact: true }).click();
+  await settingsDialog.getByRole('button', { name: '保存并扫描技能', exact: true }).click();
+  await settingsDialog.getByText('fixture-skill', { exact: true }).waitFor();
+  await settingsDialog.getByRole('tab', { name: 'MCP', exact: true }).click();
+  await page.screenshot({ path: path.join(screenshots, 'settings-extensions.png'), animations: 'disabled' });
+  await settingsDialog.getByRole('button', { name: '添加 MCP 服务器', exact: true }).click();
+  await settingsDialog.getByLabel('MCP 传输', { exact: true }).selectOption('http');
+  await settingsDialog.getByLabel('MCP 服务地址', { exact: true }).fill('https://mcp.fixture.invalid/mcp');
+  await settingsDialog.getByLabel('新增请求头名称', { exact: true }).fill('Authorization');
+  await settingsDialog.getByRole('button', { name: '添加', exact: true }).click();
+  await settingsDialog.getByLabel('请求头 Authorization', { exact: true }).fill('Bearer fixture-secret');
+  await settingsDialog.getByRole('button', { name: '从 JSON 导入', exact: true }).click();
+  const importDialog = page.getByRole('dialog', { name: '导入 MCP 配置' });
+  await importDialog.waitFor();
+  await importDialog.getByLabel('MCP 配置 JSON', { exact: true }).fill(JSON.stringify({ mcpServers: { 'fixture-import': { type: 'http', url: 'https://import.fixture.invalid/mcp', headers: { Authorization: 'Bearer imported' } } } }));
+  await importDialog.getByRole('button', { name: '导入', exact: true }).click();
+  await importDialog.waitFor({ state: 'detached' });
+  await settingsDialog.getByText('已导入 1 个、更新 0 个 MCP 服务器，保存设置后生效。').waitFor();
+  assert.deepEqual(await settingsDialog.locator('input[aria-label="MCP 服务器名称"]:visible').evaluateAll(nodes => nodes.map(node => node.value)), ['新 MCP 服务器', 'fixture-import']);
+  await settingsDialog.getByRole('button', { name: '保存设置', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.fixtureAgentSettings.mcpServers[0].headers.Authorization), 'Bearer fixture-secret');
+  assert.deepEqual(await page.evaluate(() => { const { name, transport, url, headers } = window.fixtureAgentSettings.mcpServers[1]; return { name, transport, url, headers }; }), { name: 'fixture-import', transport: 'http', url: 'https://import.fixture.invalid/mcp', headers: { Authorization: 'Bearer imported' } });
   await settingsDialog.evaluate(async (node) => {
     await Promise.all(
       node.getAnimations().map((animation) => animation.finished),
@@ -638,6 +678,7 @@ try {
   assert.equal(layout.rail, 188);
   assert.equal(layout.nav, 40);
   assert.equal(layout.header, 54);
+  await settingsDialog.getByRole('tab', { name: '个人中心', exact: true }).click();
   const center = page.getByRole("region", { name: "个人中心", exact: true });
   await center.getByText("测试账号", { exact: true }).waitFor();
   await center.getByText("¥12.34", { exact: true }).waitFor();
@@ -830,14 +871,37 @@ try {
   await discovered
     .getByRole("button", { name: "添加所选", exact: true })
     .click();
-  await modelSettings
-    .locator("details > summary")
-    .filter({ hasText: "推理强度" })
-    .first()
-    .click();
-  await modelSettings
-    .getByRole("textbox", { name: "推理强度 1", exact: true })
-    .fill("low,high");
+  await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).click();
+  const reasoningDialog = page.getByRole('dialog', { name: '选择思考等级 1', exact: true });
+  await reasoningDialog.waitFor();
+  assert.deepEqual(await reasoningDialog.getByRole('checkbox').allTextContents(), ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  await reasoningDialog.getByRole('checkbox', { name: 'low', exact: true }).click();
+  await reasoningDialog.getByRole('searchbox', { name: '搜索思考等级', exact: true }).fill('high');
+  assert.deepEqual(await reasoningDialog.getByRole('checkbox').allTextContents(), ['high', 'xhigh']);
+  await reasoningDialog.getByRole('checkbox', { name: 'high', exact: true }).click();
+  await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).selectOption('high');
+  await reasoningDialog.getByRole('checkbox', { name: 'high', exact: true }).click();
+  assert.equal(await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).inputValue(), '', 'removing the default resets to automatic');
+  await reasoningDialog.getByRole('checkbox', { name: 'high', exact: true }).click();
+  await reasoningDialog.getByRole('searchbox', { name: '搜索思考等级', exact: true }).fill('');
+  await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).selectOption('low');
+  await page.screenshot({ path: path.join(screenshots, 'model-reasoning-options.png'), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await reasoningDialog.waitFor({ state: 'hidden' });
+  assert.equal(await settingsDialog.isVisible(), true, 'closing the level picker keeps settings open');
+  await modelSettings.locator('summary:visible').filter({ hasText: '自定义请求头' }).first().click();
+  await modelSettings.getByRole('button', { name: '添加请求头 1', exact: true }).click();
+  await modelSettings.getByLabel('请求头名称 1-1', { exact: true }).pressSequentially('X-Route-Fixture');
+  await modelSettings.getByLabel('请求头值 1-1', { exact: true }).fill('fixture-header-secret');
+  assert.equal(await modelSettings.getByLabel('请求头名称 1-1', { exact: true }).inputValue(), 'X-Route-Fixture', 'partial header names are retained while typing');
+  assert.equal(await modelSettings.getByLabel('请求头值 1-1', { exact: true }).getAttribute('type'), 'password');
+  await modelSettings.getByRole('button', { name: '添加请求头 1', exact: true }).click();
+  await modelSettings.getByLabel('请求头名称 1-2', { exact: true }).fill('x-route-fixture');
+  await modelSettings.getByLabel('请求头值 1-2', { exact: true }).fill('duplicate');
+  await modelSettings.getByRole('button', { name: '保存', exact: true }).click();
+  await modelSettings.getByRole('alert').filter({ hasText: '重复' }).waitFor();
+  await modelSettings.getByRole('button', { name: '删除请求头 1-2', exact: true }).click();
+  await page.screenshot({ path: path.join(screenshots, 'model-custom-headers.png'), animations: 'disabled' });
   await modelSettings
     .getByRole("button", { name: "保存", exact: true })
     .click();
@@ -854,6 +918,22 @@ try {
         .getState()
         .profiles.find((p) => p.provider === "fixture-gateway").id,
   );
+  assert.equal(await page.evaluate(async () => JSON.stringify(await window.fixtureSettings.persist.getOptions().storage.getItem('eaicoding-settings')).includes('fixture-header-secret')), false, 'custom headers are encrypted before frontend persistence');
+  assert.equal(await page.evaluate(() => window.fixtureSavedProvider.models[0].headers), undefined, 'only encrypted headers reach the saved native profile');
+  await modelSettings.getByRole('button', { name: '编辑 测试中转', exact: true }).click();
+  assert.equal(await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).textContent(), 'low → high');
+  await modelSettings.locator('summary:visible').filter({ hasText: '自定义请求头' }).first().click();
+  await modelSettings.getByLabel('请求头值 1-1', { exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('[aria-label="请求头值 1-1"]')?.value === 'fixture-header-secret');
+  await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).click();
+  assert.equal(await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).inputValue(), 'low', 'default reasoning level survives reopening the provider');
+  await page.setViewportSize({ width: 960, height: 600 });
+  const pickerBounds = await reasoningDialog.boundingBox();
+  assert(pickerBounds.x >= 0 && pickerBounds.y >= 0 && pickerBounds.x + pickerBounds.width <= 960 && pickerBounds.y + pickerBounds.height <= 600, 'level picker stays within the narrow viewport');
+  await page.screenshot({ path: path.join(screenshots, 'model-reasoning-narrow.png'), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1366, height: 900 });
+  await modelSettings.getByRole('button', { name: '取消', exact: true }).click();
   await page.evaluate(async (id) => {
     await window.fixtureSettings.getState().selectModel(id, "fixture-coder");
     window.fixtureResolvedConfig = await window.fixtureSettings
@@ -868,6 +948,7 @@ try {
     await page.evaluate(() => window.fixtureResolvedConfig.baseUrl),
     "https://gateway.invalid/prefix/v1",
   );
+  assert.equal(await page.evaluate(() => window.fixtureResolvedConfig.reasoningEffort), 'low');
   await page.keyboard.press("Escape");
   await settingsDialog.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "选择模型", exact: true }).click();
@@ -877,7 +958,7 @@ try {
       .getByRole("menu", { name: "推理强度", exact: true })
       .getByRole("menuitemradio")
       .allTextContents(),
-    ["提供商默认", "低", "高"],
+    ["低", "高"],
   );
   await page.getByRole("menuitemradio", { name: "高", exact: true }).click();
   await page.getByRole("button", { name: "选择模型", exact: true }).click();

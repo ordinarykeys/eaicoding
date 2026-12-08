@@ -4,6 +4,7 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ChatMessage, StreamCallbacks, StreamOptions } from '@/types/llm';
 import { BaseLLMProvider, LLMOutputLimitError } from './base';
 import { piContext } from './pi-provider';
+import { normalizeUsage } from './usage';
 
 /** Builtin providers use the complete Node SDK, including OAuth refresh/AWS/ADC. */
 export class NativePiProvider extends BaseLLMProvider {
@@ -19,6 +20,8 @@ export class NativePiProvider extends BaseLLMProvider {
       unlisten = await listen<{ requestId: string; event: { type: string; delta?: string; message?: AssistantMessage } }>('model-runtime-event', ({ payload }) => {
         if (payload.requestId !== requestId || controller.signal.aborted) return;
         const event = payload.event;
+        callbacks.onActivity?.();
+        if (event.type === 'usage') { const usage = normalizeUsage(event.message?.usage); if (usage) callbacks.onUsage?.(usage); }
         if (event.type === 'text_delta' && event.delta) { text += event.delta; callbacks.onToken(event.delta); }
         if (event.type === 'thinking_delta' && event.delta) { reasoning += event.delta; callbacks.onReasoningToken?.(event.delta); }
         if (event.type === 'done') final = event.message;
@@ -27,7 +30,7 @@ export class NativePiProvider extends BaseLLMProvider {
       const config = this.config;
       await invoke('model_runtime_run', { requestId, profileId: config.profileId, input: {
         operation: 'stream', context: piContext(messages, config, options),
-        config: { model: config.model, maxTokens: config.maxTokens, temperature: config.temperature, reasoningEffort: config.reasoningEffort },
+        config: { model: config.model, maxTokens: config.maxTokens, contextWindow: config.contextWindow, temperature: config.temperature, reasoningEffort: config.reasoningEffort },
       } });
       if (controller.signal.aborted) return;
       if (!final) throw new Error('模型响应在结束标记之前中断，本轮工具未执行。');
@@ -37,7 +40,8 @@ export class NativePiProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted) {
         const message = error instanceof Error ? error.message : String(error);
-        callbacks.onError(message.includes('Token 上限') ? new LLMOutputLimitError(this.config.maxTokens) : new Error(message));
+        if (message.includes('Token 上限')) { const error = new LLMOutputLimitError(this.config.maxTokens); error.message = message; callbacks.onError(error); }
+        else callbacks.onError(new Error(message));
       }
     } finally { unlisten?.(); controller.signal.removeEventListener('abort', abort); }
   }

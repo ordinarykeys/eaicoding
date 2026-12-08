@@ -1,4 +1,5 @@
 // DeepSeek Harness Messages wire contract (llm-deepseek serialize/translate, MIT).
+import { normalizeUsage } from './usage';
 import type {
   ChatMessage,
   StreamCallbacks,
@@ -8,6 +9,9 @@ import type {
 import { BaseLLMProvider, LLMError, LLMOutputLimitError } from "./base";
 import { createSseJsonEventParser } from "./openai-shared";
 import { providerFetch } from "./provider-fetch";
+import { piContext } from './pi-provider';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { outputBudget } from '../../../runtime/token-budget.mjs';
 
 type Block = {
   type: string;
@@ -69,6 +73,8 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
+      const budget = outputBudget(piContext(messages, this.config, options), limits.contextWindow, limits.maxTokens);
       const history: { role: string; content: Block[] }[] = [];
       for (const message of messages.filter((m) => m.role !== "system")) {
         const content: Block[] =
@@ -130,7 +136,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
         model: this.config.model,
         stream: true,
         messages: history,
-        max_tokens: this.config.maxTokens ?? 256000,
+        max_tokens: budget.maxTokens,
         thinking: { type: effort === "off" ? "disabled" : "enabled" },
         ...(effort === "off" ? {} : { output_config: { effort } }),
         system:
@@ -167,6 +173,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
       });
       if (!response.ok)
         throw httpError(response.status, await response.text());
+      const usageRaw: Record<string, unknown> = {};
       const blocks: Block[] = [],
         args = new Map<number, string>();
       const closed = new Set<number>();
@@ -175,6 +182,9 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
         stopReason: string | undefined,
         ended = false;
       const parser = createSseJsonEventParser((value) => {
+        callbacks.onActivity?.();
+        const usageEvent = value as { message?: { usage?: object }; usage?: object };
+        Object.assign(usageRaw, usageEvent.message?.usage ?? {}, usageEvent.usage ?? {});
         const event = value as {
           type: string;
           index?: number;
@@ -247,8 +257,9 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
       }
       parser.feed(decoder.decode());
       parser.flush();
+      const usage = normalizeUsage(usageRaw); if (usage && Object.keys(usageRaw).length) callbacks.onUsage?.(usage);
       if (stopReason === "max_tokens")
-        throw new LLMOutputLimitError(this.config.maxTokens);
+        throw new LLMOutputLimitError(budget.maxTokens, limits.maxTokens, limits.contextWindow);
       if (
         !ended ||
         !["end_turn", "tool_use", "stop_sequence"].includes(stopReason ?? "")

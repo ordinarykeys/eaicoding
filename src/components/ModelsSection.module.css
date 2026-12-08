@@ -542,6 +542,31 @@
   padding: 8px 4px 2px;
 }
 
+.modelLimitHint { grid-column: 1 / -1; margin: 0; font-size: 11px; line-height: 18px; color: var(--muted-foreground); }
+.modelAdvanced .input { min-width: 0; }
+
+.reasoningTrigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; cursor: pointer; }
+.reasoningTrigger span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reasoningTrigger svg { flex: none; color: var(--muted-foreground); }
+.reasoningMenu { position: fixed; z-index: 1120; display: flex; flex-direction: column; box-sizing: border-box; overflow: hidden; padding: 0; border: 0.5px solid var(--border); border-radius: 10px; background: var(--popover); color: var(--foreground); box-shadow: 0 4px 20px #0002; pointer-events: auto; }
+.reasoningMenu:focus { outline: none; }
+.reasoningSearch { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 12px; border-bottom: 0.5px solid var(--border); color: var(--muted-foreground); }
+.reasoningSearch input { width: 100%; min-width: 0; border: 0; outline: 0; padding: 0; background: transparent; color: var(--foreground); font: inherit; font-size: 14px; }
+.reasoningSearch input::placeholder { color: var(--muted-foreground); }
+.reasoningList { flex: 1 1 auto; min-height: 36px; overflow-y: auto; overscroll-behavior: contain; padding: 5px; }
+.reasoningOption { display: flex; align-items: center; gap: 12px; box-sizing: border-box; width: 100%; min-height: 36px; padding: 7px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--foreground); font: inherit; font-size: 14px; line-height: 22px; cursor: pointer; text-align: left; }
+.reasoningOption:hover, .reasoningOption:focus-visible { background: var(--accent); outline: none; }
+.reasoningCheck { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 18px; height: 18px; }
+.reasoningDefault { display: flex; flex-direction: column; gap: 5px; flex: none; padding: 10px; border-top: 0.5px solid var(--border); }
+.reasoningDefault select { max-width: none; }
+.reasoningEmpty { margin: 12px 6px; color: var(--muted-foreground); font-size: 13px; }
+.modelHeaders { margin: 4px; padding-top: 6px; border-top: 0.5px solid var(--border); }
+.headerEditor { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+.headerHeading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.headerHeading > span { flex: 1; }
+.headerRow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 28px; align-items: center; gap: 6px; }
+.headerRow input { min-width: 0; font-family: var(--font-mono); font-size: 12px; }
+
 .modelField {
   display: flex;
   flex-direction: column;

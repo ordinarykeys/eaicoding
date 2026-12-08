@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { createServer } from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import { AgentRuntime } from '../runtime/agent-runtime.mjs';
+
+function makeServer() {
+  const server = new McpServer({ name: 'fixture-mcp', version: '1.0.0' });
+  server.registerTool('echo', { description: 'Return the supplied text.', inputSchema: { text: z.string().min(1) } }, async ({ text }) => ({ content: [{ type: 'text', text }] }));
+  server.registerTool('not_allowed', { description: 'Must be filtered.', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: 'unexpected' }] }));
+  server.registerResource('fixture', 'fixture://note', { description: 'Fixture resource' }, async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: 'fixture resource' }] }));
+  server.registerPrompt('fixture_prompt', { description: 'Fixture prompt' }, async () => ({ messages: [{ role: 'user', content: { type: 'text', text: 'fixture prompt' } }] }));
+  return server;
+}
+
+if (process.argv.includes('--mcp-fixture')) {
+  const server = makeServer();
+  await server.connect(new StdioServerTransport());
+} else {
+  const project = process.cwd();
+  const temp = await mkdtemp(path.join(project, '.tmp', 'agent-runtime-test-'));
+  const workspace = path.join(temp, 'workspace'), outside = path.join(temp, 'outside'), skills = path.join(temp, 'skills');
+  await Promise.all([mkdir(workspace), mkdir(outside), mkdir(skills)]);
+  const source = path.join(outside, 'chosen.epl'), skill = path.join(skills, 'sample');
+  await writeFile(source, 'needle in authorized source\n');
+  await mkdir(skill); await writeFile(path.join(skill, 'SKILL.md'), '---\nname: sample-skill\ndescription: A fixture skill.\n---\nUse a checkable fixture.\n');
+  await writeFile(path.join(skill, 'reference.md'), 'Fixture reference');
+  const config = { skillDirectories: [skills], disabledSkills: [], additionalRoots: [], commandsEnabled: true, allowedExecutables: [process.execPath], idleTimeoutSeconds: 120,
+    mcpServers: [{ id: 'stdio', name: 'Fixture stdio', enabled: true, transport: 'stdio', command: process.execPath, args: [path.resolve('scripts/test-agent-extensions.mjs'), '--mcp-fixture'], cwd: project, env: {}, url: '', headers: {}, allowedTools: ['echo'], readOnlyTools: ['echo'] }] };
+  const runtime = new AgentRuntime();
+  try {
+    await runtime.operate({ operation: 'validate' }, config);
+    await runtime.operate({ operation: 'scope.open', scopeId: 'fixture', workspaceRoot: workspace, readRoots: [source], outputRoots: [], readOnly: false }, config);
+    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config), /超出授权范围/);
+    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: source, write: true }] }, config), /超出授权范围/);
+    await runtime.operate({ operation: 'scope.grant', scopeId: 'fixture', path: source, write: false }, config);
+    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config), /超出授权范围/);
+    const discovered = await runtime.operate({ operation: 'skills.list', scopeId: 'fixture' }, config);
+    assert.equal(discovered.skills[0].name, 'sample-skill');
+    assert.match((await runtime.operate({ operation: 'skills.load', scopeId: 'fixture', name: 'sample-skill', resource: 'reference.md' }, config)).content, /Fixture reference/);
+    await assert.rejects(runtime.operate({ operation: 'skills.load', scopeId: 'fixture', name: 'sample-skill', resource: '../outside.txt' }, config), /技能资源超出/);
+    const command = await runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: process.execPath, args: ['-e', "process.stdout.write('command-ok')"], cwd: workspace }, config);
+    assert.equal(command.stdout, 'command-ok'); assert.equal(command.exitCode, 0);
+    await assert.rejects(runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: process.execPath, args: ['-e', ''], cwd: outside }, config), /超出授权范围/);
+    await assert.rejects(runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: 'not-allowed', args: [], cwd: workspace }, config), /不在白名单/);
+    const listed = await runtime.operate({ operation: 'mcp.tools', scopeId: 'fixture', serverId: 'stdio' }, config);
+    assert.deepEqual(listed.tools.map(tool => tool.name), ['echo']);
+    const echoed = await runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'stdio', name: 'echo', arguments: { text: 'mcp-ok' } }, config);
+    assert.equal(echoed.content[0].text, 'mcp-ok');
+    await assert.rejects(runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'stdio', name: 'not_allowed', arguments: {} }, config), /未获授权/);
+    await assert.rejects(runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'stdio', name: 'echo', arguments: { text: 7 } }, config), /不符合 Schema/);
+    console.log('PASS workspace scope, skills, command whitelist, stdio MCP discovery, schema and allowlist');
+
+    const httpServer = makeServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => 'fixture-session' });
+    await httpServer.connect(transport);
+    const web = createServer((request, response) => { void transport.handleRequest(request, response); });
+    await new Promise(resolve => web.listen(0, '127.0.0.1', resolve));
+    const address = web.address();
+    const httpConfig = { ...config, mcpServers: [{ id: 'http', name: 'Fixture HTTP', enabled: true, transport: 'http', command: '', args: [], cwd: '', env: {}, url: 'http://127.0.0.1:' + address.port + '/mcp', headers: { Authorization: 'Bearer fixture-secret' }, allowedTools: ['echo'], readOnlyTools: ['echo'] }] };
+    try {
+      const tools = await runtime.operate({ operation: 'mcp.tools', scopeId: 'fixture', serverId: 'http' }, httpConfig);
+      assert.deepEqual(tools.tools.map(tool => tool.name), ['echo']);
+      const result = await runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'http', name: 'echo', arguments: { text: 'http-ok' } }, httpConfig);
+      assert.equal(result.content[0].text, 'http-ok');
+      assert.match((await runtime.operate({ operation: 'mcp.read', scopeId: 'fixture', serverId: 'http', uri: 'fixture://note' }, httpConfig)).contents[0].text, /fixture resource/);
+      assert.equal((await runtime.operate({ operation: 'mcp.prompt', scopeId: 'fixture', serverId: 'http', name: 'fixture_prompt' }, httpConfig)).messages[0].content.text, 'fixture prompt');
+      console.log('PASS Streamable HTTP MCP tools, resources, prompts and authenticated headers');
+    } finally { await transport.close(); await new Promise(resolve => web.close(resolve)); }
+  } finally { await runtime.close(); await rm(temp, { recursive: true, force: true }); }
+}

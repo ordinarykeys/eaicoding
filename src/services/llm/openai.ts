@@ -1,3 +1,4 @@
+import { normalizeUsage } from './usage';
 import type {
   ChatMessage,
   StreamCallbacks,
@@ -125,9 +126,12 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
     let reasoningContent = "";
     const toolFragments = new Map<number, { id: string; name: string; arguments: string }>();
     let parsedResponseJson: unknown = null;
+    let latestUsage: import('@/types/llm').TokenUsage | undefined;
     let outputTruncated = false;
     let sawFinish = false;
     const inspectFinish = (json: unknown) => {
+      const usage = normalizeUsage((json as { usage?: unknown })?.usage); if (usage) latestUsage = usage;
+      callbacks.onActivity?.();
       if (!json || typeof json !== "object") return;
       const choices = (json as { choices?: { finish_reason?: string }[] }).choices;
       if (Array.isArray(choices)) {
@@ -217,6 +221,7 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
       }
 
       if (outputTruncated) {
+        if (latestUsage) callbacks.onUsage?.(latestUsage);
         callbacks.onError(new LLMOutputLimitError(this.config.maxTokens));
         return;
       }
@@ -232,6 +237,7 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
         if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error(`工具 ${call.name} 参数必须是 JSON 对象。`);
         return { id: call.id, name: call.name, arguments: args as Record<string, unknown>, rawArguments: call.arguments };
       });
+      if (latestUsage) callbacks.onUsage?.(latestUsage);
       if (nativeToolCalls.length > 0) {
         for (const call of nativeToolCalls) {
           callbacks.onToolCall?.(call);
