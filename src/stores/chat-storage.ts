@@ -128,7 +128,7 @@ export function flushChatStorage(): Promise<void> {
  */
 export function setChatPersistThrottling(enabled: boolean): void {
   throttlingEnabled = enabled;
-  if (!enabled) void flushChatStorage();
+  if (!enabled) void flushChatStorage().catch(() => {});
 }
 
 async function readSplitState(): Promise<string | null> {
@@ -191,7 +191,7 @@ export const splitChatStorage: StateStorage = {
         if (pendingValue !== null) {
           const next = pendingValue;
           pendingValue = null;
-          void enqueueWrite(next);
+          void enqueueWrite(next).catch(() => {});
         }
       }, THROTTLE_MS);
     }
@@ -225,4 +225,14 @@ export const splitChatStorage: StateStorage = {
   },
 };
 
-export const splitChatJsonStorage = createJSONStorage(() => splitChatStorage);
+const jsonStorage = createJSONStorage(() => splitChatStorage);
+export const splitChatJsonStorage = jsonStorage && {
+  ...jsonStorage,
+  setItem: (...args: Parameters<typeof jsonStorage.setItem>) => {
+    const pending = jsonStorage.setItem(...args);
+    // Zustand actions may ignore this promise. The write chain still rejects
+    // when a caller awaits flushChatStorage before a continuation or commit.
+    if (pending instanceof Promise) void pending.catch(() => {});
+    return pending;
+  },
+};

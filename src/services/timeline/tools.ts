@@ -1,0 +1,139 @@
+import { z } from 'zod'
+import type { ToolDefinition, ToolParameter } from '@/types/llm'
+import { createTimelineTree, selectTimelineTree, applyTimelinePatch, replyTimelineDiscussion, getTimeline, getTimelineBoundaryState } from './api'
+import { annotationId, annotationText, patchSchema, statuses, taskId, treeId, reportId } from './records'
+import { prioritizedTasks, prioritiesOf, measureAll } from './tasks'
+import { readableTree } from './readable'
+import { upstreamTimelineTools } from './tool-definitions'
+import defaults from './defaults'
+import { flushTimeline } from './storage'
+
+function parameter(input: unknown): ToolParameter {
+  const raw = input as Record<string, unknown>
+  const nullableChoice = Array.isArray(raw.oneOf) ? raw.oneOf as Record<string, unknown>[] : undefined
+  const selected = nullableChoice?.find(choice => choice.type !== 'null') ?? raw
+  const result: ToolParameter = { type: selected.type as ToolParameter['type'] }
+  if (typeof raw.description === 'string') result.description = raw.description
+  if (Array.isArray(selected.enum)) result.enum = selected.enum as string[]
+  if (nullableChoice?.some(choice => choice.type === 'null')) result.nullable = true
+  if (selected.items) result.items = parameter(selected.items)
+  if (selected.properties) {
+    const properties = selected.properties as Record<string, Record<string, unknown>>
+    result.properties = Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, parameter(value)]))
+    result.required = Object.entries(properties).filter(([, value]) => value.required === true).map(([key]) => key)
+  }
+  return result
+}
+
+export const TIMELINE_TOOL_DEFINITIONS: ToolDefinition[] = upstreamTimelineTools.map(tool => ({
+  name: tool.name, description: tool.description + (tool.name === 'timeline_tasks' ? ['', '', 'Task writing guidance:', defaults.taskPrompt].join(String.fromCharCode(10)) : ''),
+  parameters: { type: 'object', properties: Object.fromEntries(Object.entries(tool.parameters).map(([key, value]) => [key, parameter(value)])),
+    required: Object.entries(tool.parameters).filter(([, value]) => (value as { required?: boolean }).required === true).map(([key]) => key) },
+}))
+
+/** Planning rules and the short turn-start preview follow upstream guidance.ts. */
+export function renderTimelinePrompt(sessionId: string): string {
+  const { view } = getTimeline(sessionId)
+  const trees = view.trees.map(tree => {
+    const priorities = prioritiesOf(tree.tasks)
+    const parents = new Set(tree.tasks.filter(task => task.status !== 'retired').map(task => task.parent))
+    const leaves = tree.tasks.filter(task => !parents.has(task.id) && !['done', 'retired'].includes(task.status)).sort((a, b) => (priorities.get(a.id) ?? 'P4').localeCompare(priorities.get(b.id) ?? 'P4'))
+    return { id: tree.id, title: tree.title, status: measureAll(tree.tasks).get(null)?.status ?? 'pending', unfinished: leaves.length,
+      ...(tree.id !== view.activeTreeId ? {} : { tasks: leaves.slice(0, 12).map(({ id, parent, title, status, done, note }) => ({ id, parent, title, status, done, ...(note ? { note: note.slice(0, 160) } : {}), priority: priorities.get(id) ?? null })) }) }
+  })
+  const openAnnotations = view.annotations.filter(note => note.reply === null && (note.control === undefined || note.control.outcome === null))
+  return [
+    'Task planning with Timeline: Before substantive multi-step work, reuse the goal tree or start one with timeline_tree. Group work by deliverable and split large steps into checkable child tasks. Update leaves with timeline_tasks at meaningful checkpoints and preserve completed work.',
+    'Before a final answer on planned work, save progress and call timeline_pull for that goal. Continue eligible work in scope and repeat the check. Recheck blocked dependencies once and record remaining blockers. Resume paused work only at the user request. P0 is the highest user priority; children inherit parent priority unless overridden.',
+    'Address open discussions at a safe checkpoint. Use timeline_read with annotation set to its ID for the full message or context. Save replies with timeline_reply. Apply pause or continue to the requested leaves before confirming it. A reply alone does not change task state. Interval reports run independently when enabled.',
+    'Current Timeline plan (saved state, not a new user request): ' + JSON.stringify({ selectedTree: view.activeTreeId, trees, priorities: prioritizedTasks(view.trees), openAnnotations: openAnnotations.slice(0, 12).map(({ id, target, control }) => ({ id, target, ...(control ? { requestedAction: control.action } : {}) })) }),
+    getTimelineBoundaryState(sessionId).prompt,
+  ].filter(Boolean).join(String.fromCharCode(10, 10))
+}
+
+const treeArguments = z.object({ action: z.enum(['start', 'select']), id: treeId.optional(), title: z.string().trim().min(1).max(120).optional(), description: z.string().max(320).optional() }).strict()
+const publicPatch = patchSchema.omit({ timeShare: true, remaining: true, mode: true }).extend({ weight: z.number().positive().optional() }).strict()
+const tasksArguments = z.object({ tree: treeId.optional(), tasks: z.array(publicPatch).min(1).max(1000) }).strict()
+const pullArguments = z.object({ tree: treeId.optional(), limit: z.number().int().min(1).max(1000).default(12) }).strict()
+const readArguments = z.object({ tree: treeId.optional(), task: taskId.optional(), report: reportId.optional(), annotation: annotationId.optional(), status: z.enum(['unfinished', ...statuses]).optional(), limit: z.number().int().min(1).max(50).optional() }).strict()
+const replyArguments = z.object({ id: annotationId, text: annotationText }).strict()
+
+/** Returns the model-facing JSON payload. The runner supplies callId for durable tree/task retries. */
+export async function executeTimelineTool(name: string, args: Record<string, unknown>, sessionId: string, callId?: string): Promise<unknown> {
+  if (callId !== undefined) z.string().min(1).max(256).parse(callId)
+  if (name === 'timeline_tree') {
+    const input = treeArguments.parse(args)
+    if (input.action === 'start') {
+      if (input.id !== undefined) throw new Error('The host assigns new tree IDs')
+      if (!input.title) throw new Error('Start requires a title')
+      createTimelineTree(sessionId, { title: input.title, description: input.description, idempotencyKey: callId })
+    } else {
+      if (input.title !== undefined || input.description !== undefined) throw new Error('Select accepts only an ID')
+      if (!input.id) throw new Error('Select requires an ID')
+      selectTimelineTree(sessionId, input.id)
+    }
+    await flushTimeline(sessionId)
+    const { view } = getTimeline(sessionId)
+    return { activeTree: view.activeTreeId, trees: view.trees.map(({ id, title }) => ({ id, title })) }
+  }
+  if (name === 'timeline_tasks') {
+    const input = tasksArguments.parse(args)
+    const tree = applyTimelinePatch(sessionId, { ...input, idempotencyKey: callId })
+    await flushTimeline(sessionId)
+    return { tree: tree.id, progress: readableTree(tree).progress, priorities: prioritizedTasks(getTimeline(sessionId).view.trees) }
+  }
+  if (name === 'timeline_reply') {
+    const note = replyTimelineDiscussion(sessionId, replyArguments.parse(args))
+    await flushTimeline(sessionId)
+    return { annotation: note.id, ...(note.control === undefined ? { resolved: true } : { replied: true, planState: note.control.outcome?.status ?? 'unconfirmed' }) }
+  }
+  if (name !== 'timeline_pull' && name !== 'timeline_read') throw new Error('Unknown Timeline tool: ' + name)
+  const { view } = getTimeline(sessionId)
+  if (name === 'timeline_pull') {
+    const input = pullArguments.parse(args)
+    const tree = view.trees.find(tree => tree.id === (input.tree ?? view.activeTreeId))
+    if (input.tree !== undefined && !tree) throw new Error('Unknown task tree')
+    const readable = tree ? readableTree(tree) : null
+    const leaves = readable?.tasks.filter(task => task.kind === 'leaf' && task.status !== 'retired') ?? []
+    const counts = { active: 0, pending: 0, blocked: 0, paused: 0, done: 0 }
+    for (const task of leaves) if (task.status !== 'retired') counts[task.status]++
+    const work = leaves.filter(task => task.status === 'active' || task.status === 'pending')
+    const blocked = leaves.filter(task => task.status === 'blocked')
+    const candidates = (work.length ? work : blocked).sort((a, b) => (a.effectivePriority ?? 'P4').localeCompare(b.effectivePriority ?? 'P4') || Number(b.status === 'active') - Number(a.status === 'active'))
+    return { tree: readable ? { id: readable.id, title: readable.title, progress: readable.progress } : null,
+      next: work.length ? 'work' : blocked.length ? 'recheck-blocked' : counts.paused ? 'paused' : leaves.length ? 'done' : 'plan', counts,
+      tasks: candidates.slice(0, input.limit).map(({ id, parent, title, status, done, note, effectivePriority }) => ({ id, parent, title, status, done, note, priority: effectivePriority })),
+      total: candidates.length, hasMore: candidates.length > input.limit, ...(view.error === null ? {} : { error: view.error }) }
+  }
+  const input = readArguments.parse(args)
+  if (input.annotation !== undefined || input.report !== undefined) {
+    if ([input.tree, input.task, input.status, input.limit].some(value => value !== undefined) || (input.annotation !== undefined && input.report !== undefined)) throw new Error('Read one report or annotation without other filters')
+    if (input.annotation !== undefined) {
+      const annotation = view.annotations.find(note => note.id === input.annotation)
+      if (!annotation) throw new Error('Unknown user annotation')
+      const target = annotation.target
+      const tree = target.kind === 'report' ? undefined : view.trees.find(tree => tree.id === target.tree)
+      const context = target.kind === 'report' ? view.reports.find(report => report.id === target.report) : !tree ? undefined : target.kind === 'tree' ? readableTree(tree) : readableTree(tree).tasks.find(task => task.id === target.task)
+      return { annotation, context }
+    }
+    const report = view.reports.find(report => report.id === input.report)
+    if (!report) throw new Error('Unknown Timeline report')
+    return { report, annotations: view.annotations.filter(note => note.target.kind === 'report' && note.target.report === report.id) }
+  }
+  const tree = view.trees.find(tree => tree.id === (input.tree ?? view.activeTreeId))
+  if (input.tree !== undefined && !tree) throw new Error('Unknown task tree')
+  const readable = tree ? readableTree(tree) : null
+  if (input.status !== undefined || input.limit !== undefined) {
+    if (input.task !== undefined) throw new Error('Use either task or a status query')
+    const status = input.status ?? 'unfinished', limit = input.limit ?? 12
+    const tasks = readable?.tasks.filter(task => task.kind === 'leaf' && (status === 'unfinished' ? !['done', 'retired'].includes(task.status) : task.status === status)).sort((a, b) => (a.effectivePriority ?? 'P4').localeCompare(b.effectivePriority ?? 'P4')) ?? []
+    return { tree: readable ? { id: readable.id, title: readable.title, progress: readable.progress } : null,
+      tasks: tasks.slice(0, limit).map(({ id, parent, title, status, done, note, priority, effectivePriority }) => ({ id, parent, title, status, done, note, priority, effectivePriority, openAnnotations: view.annotations.filter(note => note.reply === null && note.target.kind === 'task' && note.target.tree === tree?.id && note.target.task === id).length })),
+      total: tasks.length, hasMore: tasks.length > limit }
+  }
+  const task = input.task === undefined ? undefined : readable?.tasks.find(task => task.id === input.task)
+  if (input.task !== undefined && !task) throw new Error('Unknown task')
+  return { tree: task === undefined ? readable : { id: tree?.id, title: tree?.title, progress: readable?.progress }, ...(task ? { task } : {}),
+    trees: view.trees.map(({ id, title }) => ({ id, title })), reports: { total: view.reports.length, recent: view.reports.slice(-3) },
+    annotations: view.annotations.filter(note => note.target.kind !== 'report' && note.target.tree === tree?.id && (input.task === undefined || (note.target.kind === 'task' && note.target.task === input.task))), error: view.error }
+}

@@ -1,3 +1,7 @@
+import type { TimelineState } from "@/services/timeline/types";
+import type { SessionWorkflow } from "@/services/workflow/types";
+import type { PermissionMode } from "@/services/permissions";
+
 export type LLMProvider = string;
 
 export type LLMProtocol = "openai-chat-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai" | "bedrock-converse" | "pi-ai";
@@ -63,6 +67,9 @@ export interface ChatSession {
   updatedAt: number;
   config?: Partial<LLMConfig>;
   workspacePath?: string;
+  permissionMode?: PermissionMode;
+  workflow?: SessionWorkflow;
+  timeline?: TimelineState;
 }
 
 export interface StreamCallbacks {

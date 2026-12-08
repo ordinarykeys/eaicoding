@@ -85,6 +85,54 @@ function assertFits(messages, selected, budget) {
 }
 const traceUnchanged = (trace, before) => assert.equal(serialized(trace), before, 'Raw trace and its tool evidence must remain unchanged');
 
+test('manual force summarizes below pressure and preserves the latest balanced turn and system', async () => {
+  const system = message('force-system', 'system', 'Protected initial system prompt');
+  const latest = message('force-latest', 'user', 'Continue only unfinished work');
+  const tail = [latest, ...cycle('force-latest-tools'), message('force-answer', 'assistant', 'Latest verified answer')];
+  const history = [system, message('force-old-user', 'user', blob('Earlier exact requirements', 9000)), message('force-old-answer', 'assistant', blob('Earlier completed analysis', 9000)), ...tail];
+  const before = copy(history); const input = api.estimateAgentRequestTokens(history, config, tools); let calls = 0;
+  assert(input < config.contextWindow / 2, 'Fixture must be below the automatic threshold');
+  const budget = await api.compactAgentContext(history, config, tools, traceOf(), { force: true, summarize: async source => {
+    calls++; assert(!source.some(item => tail.some(recent => recent.id === item.id))); return 'Earlier agreed requirements and completed analysis remain in force.';
+  } });
+  assert.equal(calls, 1); assert.equal(budget.compactions, 1); assert.equal(budget.summaryCalls, 1); assertPaired(history); exactMessage(history, system);
+  for (const item of tail) exactMessage(history, item); assert.equal(memoryOf(history).length, 1);
+  assert(budget.inputTokens < input); assertFits(history, config, budget); assert(!history.some(item => item.id === 'force-old-answer'));
+  return { beforeTokens: input, afterTokens: budget.inputTokens, retainedTailMessages: tail.length, originalMessages: before.length };
+});
+
+test('manual force prices the complete retained turn before reserving summary output in an 8k window', async () => {
+  const system = message('small-force-system', 'system', 'Preserve exact system');
+  const recent = [message('small-force-user', 'user', 'u'.repeat(500)), message('small-force-answer', 'assistant', 'a'.repeat(7000))];
+  const history = [system, message('small-old-user', 'user', 'o'.repeat(2000)), message('small-old-answer', 'assistant', 'p'.repeat(2000)), ...recent];
+  let requestedOutput = 0;
+  const budget = await api.compactAgentContext(history, smallConfig, tools, traceOf(), { force: true, summarize: async (_messages, maxTokens) => { requestedOutput = maxTokens; return 'Preserve the earlier verified constraints.'; } });
+  assert(requestedOutput > 0 && requestedOutput < smallConfig.maxTokens); for (const item of recent) exactMessage(history, item); exactMessage(history, system); assertFits(history, smallConfig, budget);
+  return { requestedSummaryOutput: requestedOutput, retainedCharacters: recent.reduce((sum, item) => sum + item.content.length, 0), inputTokens: budget.inputTokens };
+});
+
+test('manual force rejects unsafe or non-shrinking summaries without replacing history', async () => {
+  for (const mode of ['no-earlier-history', 'not-smaller']) {
+    const history = [message('force-system', 'system', 'Keep system'), ...(mode === 'not-smaller' ? [message('old-force-user', 'user', 'Old'), message('old-force-answer', 'assistant', 'Earlier')] : []), message('force-user', 'user', 'Current request'), message('force-answer', 'assistant', 'Current answer')];
+    const before = serialized(history); let calls = 0;
+    await assert.rejects(api.compactAgentContext(history, config, tools, traceOf(), { force: true, summarize: async () => { calls++; return blob('A longer summary is not useful', 2000); } }), mode === 'no-earlier-history' ? /没有可安全压缩/ : /未减少/);
+    assert.equal(serialized(history), before); assert.equal(calls, mode === 'no-earlier-history' ? 0 : 1);
+  }
+  return { checked: ['no safe older range', 'non-shrinking summary'], originalHistoryPreserved: true };
+});
+
+test('manual force detects in-place message and trace mutation while summarizing', async () => {
+  for (const mode of ['content', 'trace']) {
+    const trace = traceOf(); const history = [message('old-force', 'assistant', blob('Earlier analysis', 9000), { agentTrace: trace }), message('current-force', 'user', 'Continue'), message('answer-force', 'assistant', 'Current answer')];
+    await assert.rejects(api.compactAgentContext(history, config, tools, traceOf(), { force: true, summarize: async () => {
+      if (mode === 'content') history[0].content += 'Newly edited content'; else history[0].agentTrace.goal = 'A changed trace goal';
+      return 'Keep the verified earlier decisions.';
+    } }), /历史发生变化/);
+    assert.equal(memoryOf(history).length, 0); assert.equal(history.length, 3);
+  }
+  return { protectedChanges: ['message.content', 'agentTrace.goal'] };
+});
+
 test('low pressure keeps exact history and never calls the summarizer', async () => {
   const replay = { role: 'assistant', api: 'openai-completions', provider: 'fixture', model: config.model, content: [{ type: 'text', text: 'Signed answer' }], timestamp: 1, stopReason: 'stop', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } };
   const history = [message('sys', 'system', 'Keep system'), message('u', 'user', 'Explain the existing design'), message('a', 'assistant', 'Signed answer', { providerMessage: replay })];

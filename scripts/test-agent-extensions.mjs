@@ -34,19 +34,27 @@ if (process.argv.includes('--mcp-fixture')) {
   const runtime = new AgentRuntime();
   try {
     await runtime.operate({ operation: 'validate' }, config);
-    await runtime.operate({ operation: 'scope.open', scopeId: 'fixture', workspaceRoot: workspace, readRoots: [source], outputRoots: [], readOnly: false }, config);
-    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config), /超出授权范围/);
-    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: source, write: true }] }, config), /超出授权范围/);
+    await runtime.operate({ operation: 'scope.open', scopeId: 'fixture', workspaceRoot: workspace, readRoots: [source], outputRoots: [], readOnly: false, permissionMode: 'workspace-write' }, config);
+    await runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config);
+    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: source, write: true }] }, config), /超出工作区/);
     await runtime.operate({ operation: 'scope.grant', scopeId: 'fixture', path: source, write: false }, config);
-    await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config), /超出授权范围/);
+    await runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config);
     const discovered = await runtime.operate({ operation: 'skills.list', scopeId: 'fixture' }, config);
     assert.equal(discovered.skills[0].name, 'sample-skill');
     assert.match((await runtime.operate({ operation: 'skills.load', scopeId: 'fixture', name: 'sample-skill', resource: 'reference.md' }, config)).content, /Fixture reference/);
     await assert.rejects(runtime.operate({ operation: 'skills.load', scopeId: 'fixture', name: 'sample-skill', resource: '../outside.txt' }, config), /技能资源超出/);
-    const command = await runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: process.execPath, args: ['-e', "process.stdout.write('command-ok')"], cwd: workspace }, config);
+    let sequence = 0;
+    const approvedCommand = async input => {
+      const gate = { operation: 'scope.call.open', scopeId: input.scopeId, callId: 'fixture-command-' + ++sequence, toolName: 'run_command', arguments: input, readOnly: false, unconfined: true, paths: [], runtimeRequest: input };
+      assert.equal((await runtime.operate(gate, config)).approvalRequired, true);
+      await runtime.operate({ ...gate, operation: 'scope.call.approve' }, config);
+      try { return await runtime.operate({ ...input, agentPermission: { scopeId: input.scopeId, callId: gate.callId } }, config); }
+      finally { await runtime.operate({ operation: 'scope.call.close', scopeId: input.scopeId, callId: gate.callId }, config); }
+    };
+    const command = await approvedCommand({ operation: 'command.run', scopeId: 'fixture', executable: process.execPath, args: ['-e', "process.stdout.write('command-ok')"], cwd: workspace });
     assert.equal(command.stdout, 'command-ok'); assert.equal(command.exitCode, 0);
-    await assert.rejects(runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: process.execPath, args: ['-e', ''], cwd: outside }, config), /超出授权范围/);
-    await assert.rejects(runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: 'not-allowed', args: [], cwd: workspace }, config), /不在白名单/);
+    await assert.rejects(runtime.operate({ operation: 'command.run', scopeId: 'fixture', executable: process.execPath, args: ['-e', ''], cwd: outside }, config), /单次批准/);
+    await assert.rejects(approvedCommand({ operation: 'command.run', scopeId: 'fixture', executable: 'not-allowed', args: [], cwd: workspace }), /不在白名单/);
     const listed = await runtime.operate({ operation: 'mcp.tools', scopeId: 'fixture', serverId: 'stdio' }, config);
     assert.deepEqual(listed.tools.map(tool => tool.name), ['echo']);
     const echoed = await runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'stdio', name: 'echo', arguments: { text: 'mcp-ok' } }, config);

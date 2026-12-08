@@ -73,6 +73,7 @@ interface SettingsState {
   /** UI theme. */
   theme: "dark" | "light";
   busyEnterBehavior: "queue" | "steer";
+  defaultPermissionMode: "read-only" | "workspace-write" | "danger-full-access";
   codeWorkView: boolean;
   deepseekWebEnabled: boolean;
   deepseekWebCount: number;
@@ -109,6 +110,7 @@ interface SettingsState {
   setSystemPrompt: (prompt: string) => void;
   setTheme: (theme: "dark" | "light") => void;
   setBusyEnterBehavior: (behavior: "queue" | "steer") => void;
+  setDefaultPermissionMode: (value: "read-only" | "workspace-write" | "danger-full-access") => void;
   setCodeWorkView: (enabled: boolean) => void;
   setDeepseekWebEnabled: (enabled: boolean) => void;
   setDeepseekWebCount: (count: number) => void;
@@ -180,6 +182,8 @@ export const useSettingsStore = create<SettingsState>()(
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
       theme: "light",
       busyEnterBehavior: "queue",
+      defaultPermissionMode: "danger-full-access",
+      setDefaultPermissionMode: (value) => { if (["read-only", "workspace-write", "danger-full-access"].includes(value)) set({ defaultPermissionMode: value }); },
       codeWorkView: true,
       deepseekWebEnabled: false,
       deepseekWebCount: 10,
@@ -311,7 +315,7 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: "eaicoding-settings",
       storage: createJSONStorage(() => idbStorage),
-      version: 10,
+      version: 11,
       migrate: (persistedState, fromVersion) => {
         if (!persistedState || typeof persistedState !== "object") {
           return persistedState;
@@ -352,6 +356,7 @@ export const useSettingsStore = create<SettingsState>()(
           profiles: normalizedProfiles,
           modelCatalogs: Object.fromEntries(normalizedProfiles.map(p => [p.id, p.models ?? DEFAULT_PROVIDER_PROFILE.models])),
           activeProfileId,
+          defaultPermissionMode: state.defaultPermissionMode === "read-only" || state.defaultPermissionMode === "workspace-write" ? state.defaultPermissionMode : "danger-full-access",
           systemPrompt: shouldReplaceSystemPrompt(state.systemPrompt)
             ? DEFAULT_SYSTEM_PROMPT
             : state.systemPrompt,
@@ -365,6 +370,7 @@ export const useSettingsStore = create<SettingsState>()(
         systemPrompt: s.systemPrompt,
         theme: s.theme,
         busyEnterBehavior: s.busyEnterBehavior,
+        defaultPermissionMode: s.defaultPermissionMode,
         codeWorkView: s.codeWorkView,
         deepseekWebEnabled: s.deepseekWebEnabled,
         deepseekWebCount: s.deepseekWebCount,

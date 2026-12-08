@@ -72,33 +72,67 @@ export class AgentRuntime {
     if (!input.scopeId || !input.workspaceRoot || !path.isAbsolute(input.workspaceRoot)) throw new Error('请先选择工作区');
     const root = await canonical(input.workspaceRoot);
     if (!(await stat(root)).isDirectory()) throw new Error('工作区不是目录');
-    const writable = await Promise.all([root, ...config.additionalRoots, ...(input.outputRoots ?? [])].map(canonical));
-    const readable = [...writable], readFiles = [], writeFiles = [];
-    for (const source of input.readRoots ?? []) {
-      const target = await canonical(source);
-      try { if ((await stat(target)).isDirectory()) readable.push(target); else readFiles.push(target); }
-      catch { readFiles.push(target); }
-    }
-    for (const directory of config.skillDirectories) readable.push(await canonical(directory));
-    this.scopes.set(input.scopeId, { root, writable, readable: [...new Set(readable)], readFiles, writeFiles, readOnly: !!input.readOnly });
+    const mode = input.readOnly ? 'read-only' : (input.permissionMode ?? 'danger-full-access');
+    this.validateMode(mode);
+    input.signal?.throwIfAborted();
+    if (this.scopes.has(input.scopeId)) throw new Error('权限作用域已存在');
+    this.scopes.set(input.scopeId, { root, mode, revision: 1, calls: new Map() });
     return { root };
   }
+  validateMode(mode) { if (!['read-only', 'workspace-write', 'danger-full-access'].includes(mode)) throw new Error('无效权限模式'); }
   scope(input) { const scope = this.scopes.get(input.scopeId); if (!scope) throw new Error('Agent 文件权限已失效，请恢复或重新开始任务'); return scope; }
-  async checkPath(input, file, write = false) {
+  update(input) {
+    this.validateMode(input.permissionMode);
     const scope = this.scope(input);
-    if (write && scope.readOnly) throw new Error('只读模式禁止修改');
+    if (scope.mode !== input.permissionMode) { scope.mode = input.permissionMode; scope.revision++; scope.calls.clear(); }
+    return { permissionMode: scope.mode, revision: scope.revision };
+  }
+  call(input) {
+    const scope = this.scope(input), permission = input.agentPermission;
+    if (!permission) return null;
+    if (permission.scopeId !== input.scopeId) throw new Error('调用权限作用域不匹配');
+    const call = scope.calls.get(permission.callId);
+    if (!call || call.revision !== scope.revision) throw new Error('调用权限已失效，请按当前模式重新执行');
+    if (!call.readOnly && scope.mode === 'read-only') throw new Error('只读模式禁止该操作');
+    return call;
+  }
+  async openCall(input) {
+    const scope = this.scope(input);
+    if (!input.callId || scope.calls.has(input.callId)) throw new Error('调用权限 ID 无效或重复');
+    if (scope.mode === 'read-only' && !input.readOnly) throw new Error('只读模式禁止修改、导出、编译和命令');
+    const paths = [];
+    for (const item of input.paths ?? []) paths.push({ path: await canonical(path.resolve(scope.root, item.path)), write: !!item.write });
+    if (scope.mode === 'read-only' && !input.readOnly) throw new Error('只读模式禁止修改、导出、编译和命令');
+    const outside = paths.some(item => item.write && !within(item.path, scope.root));
+    const approvalRequired = scope.mode === 'workspace-write' && (outside || (!input.readOnly && !!input.unconfined));
+    scope.calls.set(input.callId, { revision: scope.revision, readOnly: !!input.readOnly, unconfined: !!input.unconfined, approved: false, approvalRequired, toolName: input.toolName, arguments: JSON.stringify(input.arguments), runtimeRequest: input.runtimeRequest, paths });
+    return { approvalRequired, reason: outside ? '本次调用将写入工作区外的路径' : '本次命令、构建或外部工具没有进程隔离，需要批准执行' };
+  }
+  approveCall(input) {
+    const scope = this.scope(input), call = scope.calls.get(input.callId);
+    if (!call || call.revision !== scope.revision || scope.mode === 'read-only' || call.toolName !== input.toolName || call.arguments !== JSON.stringify(input.arguments)) throw new Error('批准已失效或调用参数改变');
+    call.approved = true;
+    return {};
+  }
+  requireUnconfined(input) {
+    const scope = this.scope(input), call = this.call(input);
+    if (scope.mode === 'read-only') throw new Error('只读模式禁止该操作');
+    if (scope.mode === 'workspace-write' && (!call?.approved || !call.unconfined)) throw new Error('本次调用需要用户单次批准，工作目录不能隔离命令或 MCP 写入');
+    if (call?.runtimeRequest) for (const [key, value] of Object.entries(call.runtimeRequest)) {
+      if (JSON.stringify(input[key]) !== JSON.stringify(value)) throw new Error('批准的调用参数不匹配：' + key);
+    }
+  }
+  async checkPath(input, file, write = false) {
+    const scope = this.scope(input), call = this.call(input);
+    if (write && (scope.mode === 'read-only' || call?.readOnly)) throw new Error('只读模式禁止修改');
     const target = await canonical(path.resolve(scope.root, file));
-    const roots = write ? scope.writable : scope.readable;
-    const exact = write ? scope.writeFiles : scope.readFiles;
-    if (!roots.some(root => within(target, root)) && !exact.includes(normalized(target))) throw new Error('路径超出授权范围：' + file + '。请在 Agent 设置中添加目录或使用工作区内的路径。');
+    if (write && scope.mode === 'workspace-write' && !within(target, scope.root) && !call?.approved) throw new Error('路径超出工作区，需要针对本次调用批准：' + file);
     return target;
   }
   async grant(input) {
-    const scope = this.scope(input), target = await canonical(input.path), write = !!input.write;
-    if (write && scope.readOnly) throw new Error('只读模式禁止授权写入');
-    const list = write ? scope.writeFiles : scope.readFiles, key = normalized(target);
-    if (!list.includes(key)) list.push(key);
-    return { path: target, write };
+    const target = await this.checkPath(input, input.path, !!input.write);
+    // Native selection does not mint a permanent writable root or file grant.
+    return { path: target, write: !!input.write };
   }
   async check(input) {
     const checked = [];
@@ -188,11 +222,13 @@ export class AgentRuntime {
   }
   async command(input, config) {
     const scope = this.scope(input);
-    if (scope.readOnly || !config.commandsEnabled) throw new Error('命令执行未启用或当前是只读模式');
+    if (!config.commandsEnabled) throw new Error('命令执行未启用');
+    this.requireUnconfined(input);
     const executable = String(input.executable ?? '');
     if (!config.allowedExecutables.some(value => normalized(value) === normalized(executable))) throw new Error('命令不在白名单中：' + executable);
     if (!Array.isArray(input.args) || input.args.some(value => typeof value !== 'string' || value.includes(String.fromCharCode(0)))) throw new Error('命令参数必须是字符串数组');
     const cwd = await this.checkPath(input, input.cwd || scope.root, true);
+    this.requireUnconfined(input);
     let exe = executable, args = input.args;
     // .cmd shims cannot be spawned directly on Windows. Pass arguments as data,
     // never interpolate them into shell source.
@@ -222,7 +258,11 @@ export class AgentRuntime {
   }
   server(input, config) { const server = config.mcpServers.find(s => s.id === input.serverId && s.enabled); if (!server) throw new Error('MCP 服务器未启用或已移除'); return server; }
   async mcp(input, config) {
+    const scope = this.scope(input);
     const server = this.server(input, config);
+    if (input.operation === 'mcp.call' && server.allowedTools?.length && !server.allowedTools.includes(input.name)) throw new Error('MCP 工具未获授权');
+    if (input.operation === 'mcp.call' && !server.readOnlyTools?.includes(input.name)) this.requireUnconfined(input);
+    this.call(input);
     const entry = await this.connect(server, input.signal);
     const { client } = entry;
     const options = { signal: input.signal, timeout: 120_000, maxTotalTimeout: 600_000, resetTimeoutOnProgress: true };
@@ -235,9 +275,8 @@ export class AgentRuntime {
       }
       return { serverId: server.id, tools: tools.slice(0, 200).map(tool => ({ ...tool, readOnly: server.readOnlyTools?.includes(tool.name) ?? false })) };
     }
-    const scope = this.scope(input);
     if (input.operation === 'mcp.call') {
-      if (scope.readOnly && !server.readOnlyTools?.includes(input.name)) throw new Error('只读模式下，该 MCP 工具未被用户标记为只读');
+      if (scope.mode === 'read-only' && !server.readOnlyTools?.includes(input.name)) throw new Error('只读模式下，该 MCP 工具未被用户标记为只读');
       if (server.allowedTools?.length && !server.allowedTools.includes(input.name)) throw new Error('MCP 工具未获授权');
       if (!entry.validators.has(input.name)) {
         const { tools } = await this.mcp({ ...input, operation: 'mcp.tools' }, config);
@@ -247,6 +286,8 @@ export class AgentRuntime {
       }
       const validate = entry.validators.get(input.name);
       if (!validate(input.arguments ?? {})) throw new Error('MCP 参数不符合 Schema：' + ajv.errorsText(validate.errors));
+      if (!server.readOnlyTools?.includes(input.name)) this.requireUnconfined(input);
+      this.call(input);
       const result = await client.callTool({ name: input.name, arguments: input.arguments ?? {} }, undefined, options);
       return { ...bounded(result), isError: !!result.isError };
     }
@@ -260,6 +301,10 @@ export class AgentRuntime {
     if (input.operation === 'validate') return validateRuntimeSettings(config);
     if (input.operation === 'scope.open') return this.open(input, config);
     if (input.operation === 'scope.close') { this.scopes.delete(input.scopeId); return {}; }
+    if (input.operation === 'scope.update') return this.update(input);
+    if (input.operation === 'scope.call.open') return this.openCall(input);
+    if (input.operation === 'scope.call.approve') return this.approveCall(input);
+    if (input.operation === 'scope.call.close') { this.scope(input).calls.delete(input.callId); return {}; }
     if (input.operation === 'scope.check') return this.check(input);
     if (input.operation === 'scope.grant') return this.grant(input);
     if (input.operation === 'skills.list') return this.skills(input, config);

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 import type { AgentTrace, ChatMessage, ChatSession } from "@/types/llm";
+import { useSettingsStore } from "@/stores/settings";
 import { splitChatJsonStorage } from "@/stores/chat-storage";
 import { deriveSessionTitle, shouldReplaceSessionTitle } from "@/lib/session-title";
 
@@ -13,6 +14,7 @@ interface ChatState {
   deleteSession: (id: string) => void;
   renameSession: (id: string, title: string) => void;
   setWorkspace: (id: string, path: string) => void;
+  updateSession: (id: string, patch: Partial<Pick<ChatSession, "permissionMode" | "workflow" | "timeline">>) => void;
   setActiveSession: (id: string) => void;
   clearAll: () => void;
 
@@ -36,6 +38,7 @@ export const useChatStore = create<ChatState>()(
           id,
           title,
           messages: [],
+          permissionMode: useSettingsStore.getState().defaultPermissionMode,
           createdAt: now,
           updatedAt: now,
         };
@@ -67,6 +70,9 @@ export const useChatStore = create<ChatState>()(
       setActiveSession: (id) => set({ activeSessionId: id }),
       setWorkspace: (id, path) => set(s => ({ sessions: s.sessions.map(session => session.id === id
         ? { ...session, workspacePath: path, updatedAt: Date.now() } : session) })),
+
+      updateSession: (id, patch) => set(state => ({ sessions: state.sessions.map(session => session.id === id
+        ? { ...session, ...patch, updatedAt: Date.now() } : session) })),
 
       clearAll: () => set({ sessions: [], activeSessionId: null }),
 

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { invokeTask, throwIfAborted } from "@/services/tauri-task";
+import { invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { useSettingsStore } from "@/stores/settings";
 import {
   findEplSourceDiagnostics,
@@ -17,6 +17,11 @@ import type {
   ReadFileResult,
   WriteTextResult,
 } from "@/services/agent/tools";
+
+import { withAgentPermission } from '@/services/permissions';
+function invokeTask<T>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  return nativeInvokeTask<T>(command, withAgentPermission(args, signal), signal);
+}
 
 const SNAPSHOT_READ_MAX_CHARS = 8_000_000;
 const DIFF_READ_MAX_CHARS = 8_000_000;
@@ -384,12 +389,13 @@ async function writeTextFile(
   filePath: string,
   content: string,
   encoding: "gbk" | "utf-8" = "utf-8",
+  signal?: AbortSignal,
 ): Promise<WriteTextResult> {
-  return invoke<WriteTextResult>("write_text_file", {
+  return invokeTask<WriteTextResult>("write_text_file", {
     filePath,
     content,
     encoding,
-  });
+  }, signal);
 }
 
 async function runStage<T>(
@@ -478,6 +484,7 @@ function compactSourceLikeObject(value: unknown): unknown {
 }
 
 async function createSnapshot(input: {
+  signal?: AbortSignal;
   workflowId: string;
   goal: string;
   ecodeDir: string;
@@ -516,7 +523,7 @@ async function createSnapshot(input: {
     files,
   };
   const path = snapshotPathFor(input.ecodeDir, input.workflowId);
-  await writeTextFile(path, JSON.stringify(snapshot, null, 2), "utf-8");
+  await writeTextFile(path, JSON.stringify(snapshot, null, 2), "utf-8", input.signal);
   return { snapshot, snapshotPath: path };
 }
 
@@ -532,8 +539,8 @@ async function readSnapshot(path: string): Promise<ClosedLoopSnapshot> {
   return parsed;
 }
 
-async function writeWorkflowState(state: ClosedLoopWorkflowState): Promise<string> {
-  await writeTextFile(state.statePath, JSON.stringify(state, null, 2), "utf-8");
+async function writeWorkflowState(state: ClosedLoopWorkflowState, signal?: AbortSignal): Promise<string> {
+  await writeTextFile(state.statePath, JSON.stringify(state, null, 2), "utf-8", signal);
   return state.statePath;
 }
 
@@ -937,6 +944,7 @@ export async function startProjectClosedLoopWorkflow(
       "Capturing rollback snapshot",
       input.onStatus,
       () => createSnapshot({
+        signal: input.signal,
         workflowId,
         goal,
         ecodeDir: ecodeDir!,
@@ -965,7 +973,7 @@ export async function startProjectClosedLoopWorkflow(
       baseline,
     };
     await stage(logs, "write_workflow_state", "Writing closed-loop workflow state", input.onStatus, () =>
-      writeWorkflowState(state));
+      writeWorkflowState(state, input.signal));
 
     const readyForEdit = baseline ? baseline.success : true;
     const recommendedReads = recommendedReadsFrom(projectMap, analysis, contextPack);
@@ -1047,6 +1055,7 @@ export async function finishProjectClosedLoopWorkflow(
       reportPath,
       JSON.stringify({ workflowId, ecodeDir, snapshotPath, changedFiles, preflightFindings, repairInstruction }, null, 2),
       "utf-8",
+      input.signal,
     ).catch(() => {});
     return {
       success: false,
@@ -1096,14 +1105,14 @@ export async function finishProjectClosedLoopWorkflow(
     repairInstruction,
   };
   await stage(logs, "write_build_report", "Writing build report", input.onStatus, () =>
-    writeTextFile(reportPath, JSON.stringify(resultWithoutLogs, null, 2), "utf-8"));
+    writeTextFile(reportPath, JSON.stringify(resultWithoutLogs, null, 2), "utf-8", input.signal));
 
   if (state) {
     await writeWorkflowState({
       ...state,
       updatedAt: Date.now(),
       buildReportPath: reportPath,
-    });
+    }, input.signal);
   }
 
   return {
@@ -1152,7 +1161,7 @@ export async function restoreClosedLoopSnapshot(
   await stage(logs, "restore_files", "Restoring source files from snapshot", input.onStatus, async () => {
     for (const file of snapshot.files) {
       throwIfAborted(input.signal);
-      await writeTextFile(file.path, file.content, encodingForWrite(file.encoding));
+      await writeTextFile(file.path, file.content, encodingForWrite(file.encoding), input.signal);
       restoredFiles.push(file.path);
     }
     return { restored: restoredFiles.length };

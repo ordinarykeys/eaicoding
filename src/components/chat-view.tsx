@@ -52,6 +52,17 @@ import { useChatStore, useActiveSession } from "@/stores/chat";
 import { flushChatStorage, setChatPersistThrottling } from "@/stores/chat-storage";
 import { useSettingsStore } from "@/stores/settings";
 import { startAgentRun } from "@/services/agent/runner";
+import { WorkflowDialogs, WorkflowStatus } from "@/components/workflow";
+import { TimelineProgress, TimelinePanel } from "@/components/timeline";
+import { ToolApprovalDialog } from "@/components/tool-approval";
+import { compactSession } from "@/services/agent/manual-compaction";
+import { claimSessionActivity, isSessionBusy } from "@/services/agent/session-activity";
+import { finishGoalRun, getSessionWorkflow, isPlanMode, isGoalRoundClaimCurrent, stopGoalContinuation, createGoal, enterPlanMode } from "@/services/workflow/session";
+import type { GoalRoundClaim } from "@/services/workflow/types";
+import { useGoalContinuation, notifyGoalContinuation } from "@/hooks/use-goal-continuation";
+import { recordTimelineActivity } from "@/services/timeline/reports";
+import { mountTimelineReports } from "@/services/timeline-host";
+import "@/styles/session-workflow-host.css";
 import { readExecutionSnapshot, type ExecutionSnapshot } from '@/services/agent/execution-store';
 import { DesktopPet, emitPet } from "@/components/desktop-pet";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -62,6 +73,8 @@ import { deriveSessionTitle, getSessionDisplayTitle } from "@/lib/session-title"
 import { useVirtualWindow } from "@/hooks/use-virtual-window";
 import type {
   AgentTrace,
+  AgentApprovalRequest,
+  AgentApprovalDecision,
   AgentUserChoiceRequest,
   ChatMessage,
   ToolCall,
@@ -93,6 +106,34 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   const codeWorkView = useSettingsStore(s => s.codeWorkView);
   const [conversationView, setConversationView] = useState<"chat" | "trajectory">("chat");
   const [reviewMessageId, setReviewMessageId] = useState<string | null>(null);
+  const [workflowDialog, setWorkflowDialog] = useState<{ sessionId: string | null; action: "goal" | "plan" | null }>({ sessionId: null, action: null });
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const timelineRequested = useRef<string | null>(null);
+  const timelineSeen = useRef(new Set<string>());
+  const workflowReady = useRef(new Set<string>());
+  const compactions = useRef(new Map<string, AbortController>());
+  const approvals = useRef(new Map<string, { request: AgentApprovalRequest; resolve: (value: AgentApprovalDecision) => void }>());
+  const [, setApprovalRevision] = useState(0);
+  const settleApproval = useCallback((sid: string, decision: AgentApprovalDecision) => {
+    const pending = approvals.current.get(sid); if (!pending) return;
+    approvals.current.delete(sid); pending.resolve(decision); setApprovalRevision(value => value + 1);
+  }, []);
+  useEffect(() => mountTimelineReports(), []);
+  useEffect(() => () => {
+    for (const controller of compactions.current.values()) controller.abort();
+    for (const item of approvals.current.values()) item.resolve({ verdict: "reject", reason: "会话界面已关闭" });
+    approvals.current.clear();
+  }, []);
+  useEffect(() => {
+    setWorkflowDialog(previous => previous.sessionId && previous.sessionId !== activeSessionId ? { ...previous, action: null } : previous);
+    setTimelineOpen(!!activeSessionId && timelineRequested.current === activeSessionId);
+    timelineRequested.current = null;
+  }, [activeSessionId]);
+  useEffect(() => {
+    if (!activeSessionId || !session?.timeline?.view.trees.length || timelineSeen.current.has(activeSessionId)) return;
+    timelineSeen.current.add(activeSessionId);
+    if (window.innerWidth > 768) { setPreviewVisible(false); setTimelineOpen(true); }
+  }, [activeSessionId, session?.timeline?.view.trees.length]);
 
   // A run and its inbox belong to one conversation, including while hidden.
   const runs = useRef(new Map<string, {
@@ -119,6 +160,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   })), [draftKey]);
   const currentRun = activeSessionId ? runs.current.get(activeSessionId) : undefined;
   const isStreaming = Boolean(currentRun);
+  const compacting = !!activeSessionId && compactions.current.has(activeSessionId);
   const statusLine = currentRun?.status;
   const [selectedPreviewId, setSelectedPreviewId] = useState<string | null>(null);
   const [previewVisible, setPreviewVisible] = useState(false);
@@ -305,6 +347,8 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     files?: string[];
     sessionId?: string;
     resumeSnapshot?: ExecutionSnapshot;
+    source?: "human" | "goal" | "runtime";
+    goalRound?: GoalRoundClaim;
     onAccepted?: () => void;
   }) => {
     const text = options.text.trim();
@@ -312,11 +356,17 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     if (!text && files.length === 0) return;
     const store = useChatStore.getState();
     const sid = options.sessionId ?? store.activeSessionId ?? store.createSession(deriveSessionTitle(text));
-    if (runs.current.has(sid) || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
+    if (runs.current.has(sid) || compactions.current.has(sid) || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
+    if (options.goalRound && !isGoalRoundClaimCurrent(sid, options.goalRound)) return;
+    const releaseActivity = claimSessionActivity(sid, "run");
+    if (!releaseActivity) return;
+    let finalOutcome: AgentTrace["outcome"] = "error";
+    const timelineToolBase = useChatStore.getState().sessions.find(item => item.id === sid)?.timeline?.toolCount ?? 0;
     // Lock before awaiting configuration: only this conversation becomes busy.
     const run = { status: "正在思考" as string | null, handle: null as ReturnType<typeof startAgentRun> | null,
       accountRequest: false, cancelled: false, cancelFrame: () => {} };
     runs.current.set(sid, run);
+    workflowReady.current.delete(sid);
     blockedQueues.current.add(sid);
     notifyRuns();
     let assistantMsgId: string | undefined;
@@ -345,18 +395,32 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       if (!config) { if (visible()) toast.error("请先登录 DeepSeek 或添加模型提供商"); return; }
       run.accountRequest = !config.profileId;
       if (run.accountRequest && !useDeepSeekAccount.getState().view.signedIn) return;
+      if (options.goalRound && !isGoalRoundClaimCurrent(sid, options.goalRound)) return;
+      await flushChatStorage();
+      if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
       const userContent = messageWithFiles(text, files);
       options.onAccepted?.();
       if (visible()) { toLatest(); emitPet({ state: "thinking", bubble: "Thinking..." }); }
       setChatPersistThrottling(true);
-      appendMessage(sid, { role: "user", content: userContent });
+      appendMessage(sid, { role: "user", contextOrigin: options.source === "goal" || options.source === "runtime" ? "runtime" : "user", content: userContent });
       assistantMsgId = appendMessage(sid, { role: "assistant", content: "", isStreaming: true });
       const sessionSnapshot = useChatStore.getState().sessions.find(item => item.id === sid);
       const runWorkspace = options.resumeSnapshot?.workspaceRoot ?? sessionSnapshot?.workspacePath ?? defaultWorkspace;
       if (runWorkspace && !sessionSnapshot?.workspacePath) useChatStore.getState().setWorkspace(sid, runWorkspace);
       const history = (sessionSnapshot?.messages ?? []).filter(message => message.id !== assistantMsgId).slice(0, -1);
+      recordTimelineActivity(sid, { running: true });
       const handle = startAgentRun({
-        config, mode: "agent", userInput: userContent, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
+        config, mode: isPlanMode(getSessionWorkflow(sid)) ? "plan" : "agent", source: options.source ?? "human", goalRound: options.goalRound,
+        userInput: userContent, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
+        approveSourceEdits: useSettingsStore.getState().approveSourceEdits, unifiedToolApproval: true,
+        onApprovalRequest: request => {
+          if (run.cancelled) return Promise.resolve({ verdict: "reject" as const });
+          run.status = "等待工具执行审批"; notifyRuns();
+          return new Promise<AgentApprovalDecision>(resolve => {
+            const previous = approvals.current.get(sid); previous?.resolve({ verdict: "reject", reason: "审批已被新请求替代" });
+            approvals.current.set(sid, { request, resolve }); setApprovalRevision(value => value + 1);
+          });
+        },
         onStatus: status => {
           if (run.cancelled) return;
           run.status = status.replace(/^第 \d+\/\d+ 步：/, "").replace("模型推理中", "正在思考").replace(/^执行 ([a-z_]+)/, (_match, name: string) => toolLabel(name));
@@ -373,6 +437,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
           updateMessage(sid, assistantMsgId!, { content: "", reasoningContent: "", isStreaming: true, agentTrace: runningTrace, activeToolCallId });
         },
         onStep: (step, runningTrace) => {
+          recordTimelineActivity(sid, { running: true, toolCount: timelineToolBase + runningTrace.toolCallCount });
           cancelTokenFrame(); streamBuffer = ""; reasoningBuffer = "";
           updateMessage(sid, assistantMsgId!, { content: renderTraceForBubble(runningTrace, false), reasoningContent: "", isStreaming: true,
             agentTrace: runningTrace, activeToolCallId: undefined });
@@ -385,6 +450,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       run.handle = handle;
       notifyRuns();
       const trace = await handle.promise;
+      finalOutcome = trace.outcome;
       if (trace.outcome === "answer" && !run.cancelled) blockedQueues.current.delete(sid);
       acceptingTokens = false; cancelTokenFrame();
       updateMessage(sid, assistantMsgId, {
@@ -402,7 +468,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       } else if (trace.outcome === "aborted") {
         toast.info("已停止"); emitPet({ state: "idle", bubble: "Stopped" });
       } else if (trace.outcome === "needs_input") {
-        toast.info("请选择一个方案继续"); emitPet({ state: "notification", bubble: "请选择" });
+        toast.info(getSessionWorkflow(sid).plan.phase === "awaiting-approval" ? "计划已提交，等待确认" : "任务等待输入或继续"); emitPet({ state: "notification", bubble: "请确认" });
       } else {
         toast.error("执行失败，请查看回复中的原因"); emitPet({ state: "error", bubble: "Error" });
       }
@@ -413,7 +479,16 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       if (visible()) { toast.error(message); emitPet({ state: "error", bubble: "Interrupted" }); }
     } finally {
       acceptingTokens = false; cancelTokenFrame();
+      if (!run.cancelled && (finalOutcome === "answer" || finalOutcome === "needs_input")) workflowReady.current.add(sid);
+      else workflowReady.current.delete(sid);
       if (runs.current.get(sid) === run) runs.current.delete(sid);
+      settleApproval(sid, { verdict: "reject", reason: "本轮执行已结束" });
+      releaseActivity();
+      if (useChatStore.getState().sessions.some(item => item.id === sid)) {
+        recordTimelineActivity(sid, { running: false });
+        finishGoalRun(sid, run.cancelled ? "aborted" : finalOutcome, options.goalRound);
+      }
+      notifyGoalContinuation();
       setChatPersistThrottling(runs.current.size > 0);
       void flushChatStorage();
       notifyRuns();
@@ -435,11 +510,26 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     const text = input.trim();
     const files = attachedFiles;
     const sessionId = useChatStore.getState().activeSessionId;
+    if (!files.length && /^\/(?:goal|plan|compact|timeline)(?:\s|$)/.test(text) && !runs.current.has(sessionId ?? "")) {
+      const match = /^\/(goal|plan|compact|timeline)(?:\s+([\s\S]*))?$/.exec(text);
+      if (match) {
+        const command = match[1], body = match[2]?.trim();
+        setInput("");
+        if (command === "compact") { void handleCompact(); return; }
+        if (command === "timeline") { openTimeline(); return; }
+        const sid = sessionId ?? createSession();
+        if (!body) { setWorkflowDialog({ sessionId: sid, action: command as "goal" | "plan" }); return; }
+        if (command === "goal") createGoal(sid, { objective: body }); else enterPlanMode(sid);
+        void runAgentMessage({ text: body, sessionId: sid }); return;
+      }
+    }
+    if (sessionId && compactions.current.has(sessionId)) { toast.info("正在压缩上下文，请稍后发送"); return; }
     if (!text && files.length === 0) {
       if (alternate && sessionId) steerMessages(pendingMessages.filter(item => item.sessionId === sessionId));
       return;
     }
     if (sessionId && runs.current.has(sessionId)) {
+      stopGoalContinuation(sessionId);
       const preferred = useSettingsStore.getState().busyEnterBehavior;
       const behavior = alternate ? preferred === "queue" ? "steer" : "queue" : preferred;
       const item = { id: crypto.randomUUID(), sessionId, text, files };
@@ -447,6 +537,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       setInput(""); setAttachedFiles([]);
       return;
     }
+    if (sessionId) stopGoalContinuation(sessionId);
     const targetSessionId = sessionId ?? createSession(deriveSessionTitle(text));
     if (!sessionId) setDrafts(previous => ({ ...previous, "": { text: "", files: [] },
       [targetSessionId]: previous[draftKey] ?? { text: input, files },
@@ -461,10 +552,12 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
 
   useEffect(() => {
     const visited = new Set<string>();
-    for (const next of pendingMessages) {
+    const ordered = [...pendingMessages.filter(item => item.origin === "workflow"), ...pendingMessages.filter(item => item.origin !== "workflow")];
+    for (const next of ordered) {
       if (visited.has(next.sessionId)) continue;
       visited.add(next.sessionId);
-      if (runs.current.has(next.sessionId) || blockedQueues.current.has(next.sessionId)) continue;
+      if (runs.current.has(next.sessionId) || compactions.current.has(next.sessionId) || isSessionBusy(next.sessionId)) continue;
+      if (blockedQueues.current.has(next.sessionId) && !(next.origin === "workflow" && workflowReady.current.has(next.sessionId))) continue;
       void runAgentMessage({ ...next, onAccepted: () => setPendingMessages(previous => previous.filter(item => item.id !== next.id)) });
     }
   }, [pendingMessages, runRevision, runAgentMessage]);
@@ -489,6 +582,10 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   const handleStop = useCallback(() => {
     const sid = useChatStore.getState().activeSessionId;
     if (!sid) return;
+    stopGoalContinuation(sid);
+    workflowReady.current.delete(sid);
+    compactions.current.get(sid)?.abort();
+    settleApproval(sid, { verdict: "reject", reason: "用户停止任务" });
     const run = runs.current.get(sid);
     if (!run) return;
     blockedQueues.current.add(sid);
@@ -497,6 +594,41 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     notifyRuns();
     emitPet({ state: "idle", bubble: "Stopping" });
   }, [notifyRuns]);
+
+  useGoalContinuation({
+    run: (sid, round) => runAgentMessage({ text: round.prompt, sessionId: sid, source: "goal", goalRound: round.claim }),
+    isBusy: sid => runs.current.has(sid) || compactions.current.has(sid) || isSessionBusy(sid),
+    hasQueued: sid => pendingMessages.some(item => item.sessionId === sid),
+    onError: error => toast.error(`目标续跑已停止：${error instanceof Error ? error.message : String(error)}`),
+  });
+  const sendTimelineRequest = (text: string, sid: string) => {
+    if (!useChatStore.getState().sessions.some(item => item.id === sid)) return;
+    if (runs.current.has(sid) || compactions.current.has(sid) || isSessionBusy(sid)) {
+      stopGoalContinuation(sid);
+      setPendingMessages(previous => [...previous, { id: crypto.randomUUID(), sessionId: sid, text, files: [], origin: "workflow" }]);
+      return;
+    }
+    void runAgentMessage({ text, sessionId: sid });
+  };
+  const openWorkflow = (action: "goal" | "plan") => {
+    const sid = useChatStore.getState().activeSessionId ?? createSession();
+    setWorkflowDialog({ sessionId: sid, action });
+  };
+  const openTimeline = () => {
+    const sid = useChatStore.getState().activeSessionId ?? createSession();
+    timelineRequested.current = sid; setPreviewVisible(false); setTimelineOpen(true);
+  };
+  const handleCompact = async () => {
+    const sid = useChatStore.getState().activeSessionId;
+    if (!sid || runs.current.has(sid) || compactions.current.has(sid)) return;
+    const controller = new AbortController(); compactions.current.set(sid, controller); notifyRuns();
+    try {
+      const config = await resolveLLMConfig(); if (!config) throw new Error("请先配置模型");
+      await compactSession(sid, config, { signal: controller.signal, onStatus: text => { if (useChatStore.getState().activeSessionId === sid) toast.loading(text, { id: `compact:${sid}` }); } });
+      toast.success("上下文已压缩", { id: `compact:${sid}` });
+    } catch (error) { toast.error(controller.signal.aborted ? "上下文压缩已取消" : String(error instanceof Error ? error.message : error), { id: `compact:${sid}` }); }
+    finally { if (compactions.current.get(sid) === controller) compactions.current.delete(sid); notifyRuns(); notifyGoalContinuation(); }
+  };
 
   const handleReview = useCallback((id: string) => { setReviewMessageId(id); setWorkspaceTab("review"); setPreviewVisible(true); }, []);
   const handleResume = useCallback(async () => {
@@ -512,7 +644,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   return (
     <DocumentPreviewContext.Provider value={openPreview}>
 
-      <div className="chat-workspace relative h-full overflow-hidden bg-background" data-preview-open={previewVisible} data-workspace-focused={workspaceFocused && previewVisible}>
+      <div className="chat-workspace relative h-full overflow-hidden bg-background" data-preview-open={previewVisible} data-workspace-focused={workspaceFocused && previewVisible} data-timeline-open={timelineOpen}>
         <div
           className="harness-chat-column flex h-full min-w-0 flex-col transition-[padding] duration-200"
           data-empty={!session?.messages.length}
@@ -583,6 +715,11 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
           </ScrollArea>
 
           <div className="chat-composer-host relative shrink-0">
+            <div className="session-workflow-strip">
+              <WorkflowStatus sessionId={activeSessionId} onOpen={openWorkflow} onContinue={() => { if (activeSessionId) void runAgentMessage({ text: "继续当前目标，核对当前状态后完成剩余工作。", sessionId: activeSessionId }); }} />
+              {activeSessionId && <TimelineProgress sessionId={activeSessionId} onOpen={() => { setPreviewVisible(false); setTimelineOpen(value => !value); }} />}
+              {compacting && <div className="session-compaction-status" role="status"><span>正在压缩上下文…</span><button type="button" onClick={() => { if (activeSessionId) compactions.current.get(activeSessionId)?.abort(); }}>取消压缩</button></div>}
+            </div>
             <QueueDock key={activeSessionId} items={pendingMessages.filter(item => item.sessionId === activeSessionId)} running={isStreaming}
               onSend={sendQueuedMessage} onRemove={id => setPendingMessages(previous => previous.filter(item => item.id !== id))}
               onEdit={(id, text) => setPendingMessages(previous => previous.map(item => item.id === id ? { ...item, text } : item))} />
@@ -590,7 +727,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
             <ChatComposer value={input} onChange={setInput} onSend={alternate => void handleSend(alternate)} onStop={handleStop} running={isStreaming} hasQueue={pendingMessages.some(item => item.sessionId === activeSessionId)}
               files={attachedFiles} onAttach={() => void handleAttachFile()} onRemove={path => setAttachedFiles(files => files.filter(file => file !== path))}
               onNewChat={() => { createSession(); }}
-              focusKey={activeSessionId} />
+              focusKey={activeSessionId} compacting={compacting} onWorkflow={openWorkflow} onCompact={() => void handleCompact()} onTimeline={openTimeline} />
           </div>
         </div>
         <WorkspacePane key={activeSessionId ?? "empty"} root={workspace} visible={previewVisible} tab={workspaceTab} onTab={setWorkspaceTab}
@@ -612,6 +749,9 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
           />
         )}
         </WorkspacePane>
+        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={text => sendTimelineRequest(text, activeSessionId)} /></aside>}
+        <WorkflowDialogs key={`workflow:${activeSessionId ?? "empty"}`} sessionId={activeSessionId} busy={isStreaming || compacting} action={workflowDialog.sessionId === activeSessionId ? workflowDialog.action : null} onClose={() => setWorkflowDialog(previous => ({ ...previous, action: null }))} onStart={text => { const sid = workflowDialog.sessionId; if (sid) void runAgentMessage({ text, sessionId: sid }); }} />
+        <ToolApprovalDialog request={activeSessionId ? approvals.current.get(activeSessionId)?.request ?? null : null} onDecision={decision => { if (activeSessionId) settleApproval(activeSessionId, decision); }} onStop={handleStop} />
       </div>
 
     </DocumentPreviewContext.Provider>

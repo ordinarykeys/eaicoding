@@ -27,7 +27,7 @@ const traceOf = steps => ({ goal: '优化工程', steps, finalAnswer: '', outcom
 const code = '.版本 2\n.程序集 程序集1\n.子程序 _启动子程序, 整数型\n返回 (0)';
 try {
   await build({
-    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings'; export { DEFAULT_CONTEXT_WINDOW, DEFAULT_CUSTOM_MAX_TOKENS, resolveModelLimits } from '../lib/model-limits';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
+    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { useChatStore } from '../stores/chat'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings'; export { DEFAULT_CONTEXT_WINDOW, DEFAULT_CUSTOM_MAX_TOKENS, resolveModelLimits } from '../lib/model-limits';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
     outfile: path.join(temp, 'runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
     external: ['@huggingface/transformers', 'onnxruntime-node'],
     plugins: [{ name: 'inspect-runner-policies', setup(b) {
@@ -43,6 +43,7 @@ try {
     } }],
   });
   const api = await import(pathToFileURL(path.join(temp, 'runtime.mjs')).href);
+  const seedSession = id => api.useChatStore.setState(state => ({ sessions: [...state.sessions.filter(session => session.id !== id), { id, title: id, messages: [], createdAt: Date.now(), updatedAt: Date.now(), permissionMode: 'danger-full-access' }] }));
   for (const protocol of ['openai-chat-completions','openai-responses','anthropic-messages','google-generative-ai','bedrock-converse','pi-ai']) assert.equal(api.selectAgentToolTransport({ ...config, protocol }), 'native-openai-tools', protocol);
   console.log('PASS all configured protocols, including native OAuth/cloud providers, use native agent tools');
   assert.equal(api.isCompleteExample(code), true);
@@ -671,7 +672,7 @@ try {
   clearMocks();
   console.log('PASS actual runner compaction, summary usage, cross-turn replacement and cancellation before main inference');
 
-  const rawScope = "tool-output-runtime-fixture";
+  const rawScope = "tool-output-runtime-fixture"; seedSession(rawScope);
   const rawMarker = "ORIGINAL_MIDDLE_DETAIL_MUST_BE_READ_BACK";
   const rawText = "A".repeat(35000) + rawMarker + "B".repeat(35000);
   let archiveRounds = 0, mutationRuns = 0;
@@ -738,7 +739,7 @@ try {
   await api.clearToolOutputs(pageScope);
   console.log("PASS model-facing read/search budgets retain whole pages and cursors without losing any match");
 
-  const failedArchiveScope = "failed-tool-output-fixture";
+  const failedArchiveScope = "failed-tool-output-fixture"; seedSession(failedArchiveScope);
   const healthyFileTool = api.TOOL_REGISTRY.read_file;
   api.TOOL_REGISTRY.read_file = { readOnly: true, definition: { name: "read_file", description: "fixture", parameters: { type: "object", properties: {} } }, executor: async () => { globalThis.toolOutputIdbFixture.failNext("get"); return { success: true, stdout: rawText }; } };
   let failedArchiveRounds = 0; const failedArchiveStatuses = [];
@@ -754,7 +755,7 @@ try {
   assert.equal(failedArchive.steps[0].toolResults[0].outputArchiveFailed, true);
   assert.equal((await api.searchToolOutputs(failedArchiveScope, rawMarker)).coverage.totalRecords, 0);
   api.TOOL_REGISTRY.read_file = healthyFileTool; clearMocks();
-  const failedCommitScope = "failed-local-commit-fixture"; const oldToolHistory = [];
+  const failedCommitScope = "failed-local-commit-fixture"; seedSession(failedCommitScope); const oldToolHistory = [];
   for (let index = 0; index < 5; index++) {
     const id = "persist-call-" + index;
     const result = { toolCallId: id, toolName: "read_file", ok: true, content: { success: true, stdout: "completed-read-".repeat(600) }, durationMs: 1 };

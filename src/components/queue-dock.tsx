@@ -8,6 +8,7 @@ export interface QueuedMessage {
   sessionId: string;
   text: string;
   files: string[];
+  origin?: "workflow";
 }
 
 // Mirrors Harness QueueDock: one inline row; multiple rows collapse to a count.
