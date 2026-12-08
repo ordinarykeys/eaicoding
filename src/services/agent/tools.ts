@@ -1,11 +1,12 @@
 import { webTools } from "./web-tools";
 import { toolOutputTools } from "./tool-output-tools";
-import { checkToolPaths, checkScopedPaths, grantSelectedPath } from './extensions';
+import { checkToolPaths, checkScopedPaths, grantSelectedPath, extensionRequest, toolPermissionPaths } from './extensions';
+import { bindPermissionSignal, effectivePermissionMode, registerPermissionScope, withAgentPermission, type PermissionApprovalContext } from '@/services/permissions';
 import { validateToolArguments } from './tool-schema';
 import { invoke } from "@tauri-apps/api/core";
-import { abortError, invokeTask, throwIfAborted } from "@/services/tauri-task";
+import { abortable, abortError, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
+import type { AgentApprovalRequest, AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
 import type { EasyLanguageEnvScan } from "@/services/easy-language-env";
 import { useSettingsStore } from "@/stores/settings";
 import { JINGYI_ITEMS, type JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
@@ -24,6 +25,11 @@ import {
 } from "@/services/agent/closed-loop-workflow";
 
 // ---------------------------------------------------------------------------
+// Native invocation metadata comes from the executor signal, never model arguments.
+function invokeTask<T = unknown>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  return nativeInvokeTask<T>(command, withAgentPermission(args, signal), signal);
+}
+
 // Backend response shapes (mirror Rust structs in src-tauri/src/*).
 // Keep these aligned with ecode_parser.rs etc.
 // ---------------------------------------------------------------------------
@@ -244,8 +250,11 @@ interface EasyLanguageEnvScanResult extends EasyLanguageEnvScan {}
 // Tool execution context — what an executor can use beyond raw arguments.
 // ---------------------------------------------------------------------------
 
-export interface ToolExecContext {
+export interface ToolExecContext extends PermissionApprovalContext {
   scopeId?: string;
+  /** Runner-owned source review, combined with the same call permission confirmation. */
+  requireSourceApproval?: boolean;
+  sourceApprovalRequest?: AgentApprovalRequest;
   /** Set by the runner; model arguments never select an archive scope. */
   toolOutputScope?: string;
   toolOutputMaxChars?: number;
@@ -272,6 +281,8 @@ export type ToolExecutor = (
 
 export interface RegisteredTool {
   readOnly?: boolean;
+  unconfined?: boolean;
+  permissionRequest?: (args: Record<string, unknown>) => Record<string, unknown>;
   definition: ToolDefinition;
   executor: ToolExecutor;
 }
@@ -4468,7 +4479,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = Object.values(TOOL_REGISTRY).m
 /** Public entrypoint used by the agent runner. Always returns a ToolResult,
  *  even for invalid tool names — this lets the model see the failure on the
  *  next turn and recover (instead of crashing the whole run). */
-const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "read_tool_output", "search_tool_outputs", "parse_efile", "export_efile_to_ecode", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
+const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "read_tool_output", "search_tool_outputs", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
 export const isReadOnlyTool = (name: string, extensions?: Record<string, RegisteredTool>) => extensions?.[name]?.readOnly ?? READ_ONLY_TOOLS.has(name);
 
 const TOOL_EXEC_TIMEOUT_MS = 420_000;
@@ -4480,7 +4491,7 @@ export async function executeTool(
   ctx: ToolExecContext,
 ): Promise<ToolResult> {
   const startedAt = Date.now();
-  if (ctx.readOnly && !isReadOnlyTool(toolName, ctx.extensionTools)) {
+  if (effectivePermissionMode(ctx) === 'read-only' && !isReadOnlyTool(toolName, ctx.extensionTools)) {
     return { toolCallId, toolName, ok: false, content: { error: "当前为只读/计划模式，只能分析和给出建议，不能修改、生成或编译项目。" }, error: "只读模式禁止该操作", durationMs: 0 };
   }
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -4501,9 +4512,43 @@ export async function executeTool(
     };
   }
   const baseExecutor = entry.executor;
+  let permissionCallId: string | undefined;
+  let unbindPermission: (() => void) | undefined;
   try {
     throwIfAborted(controller.signal);
+    args = structuredClone(args);
     validateToolArguments(entry.definition, args);
+    const mode = effectivePermissionMode(ctx);
+    const readOnly = isReadOnlyTool(toolName, ctx.extensionTools);
+    if (mode === 'read-only' && !readOnly) throw new Error('只读模式禁止修改、导出、编译和命令');
+    if (mode !== 'danger-full-access' && !readOnly && !ctx.scopeId) throw new Error('缺少真实工作区权限作用域，已拒绝执行');
+    const paths = toolPermissionPaths(toolName, args);
+    if (toolName === 'apply_search_replace' && typeof args.patch === 'string') { const patch = parseSearchReplaceBlock(args.patch); if (patch) paths.push({ path: patch.path, write: true }); }
+    let scopeDecision: { approvalRequired: boolean; reason?: string } = { approvalRequired: false };
+    if (ctx.scopeId) {
+      registerPermissionScope(ctx.scopeId, ctx.sessionId, !!ctx.readOnly);
+      await extensionRequest({ operation: 'scope.update', scopeId: ctx.scopeId, permissionMode: mode }, controller.signal);
+      permissionCallId = crypto.randomUUID();
+      const unconfined = entry.unconfined ?? (!readOnly && !['save_text_file', 'apply_search_replace', 'pick_save_path'].includes(toolName));
+      scopeDecision = await extensionRequest({ operation: 'scope.call.open', scopeId: ctx.scopeId, callId: permissionCallId, toolName, arguments: args, readOnly, unconfined, paths, runtimeRequest: entry.permissionRequest?.(args) }, controller.signal);
+    }
+    const sourceApproval = ctx.requireSourceApproval && ['save_text_file', 'apply_search_replace'].includes(toolName);
+    if (scopeDecision.approvalRequired || sourceApproval) {
+      const sourceRequest = sourceApproval ? ctx.sourceApprovalRequest : undefined;
+      const scopeReason = scopeDecision.approvalRequired ? scopeDecision.reason ?? '本次调用需要权限确认' : undefined;
+      const request: AgentApprovalRequest = {
+        ...sourceRequest, toolName,
+        summary: [sourceRequest?.summary, scopeReason].filter(Boolean).join('；') || `源码写入需要确认：${toolName}`,
+        targetPath: sourceRequest?.targetPath ?? paths.find(item => item.write)?.path,
+        diffPreview: sourceRequest?.diffPreview ?? JSON.stringify(args, null, 2).slice(0, 12000),
+      };
+      const approved = ctx.requestPermissionApproval ? await abortable(ctx.requestPermissionApproval(request), controller.signal) : false;
+      throwIfAborted(controller.signal);
+      if (!approved) throw new Error('用户未批准本次调用，未执行任何操作');
+      if (effectivePermissionMode(ctx) !== mode) throw new Error('权限或规划状态已改变，原批准失效');
+      if (ctx.scopeId && permissionCallId) await extensionRequest({ operation: 'scope.call.approve', scopeId: ctx.scopeId, callId: permissionCallId, toolName, arguments: args }, controller.signal);
+    }
+    if (ctx.scopeId && permissionCallId) unbindPermission = bindPermissionSignal(controller.signal, { scopeId: ctx.scopeId, callId: permissionCallId });
     if (ctx.scopeId) {
       if (toolName === 'apply_search_replace') {
         const patch = typeof args.patch === 'string' ? parseSearchReplaceBlock(args.patch) : null;
@@ -4511,8 +4556,13 @@ export async function executeTool(
         if (target) await checkScopedPaths(ctx.scopeId, [{ path: target, write: true }], controller.signal);
       } else await checkToolPaths(toolName, args, { ...ctx, signal: controller.signal });
     }
+    const currentMode = effectivePermissionMode(ctx);
+    if (currentMode !== mode) {
+      if (ctx.scopeId) await extensionRequest({ operation: 'scope.update', scopeId: ctx.scopeId, permissionMode: currentMode }, controller.signal);
+      throw new Error('权限或规划状态已改变，原调用许可失效');
+    }
     const content = await Promise.race([
-      baseExecutor(args, { ...ctx, signal: controller.signal }),
+      baseExecutor(args, { ...ctx, permissionMode: mode, readOnly: mode === 'read-only', signal: controller.signal }),
       new Promise<never>((_, reject) => {
         controller.signal.addEventListener("abort", () => reject(abortError()), { once: true });
         timeoutId = setTimeout(
@@ -4547,6 +4597,8 @@ export async function executeTool(
       durationMs: Date.now() - startedAt,
     };
   } finally {
+    if (permissionCallId && ctx.scopeId) { try { await extensionRequest({ operation: 'scope.call.close', scopeId: ctx.scopeId, callId: permissionCallId }); } catch { /* The run scope may already have closed on cancellation. */ } }
+    unbindPermission?.();
     ctx.signal?.removeEventListener("abort", cancel);
     if (timeoutId !== undefined) {
       clearTimeout(timeoutId);

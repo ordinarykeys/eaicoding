@@ -38,6 +38,7 @@ import {
   type EasyLanguageEnvScan,
 } from "@/services/easy-language-env";
 const AgentCheckpointPanel = lazy(() => import("./agent-checkpoint-panel"));
+import { DefaultPermissionRow } from "@/components/permission-select";
 const AgentSettings = lazy(() => import('./agent-settings'));
 const ModuleLibraryPanel = lazy(() => import("@/components/module-library-panel"));
 const AccountCenter = lazy(() => import("@/components/account-center"));
@@ -181,6 +182,7 @@ function CodingPreferences() {
   const codeWorkView = useSettingsStore(s => s.codeWorkView);
   const setCodeWorkView = useSettingsStore(s => s.setCodeWorkView);
   return <section className="settings-coding-preferences">
+    <DefaultPermissionRow />
     <label className="settings-coding-row"><div><div>启用新版 Web 搜索 API</div><p>通过已登录的 DeepSeek 账号搜索资料、抓取网页；从下次工具调用生效</p></div><input type="checkbox" role="switch" aria-label="启用新版 Web 搜索 API" className="settings-switch" checked={webEnabled} onChange={event => setWebEnabled(event.target.checked)} /></label>
     {webEnabled && <label className="settings-coding-row"><div><div>每次搜索结果数</div><p>1–50 条，默认 10 条。仅在任务需要时由 AI 调用，模块接口仍优先检索本地模块库。</p></div><input type="number" aria-label="每次搜索结果数" min={1} max={50} value={webCount} onChange={event => setWebCount(Number(event.target.value))} style={{ width: 64 }} /></label>}
     <div className="settings-coding-row"><div><div>繁忙时的发送行为</div><p>智能体运行时 Enter 键和发送按钮的行为；Ctrl+Enter 使用另一行为</p></div>

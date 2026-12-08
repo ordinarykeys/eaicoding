@@ -18,6 +18,11 @@
     "test:agent-runtime": "node scripts/test-agent-runtime.mjs",
     "test:agent-extensions": "node scripts/test-agent-extensions.mjs",
     "test:context-compaction": "node scripts/test-context-compaction.mjs",
+    "test:manual-compaction": "node scripts/test-manual-compaction.mjs",
+    "test:workflow": "node --unhandled-rejections=strict scripts/test-workflow.mjs",
+    "test:timeline": "node scripts/test-timeline.mjs",
+    "test:timeline-host": "node --unhandled-rejections=strict scripts/test-timeline-host.mjs",
+    "test:session-permissions": "node scripts/test-session-permissions.mjs",
     "test:tool-output-store": "node scripts/test-tool-output-store.mjs",
     "test:tool-output-compaction": "node scripts/test-tool-output-compaction.mjs",
     "test:turn-folding": "node scripts/test-turn-folding.mjs",
@@ -76,6 +81,7 @@
     "sonner": "^2.0.0",
     "tailwind-merge": "^3.0.2",
     "yaml": "2.9.1",
+    "zod": "4.6.7",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

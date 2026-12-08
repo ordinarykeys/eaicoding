@@ -236,18 +236,11 @@ pub async fn agent_runtime_save_settings(
 #[tauri::command]
 pub async fn agent_runtime_request(
     app: AppHandle,
-    mut input: Value,
+    input: Value,
     request_id: Option<String>,
 ) -> Result<Value, String> {
     if serde_json::to_vec(&input).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
         return Err("Agent 请求过大".into());
-    }
-    if input["operation"] == "scope.open" {
-        let base = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-        let roots = input["outputRoots"].as_array_mut().ok_or("缺少输出目录")?;
-        for directory in ["auto-runs", "ecode", "generated-ecode"] {
-            roots.push(json!(base.join(directory).to_string_lossy()));
-        }
     }
     if input["operation"] == "scope.grant" {
         let path = input["path"]
@@ -257,7 +250,18 @@ pub async fn agent_runtime_request(
             return Err("无效文件路径".into());
         }
     }
-    request(&app, input, settings(&app).await?, request_id).await
+    let config = settings(&app).await?;
+    crate::session_permissions::prepare_runtime(&input)?;
+    let result = request(&app, input.clone(), config, request_id).await;
+    if result.is_err() {
+        let cleanup = match input["operation"].as_str() {
+            Some("scope.open") => Some(json!({ "operation": "scope.close", "scopeId": input["scopeId"] })),
+            Some("scope.call.open") => Some(json!({ "operation": "scope.call.close", "scopeId": input["scopeId"], "callId": input["callId"] })),
+            _ => None,
+        };
+        if let Some(cleanup) = cleanup { let _ = crate::session_permissions::prepare_runtime(&cleanup); }
+    }
+    result
 }
 
 #[cfg(test)]

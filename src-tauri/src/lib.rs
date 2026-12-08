@@ -13,6 +13,7 @@ mod local_files;
 mod model_providers;
 mod model_runtime;
 mod process_tree;
+mod session_permissions;
 mod system_tray;
 mod task_cancel;
 mod window_effects;
@@ -125,6 +126,12 @@ pub fn run() {
                 if invoke.message.webview_ref().label() != "main" {
                     invoke.resolver.reject("网页无权调用桌面应用命令");
                     return true;
+                }
+                if let tauri::ipc::InvokeBody::Json(payload) = invoke.message.payload() {
+                    if let Err(error) = session_permissions::check_invoke(invoke.message.command(), payload) {
+                        invoke.resolver.reject(error);
+                        return true;
+                    }
                 }
                 handler(invoke)
             }

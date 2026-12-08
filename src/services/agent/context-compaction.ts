@@ -18,6 +18,7 @@ interface SummaryOptions {
   signal?: AbortSignal;
   idleTimeoutMs?: number;
   onStatus?: (status: string) => void;
+  manual?: boolean;
   onUsage?: (usage: TokenUsage) => void;
   onProvider?: (provider: BaseLLMProvider | null) => void;
 }
@@ -53,7 +54,7 @@ export function createContextSummarizer(config: LLMConfig, options: SummaryOptio
       if (idleTimer !== undefined) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => { stop(); rejectTimeout(new Error('上下文摘要请求等待响应超时，原始历史已保留。')); }, options.idleTimeoutMs ?? 600_000);
     };
-    options.onStatus?.('上下文接近上限，正在生成交接摘要');
+    options.onStatus?.(options.manual ? '正在手动压缩上下文，生成交接摘要' : '上下文接近上限，正在生成交接摘要');
     options.onProvider?.(provider);
     signal?.addEventListener('abort', stop, { once: true });
     try {

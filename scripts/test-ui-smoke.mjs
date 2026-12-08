@@ -13,6 +13,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { build } from "esbuild";
 import { assertNoUnexpectedTooltips, runContextMeterTests } from "./test-context-meter.mjs";
+import { runWorkflowUiTests } from "./test-workflow-ui.mjs";
 
 // Uses an installed Playwright or the desktop app's bundled browser runtime.
 const { chromium } = process.env.EAICODING_PLAYWRIGHT_MODULE
@@ -76,6 +77,7 @@ mockIPC((cmd, args) => {
   if (cmd === 'agent_runtime_settings') return structuredClone(window.fixtureAgentSettings);
   if (cmd === 'agent_runtime_save_settings') { window.fixtureAgentSettings = structuredClone(args.config); return structuredClone(args.config); }
   if (cmd === 'agent_runtime_request') {
+    if (window.fixtureWorkflowRuntime) { const result = window.fixtureWorkflowRuntime(args.input); if (result !== undefined) return result; }
     if (args.input.operation === 'skills.list') return { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/.agents/skills/fixture/SKILL.md', directory: 'D:/fixture/.agents/skills/fixture' }], errors: [] };
     if (args.input.operation === 'mcp.tools') return { tools: [{ name: 'echo' }] };
     if (['validate', 'scope.open', 'scope.close', 'scope.check', 'scope.grant'].includes(args.input.operation)) return {};
@@ -148,7 +150,7 @@ mockIPC((cmd, args) => {
   if (cmd === 'terminal_close') { window.fixtureClosedTerminals = [...(window.fixtureClosedTerminals ?? []), args.id]; return null; }
   if (cmd === 'terminal_write') { window.fixtureTerminalWrites = [...(window.fixtureTerminalWrites ?? []), args]; return null; }
   if (cmd === 'plugin:dialog|save') return 'D:/fixture/export.md';
-  if (cmd === 'write_text_file') { window.fixtureWrites = [...(window.fixtureWrites ?? []), args]; return { path: args.filePath, bytes: args.content.length }; }
+  if (cmd === 'write_text_file') { if (window.fixtureWorkflowWrite) window.fixtureWorkflowWrite(args); window.fixtureWrites = [...(window.fixtureWrites ?? []), args]; return { path: args.filePath, bytes: args.content.length }; }
   if (cmd === 'read_text_file_for_agent') {
     window.fixtureReads = [...(window.fixtureReads ?? []), args];
     if (window.fixtureReadFailure) throw new Error('fixture 文件暂时不可读');
@@ -157,6 +159,7 @@ mockIPC((cmd, args) => {
   if (cmd === 'llm_proxy_stream') {
     window.fixtureRequests.push(args.request.body);
     if (args.request.headers.Authorization) throw new Error('Renderer must not send account credentials');
+    if (window.fixtureWorkflowReply) return window.fixtureWorkflowReply(args.request);
     if (window.fixtureStreamMode) {
       window.fixturePendingRequest = args.request;
       void emit("llm-proxy-stream-start",{requestId:args.request.requestId,status:200,statusText:"OK",headers:{"content-type":"text/event-stream"}});
@@ -199,7 +202,7 @@ window.fixtureFinishStream=async(requestId=window.fixturePendingRequest.requestI
  await emit('llm-proxy-stream-chunk',{requestId,text:data});
  window.fixtureStreamMode=keepStreaming;stream.resolve({status:200,statusText:'OK',text:''});window.fixtureStreams.delete(requestId);
 };
-await writeSettings('eaicoding-settings', JSON.stringify({ version: 5, state: {
+if (!sessionStorage.getItem('workflow-ui-preserve-settings')) await writeSettings('eaicoding-settings', JSON.stringify({ version: 5, state: {
   profiles: [{ id: 'default', name: 'DeepSeek', provider: 'deepseek', protocol: 'openai-chat-completions', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }], apiKeyEncrypted: '', maxTokens: 8192, temperature: 0.2 }],
   activeProfileId: 'default', modelCatalogs: { default: [{ id: 'obsolete-fixture' }] }
 } }));
@@ -214,6 +217,10 @@ window.fixtureChat = useChatStore;
 window.fixtureFormatBalance = (await import('${sourceRoot}/lib/account-balance')).formatBalance;
 window.fixtureAccountStore = (await import('${sourceRoot}/stores/deepseek-account')).useDeepSeekAccount;
 window.fixtureFlushChat = (await import('${sourceRoot}/stores/chat-storage')).flushChatStorage;
+window.fixtureWorkflow = await import('${sourceRoot}/services/workflow/session');
+window.fixtureTimeline = await import('${sourceRoot}/services/timeline/api');
+window.fixtureTimelineReports = await import('${sourceRoot}/services/timeline/reports');
+window.fixturePermissions = await import('${sourceRoot}/services/permissions');
 const { default: App } = await import('${sourceRoot}/App');
 createRoot(document.getElementById('root')).render(<App />);
 `,
@@ -380,6 +387,11 @@ try {
   page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
+  if (process.env.EAICODING_WORKFLOW_ONLY === "1") {
+    await runWorkflowUiTests({ context, origin: `http://127.0.0.1:${server.address().port}/`, screenshots, errors });
+    assert.deepEqual(errors, []);
+    console.log(`Workflow screenshots: ${screenshots}`);
+  } else {
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   await page.getByTestId("deepseek-login").waitFor();
   await page.setViewportSize({ width: 600, height: 700 });
@@ -2971,6 +2983,7 @@ try {
       start_line: 1,
     };
   });
+  assert.equal(await page.locator(".workspace-pane").count(), 1, "switching sessions retains exactly one workspace panel");
   await pane.getByRole("button", { name: "重试", exact: true }).click();
   await pane.getByRole("alert").waitFor({ state: "detached" });
   await executionPanel
@@ -3784,11 +3797,13 @@ try {
   assert.equal(createdSession.title, "新编程任务");
   assert.equal(createdSession.workspace, targetGroup.path, "new task joins the workspace folder");
   console.log("PASS workspace header creates a new task inside that folder");
+  await runWorkflowUiTests({ context, origin: `http://127.0.0.1:${server.address().port}/`, screenshots, errors });
   assert.deepEqual(errors, []);
   console.log(
     "PASS Chinese fence, source copy, wrap toggle, IDE toggle, light/dark rendering and no page errors",
   );
   console.log(`Screenshots: ${screenshots}`);
+  }
 } catch (error) {
   if (page && !page.isClosed()) {
     await page.screenshot({ path: path.join(screenshots, "failure.png"), animations: "disabled" }).catch(() => {});
