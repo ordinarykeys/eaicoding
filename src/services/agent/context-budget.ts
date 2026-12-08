@@ -8,6 +8,8 @@ export interface ContextBudget {
   inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number;
   summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number;
   localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number;
+  /** Heuristic request components, independent of provider usage anchors. */
+  breakdown?: { systemTokens: number; toolsTokens: number; messageTokens: number };
 }
 export interface CompactionOptions {
   summarize?: (messages: ChatMessage[], maxTokens: number) => Promise<string>;
@@ -127,6 +129,19 @@ function count(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition
   return reuseUsage ? Math.max(estimated, estimateContextTokens(context).tokens) : estimated;
 }
 
+function estimateBreakdown(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[]): NonNullable<ContextBudget['breakdown']> {
+  const breakdown = { systemTokens: 0, toolsTokens: 0, messageTokens: 0 };
+  for (const message of piContext(messages, config, { tools }).messages) {
+    if (message.role === 'system') {
+      const systemTokens = estimateMessageTokens({ ...message, toolsAdded: undefined, toolsRemoved: undefined });
+      // Keep count's per-message framing with its role; schemas are estimated separately.
+      breakdown.systemTokens += systemTokens + 4;
+      breakdown.toolsTokens += estimateMessageTokens(message) - systemTokens;
+    } else breakdown.messageTokens += estimateMessageTokens(message) + 4;
+  }
+  return breakdown;
+}
+
 /** Estimate the complete wire-shaped request, including system prompt and tool schemas. */
 export function estimateAgentRequestTokens(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[] = []): number {
   return count(messages.map(resetUsageAnchor), config, tools, true);
@@ -170,7 +185,7 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
     if (!unchanged()) throw new Error('压缩期间历史发生变化，未应用压缩结果。');
   };
   const budget: ContextBudget = {
-    ...previous, inputTokens: count(conversation, config, tools, true), contextWindow: limits.contextWindow, outputReserve: reserve,
+    ...previous, inputTokens: count(conversation, config, tools, true), breakdown: estimateBreakdown(conversation, config, tools), contextWindow: limits.contextWindow, outputReserve: reserve,
     compactions: previous?.compactions ?? 0, removedMessages: previous?.removedMessages ?? 0,
     localCompactions: previous?.localCompactions ?? 0, compactedToolMessages: previous?.compactedToolMessages ?? 0, locallySavedTokens: previous?.locallySavedTokens ?? 0,
   };
@@ -211,7 +226,7 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
     const inputTokens = count(replacement, config, tools);
     if (inputTokens > allowance) throw new Error('上下文仍超出窗口预算，原历史已保留。请减少系统提示、启用工具或本轮附件。');
     const finalBudget: ContextBudget = {
-      ...budget, ...stats, ...extra, inputTokens, compactions: budget.compactions + 1,
+      ...budget, ...stats, ...extra, inputTokens, breakdown: estimateBreakdown(replacement, config, tools), compactions: budget.compactions + 1,
       removedMessages: budget.removedMessages + Math.max(0, original.length - replacement.length),
       truncatedToolMessages: (budget.truncatedToolMessages ?? 0) + trimmed,
     };

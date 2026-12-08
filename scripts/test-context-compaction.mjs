@@ -69,8 +69,16 @@ function observedSummary(messages) {
   const source = textOf(messages);
   return ['Goal and constraints carried from observed history.', ...markers.filter(marker => source.includes(marker)), 'Continue from completed observations; verify unknown side effects before repeating them.'].join('\n');
 }
+function assertBreakdown(messages, selected, selectedTools, budget) {
+  assert.deepEqual(Object.keys(budget.breakdown).sort(), ['messageTokens', 'systemTokens', 'toolsTokens']);
+  for (const value of Object.values(budget.breakdown)) assert(Number.isSafeInteger(value) && value >= 0);
+  const total = Object.values(budget.breakdown).reduce((sum, value) => sum + value, 0);
+  assert.equal(total, api.estimateAgentRequestTokens(messages, selected, selectedTools), 'Composition must match the current unanchored request estimate');
+  return total;
+}
 function assertFits(messages, selected, budget) {
   const actual = count(messages, selected, tools);
+  assertBreakdown(messages, selected, tools, budget);
   assert(budget.inputTokens >= actual, 'Budget must not underestimate the real unanchored pi-ai content estimate');
   assert(actual + budget.outputReserve < selected.contextWindow, 'Replacement must leave space for output');
   return actual;
@@ -86,6 +94,94 @@ test('low pressure keeps exact history and never calls the summarizer', async ()
   assert.equal(calls, 0); assert.deepEqual(history, original); identities.forEach((item, index) => assert.equal(history[index], item));
   assert.equal(budget.compactions, 0); traceUnchanged(trace, before);
   return { inputTokens: assertFits(history, config, budget), messages: history.length, summaryCalls: calls };
+});
+
+test('request breakdown estimates each real request component independently of provider usage and UI text', async () => {
+  const selected = { ...config, systemPrompt: blob('Fallback system prompt', 700) };
+  const providerMessage = { role: 'assistant', api: 'openai-completions', provider: 'fixture', model: config.model, content: [{ type: 'text', text: 'Actual provider replay text' }, { type: 'thinking', thinking: blob('Actual provider reasoning', 700) }], timestamp: 1, stopReason: 'stop', usage: { input: 12_000, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 12_020 } };
+  const history = [message('u', 'user', 'Original user request'), message('a', 'assistant', 'Visible projection only', { providerMessage }), message('latest', 'user', 'Continue')];
+  const before = serialized(history);
+  const evaluate = async (messages = history, model = selected, declaredTools = tools) => {
+    const budget = await api.compactAgentContext(messages, model, declaredTools, traceOf());
+    assert.equal(budget.compactions, 0); assertBreakdown(messages, model, declaredTools, budget); return budget;
+  };
+  const baseline = await evaluate();
+  assert.deepEqual(baseline.breakdown, {
+    systemTokens: api.estimateTextTokens(selected.systemPrompt) + 4,
+    toolsTokens: api.estimateTextTokens(serialized(tools)),
+    messageTokens: api.estimateTextTokens(history[0].content) + api.estimateMessageTokens(providerMessage) + api.estimateTextTokens(history[2].content) + 12,
+  });
+  assert(baseline.inputTokens > assertBreakdown(history, selected, tools, baseline), 'Measured provider usage must remain separate from heuristic composition');
+  const onlyChanged = (budget, key) => {
+    assert(budget.breakdown[key] > baseline.breakdown[key], key + ' did not reflect its request change');
+    for (const other of Object.keys(baseline.breakdown).filter(name => name !== key)) assert.equal(budget.breakdown[other], baseline.breakdown[other], other + ' changed with an unrelated component');
+  };
+  const system = await evaluate(history, { ...selected, systemPrompt: selected.systemPrompt + blob('Additional system text', 1400) }); onlyChanged(system, 'systemTokens');
+  const largerTool = copy(readTool); largerTool.parameters.properties.path.description = blob('Schema parameter explanation', 1400);
+  const schema = await evaluate(history, selected, [largerTool]); onlyChanged(schema, 'toolsTokens');
+  const longerHistory = [...history, message('more', 'user', blob('New model history', 1400))];
+  const conversation = await evaluate(longerHistory); onlyChanged(conversation, 'messageTokens');
+  const replayHistory = copy(history); replayHistory[1].providerMessage.content[1].thinking += blob('More provider reasoning', 1400);
+  const replay = await evaluate(replayHistory); onlyChanged(replay, 'messageTokens');
+  const visibleHistory = copy(history); visibleHistory[1].content += blob('UI text absent from the wire replay', 7000);
+  assert.deepEqual((await evaluate(visibleHistory)).breakdown, baseline.breakdown, 'Display-only projections cannot contribute to request composition');
+  assert.equal(serialized(history), before, 'Estimating composition must not reset or mutate provider usage');
+  return { inputTokens: baseline.inputTokens, breakdown: baseline.breakdown, changedComponents: ['system', 'tool schema', 'history', 'provider replay'] };
+});
+
+test('request breakdown handles empty requests and normalized explicit system precedence', async () => {
+  const selected = { ...config, systemPrompt: blob('Unused fallback prompt', 3500) };
+  const empty = await api.compactAgentContext([], config, [], traceOf());
+  assert.deepEqual(empty.breakdown, { systemTokens: 0, toolsTokens: 0, messageTokens: 0 }); assert.equal(assertBreakdown([], config, [], empty), 0);
+  const toolsOnly = await api.compactAgentContext([], config, tools, traceOf());
+  assert.deepEqual(toolsOnly.breakdown, { systemTokens: 4, toolsTokens: api.estimateTextTokens(serialized(tools)), messageTokens: 0 }); assertBreakdown([], config, tools, toolsOnly);
+  const history = [message('sys-a', 'system', 'First explicit system'), message('sys-b', 'system', 'Second explicit system'), message('user', 'user', 'Continue')];
+  const budget = await api.compactAgentContext(history, selected, tools, traceOf());
+  assert.equal(budget.breakdown.systemTokens, api.estimateTextTokens('First explicit system\n\nSecond explicit system') + 4);
+  assertBreakdown(history, selected, tools, budget);
+  return { empty: empty.breakdown, toolsOnly: toolsOnly.breakdown, explicitSystemTokens: budget.breakdown.systemTokens };
+});
+
+test('local tool compaction recalculates composition before persisting the replacement', async () => {
+  const history = [message('sys', 'system', 'Keep original system'), message('goal', 'user', 'Continue the agreed task')];
+  for (let index = 0; index < 5; index++) {
+    const group = cycle('archived-' + index, { ok: true, content: { path: 'D:/fixture/source.ts', text: blob('Archived observation', 15_000) } });
+    group[1].toolOutputRef = { ref: 'fixture-archive-' + index, bytes: Buffer.byteLength(group[1].content), sha256: String(index).repeat(64), lineCount: 1 };
+    group[1].toolOutputStatus = 'success'; history.push(...group);
+  }
+  history.push(message('latest-local', 'user', 'Continue using archived evidence'));
+  const original = copy(history); const before = api.estimateAgentRequestTokens(history, config, tools); const publications = [];
+  const trace = traceOf(); trace.contextBudget = { inputTokens: 1, contextWindow: config.contextWindow, outputReserve: 4096, compactions: 2, removedMessages: 7, breakdown: { systemTokens: 999, toolsTokens: 999, messageTokens: 999 } };
+  const budget = await api.compactAgentContext(history, config, tools, trace, {
+    requireToolOutputRefs: true, verifyToolOutput: async () => true,
+    persist: async (replacement, candidateBudget) => {
+      assert.deepEqual(history, original, 'Replacement must be persisted before publication');
+      assertBreakdown(replacement, config, tools, candidateBudget); publications.push({ replacement: copy(replacement), budget: copy(candidateBudget) });
+    },
+  });
+  assert.equal(publications.length, 1); assert.equal(budget.compactions, 3); assert.equal(budget.localCompactions, 2); assert.equal(budget.compactedToolMessages, 2);
+  assert.equal(budget.removedMessages, 7); assert.equal(budget.summaryCalls, undefined); assert(budget.locallySavedTokens > 0); assertPaired(history);
+  assert.deepEqual(publications[0].replacement, history); assert.deepEqual(publications[0].budget, budget);
+  const after = assertBreakdown(history, config, tools, budget); assert(after < before); assert.equal(budget.inputTokens, after);
+  assert.equal(budget.breakdown.systemTokens, api.estimateTextTokens(history[0].content) + 4); assert.equal(budget.breakdown.toolsTokens, api.estimateTextTokens(serialized(tools)));
+  return { before, after, compactedToolMessages: budget.compactedToolMessages, publications: publications.length };
+});
+
+test('legacy persisted traces without breakdown restore and gain a fresh composition only on a new budget', async () => {
+  const history = [message('legacy-user', 'user', 'Keep the old agreed constraints')];
+  const trace = traceOf(); trace.contextBudget = { inputTokens: 180, contextWindow: config.contextWindow, outputReserve: 4096, compactions: 2, removedMessages: 7, summaryTokens: 32 };
+  api.captureReplacementHistory(history, trace);
+  const snapshot = { version: 1, sessionId: 'legacy-context-budget', runId: 'legacy-context-run', goal: trace.goal, workspaceRoot: 'D:/fixture', state: 'interrupted', updatedAt: 1, trace: JSON.parse(serialized(trace)), conversation: history, journal: {} };
+  const callsBefore = backendCalls.length; await api.writeExecutionSnapshot(snapshot);
+  try {
+    const persisted = await api.readExecutionSnapshot(snapshot.sessionId); assert(persisted);
+    assert.deepEqual(persisted.trace.contextBudget, trace.contextBudget); assert.equal(persisted.trace.contextBudget.breakdown, undefined);
+    const before = serialized(persisted); const restored = api.recoverConversation(persisted);
+    const budget = await api.compactAgentContext(restored, config, tools, persisted.trace);
+    assert.equal(budget.compactions, 2); assert.equal(budget.removedMessages, 7); assertBreakdown(restored, config, tools, budget);
+    assert.equal(serialized(persisted), before, 'Reading a legacy trace must not invent or backfill its historical composition');
+    assert.equal(backendCalls.length, callsBefore); return { restoredMessages: restored.length, legacyBreakdownAvailable: false, liveBreakdown: budget.breakdown };
+  } finally { await api.clearExecutionSnapshot(snapshot.sessionId); }
 });
 
 test('measured provider usage triggers compaction and replacement resets only the old anchor', async () => {
@@ -121,6 +217,7 @@ test('token retention keeps many complete groups and summarizes older assistant 
   const latest = history.at(-1); latest.content = blob('Latest exact instruction', 6000) + 'LATEST_TAIL_MUST_SURVIVE';
   const originalGroups = history.filter(item => item.toolCalls?.length).map(item => item.id);
   const trace = traceOf(); const traceBefore = serialized(trace); const requests = [];
+  const beforeTokens = api.estimateAgentRequestTokens(history, config, tools);
   const budget = await api.compactAgentContext(history, config, tools, trace, { summarize: async (messages, maxTokens) => {
     requests.push({ messages: copy(messages), maxTokens }); return observedSummary(messages);
   } });
@@ -130,7 +227,8 @@ test('token retention keeps many complete groups and summarizes older assistant 
   const retained = history.filter(item => originalGroups.includes(item.id)).length;
   assert(retained > 3, 'Available tokens must preserve more than a fixed three groups');
   assertPaired(history); exactMessage(history, latest); traceUnchanged(trace, traceBefore);
-  return { retainedToolGroups: retained, summaryCalls: requests.length, inputTokens: assertFits(history, config, budget) };
+  assert(assertBreakdown(history, config, tools, budget) < beforeTokens, 'Summary replacement must publish the smaller current composition');
+  return { retainedToolGroups: retained, summaryCalls: requests.length, inputTokens: assertFits(history, config, budget), breakdown: budget.breakdown };
 });
 
 test('runtime observations cannot replace the latest real user instruction', async () => {
@@ -418,7 +516,7 @@ test('persisted replacement history and journal recover completed side effects w
 let failed = 0;
 try {
   await build({
-    stdin: { contents: ["export * from './agent/context-budget';", "export * from './agent/context-history';", "export * from './agent/context-compaction';", "export * from './agent/execution-store';", "export { piContext } from './llm/pi-provider';", "export { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';"].join('\n'), resolveDir: path.join(root, 'src/services'), loader: 'ts' },
+    stdin: { contents: ["export * from './agent/context-budget';", "export * from './agent/context-history';", "export * from './agent/context-compaction';", "export * from './agent/execution-store';", "export { piContext } from './llm/pi-provider';", "export { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from '@earendil-works/pi-ai/utils/estimate';"].join('\n'), resolveDir: path.join(root, 'src/services'), loader: 'ts' },
     absWorkingDir: root, outfile: path.join(temp, 'runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
     external: ['@earendil-works/pi-ai', '@earendil-works/pi-ai/*', '@tauri-apps/api/*', '@huggingface/transformers', 'onnxruntime-node'],
     plugins: [{ name: 'context-compaction-fixtures', setup(builder) {

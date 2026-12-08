@@ -220,7 +220,7 @@ export interface AgentPlan {
 /** Full agent execution trace, persisted on the assistant message. */
 export interface AgentTrace {
   usage?: TokenUsage;
-  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number; localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number };
+  contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number; localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number; breakdown?: { systemTokens: number; toolsTokens: number; messageTokens: number } };
   /** Model-facing replacement transcript; execution evidence remains in steps. */
   replacementHistory?: ChatMessage[];
   /** UI steering messages already included in the persisted model transcript. */

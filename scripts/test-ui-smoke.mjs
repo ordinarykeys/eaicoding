@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { build } from "esbuild";
+import { assertNoUnexpectedTooltips, runContextMeterTests } from "./test-context-meter.mjs";
 
 // Uses an installed Playwright or the desktop app's bundled browser runtime.
 const { chromium } = process.env.EAICODING_PLAYWRIGHT_MODULE
@@ -519,7 +520,7 @@ try {
   await page.getByRole("dialog", { name: "退出 EAiCoding？" }).waitFor();
   await page.getByRole("button", { name: "取消", exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixtureIpc.includes('exit_application')), false);
-  assert.equal(await page.locator('[title], [role="tooltip"], .harness-composer-hint, .workbench-hint').count(), 0);
+  await assertNoUnexpectedTooltips(page);
   console.log("PASS caption menu pointer/keyboard focus and selection, about/update/exit actions and no tooltips");
   const openSettings = async () => {
     await page.getByRole("button", { name: "账号菜单", exact: true }).click();
@@ -1614,12 +1615,12 @@ try {
         bounds.y + bounds.height <= viewport.height,
       "model selector must stay visible",
     );
-    const meter = page.locator(".harness-context-meter");
+    const meter = page.locator("button.harness-context-meter");
     assert.equal(await meter.count(), 1, "composer shows one context meter");
-    assert.match(
+    assert.equal(
       await meter.getAttribute("aria-label"),
-      /^上下文已用 \d+(\.\d+)?%（[\d,]+ \/ [\d,]+ tokens）/,
-      "context meter reports used and window tokens",
+      "暂无上下文用量数据",
+      "a new session does not claim measured zero usage",
     );
     const meterBounds = await meter.boundingBox();
     assert(
@@ -1629,6 +1630,7 @@ try {
       "context meter sits left of the model selector",
     );
   }
+  await runContextMeterTests(page, screenshots);
   await input.focus();
   for (const target of [input, page.locator("[data-composer-card]")]) {
     const border = await target.evaluate((element) => ({
