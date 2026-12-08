@@ -14,9 +14,15 @@
 
 Agent 采用 Codex 风格的客户端模型交接摘要：历史装载不再固定截取 24 条，也不按最后 3 组淘汰；按 token 预算从近到远选择完整工具调用/结果组，并保留原文用户输入。近期 carryover 最多 64000 Token、历史用户输入最多 20000 Token，二者均受实际窗口和摘要预算约束，当前真实用户输入完整保护。自动预检、继续提醒和恢复说明标记为运行时资料，不冒充用户指令。
 
-工具结果进入模型历史前按模型窗口限长；结构化结果保持有效 JSON 和定位、错误等元数据，原始工具结果仍保存在执行轨迹中。超大历史在生成摘要前进一步降载，交接摘要限制总 token；摘要输入过大时分批更新同一份摘要。摘要请求复用当前供应商，禁用工具，具备取消和超时，usage 计入本次任务用量。
+工具结果进入模型历史前先归档完整 JSON 结构，引用按会话、运行和工具调用 ID 稳定生成；保存及读取核对 UTF-8 字节数与 SHA256，同一引用遇到不同正文拒绝覆盖。结构化观察按模型窗口限长并保留 output_ref，归档失败时保留完整观察。原始执行结果也继续保存在 trace/journal，已完成副作用不会因回读而重新执行。
 
-压缩前保存完整执行检查点，只有完整、非空且符合预算的摘要才替换模型历史；失败或取消保留旧历史。替换后的历史随 AgentTrace.replacementHistory 保存，后续轮次从最新检查点追加新消息，避免把已淘汰的历史再次装回。该实现不依赖 OpenAI 专用的远端不透明压缩接口；模型摘要仍可能有信息损失，精确源码及构建状态须按当前文件和执行轨迹核实。
+模型可用只读 read_tool_output 按 ref、行号及行内字符偏移回读，被截断的长行通过 nextCursor 继续；search_tool_outputs 在当前会话做 literal 检索，返回扫描覆盖、损坏范围与续读游标。范围由运行时提供，模型不能选择其他会话；返回内容属于当时的工具观察，不能替代当前文件状态或用户指令。删除会话同时清理相应归档。
+
+每次模型请求前，对已归档、校验成功的旧完整工具组做本地精简，默认保留最近 3 个完整工具组，且不回头改变最新精简点之前的前缀。仅改工具结果正文，不改用户及助手原句、原生思考签名或工具调用/结果配对。失败与状态未知的工具组跳过本地精简；触发及摘录预算按实际上下文窗口计算。
+
+仍超预算时沿用模型交接摘要；摘要输入过大时分批更新同一份摘要。摘要请求复用当前供应商，禁用工具，具备取消和超时，usage 计入本次任务用量，并提示保留关键原文 ref。
+
+压缩前保存完整执行检查点，局部精简或完整、非空且符合预算的模型摘要先持久化候选历史，再发布内存替换；失败、取消或异步期间历史变化时保留旧历史。原文先成功持久化且保持不可变，候选检查点保存引用；候选发布前取消时重新保存当前完整历史。替换后的历史随 AgentTrace.replacementHistory 保存，后续轮次从最新检查点追加新消息，避免把已淘汰的历史再次装回。该实现不依赖 OpenAI 专用的远端不透明压缩接口；模型摘要仍可能有信息损失，精确源码及构建状态须按当前文件和执行轨迹核实。
 
 Agent 检查点在 IndexedDB 持久化工作区、模型对话、执行轨迹和每个工具调用的开始/完成日志。重启或进程中断后，失败消息可选择“从执行检查点恢复”。已完成操作复用记录；恰好在副作用期间中断的调用标记为状态未知，提示先检查当前文件，不自动重放。对模型请求设置可调空闲超时（默认 600 秒，60–3600 秒）和一小时绝对上限。
 
@@ -24,7 +30,7 @@ Agent 检查点在 IndexedDB 持久化工作区、模型对话、执行轨迹和
 
 Skills 从 .agents/skills、.skills、.claude/skills 和设置目录扫描 SKILL.md；检查 YAML 元数据、重名和资源路径，只有模型需要时才读取正文/参考文件。MCP 支持本地 stdio 与 Streamable HTTP，连接后发现并验证工具 Schema，也可读取资源、获取提示；按服务器 ID 隔离动态工具，支持工具白名单和只读工具列表。HTTP 请求头和 stdio 环境变量与模型授权一样在本机加密保存。MCP 服务器按用户配置运行，并不继承文件工具的沙箱；只配置可信服务器，返回数据按不可信外部资料处理。
 
-验证：npm run test:context-compaction 使用真实预算与恢复代码、合成摘要模型，检查多次压缩的用户约束、完整调用配对、摘要硬预算、工具结果 JSON 降载、原子替换、取消/超时和跨轮恢复；npm run test:agent-extensions 使用本地 stdio/HTTP MCP fixture 检查目录逃逸拦截、技能资源边界、命令白名单/工作目录、Schema 校验、工具授权、MCP 资源/提示与调用；npm run test:agent-runtime 覆盖会话重放、工具阶段和旧模型会话。没有使用个人凭据或真实第三方模型。
+验证：npm run test:tool-output-store 使用真实生产模块、真实 idb-keyval 和内存 IndexedDB 适配器验证身份、长行分页、literal 检索、并发冲突及事务故障；npm run test:tool-output-browser 使用真实 Chromium IndexedDB 验证浏览器关闭重开、跨页面冲突、会话隔离、损坏拒绝及删除清理。npm run test:context-compaction 使用真实预算与恢复代码、合成摘要模型，检查多次压缩的用户约束、完整调用配对、摘要硬预算、工具结果 JSON 降载、局部精简、候选持久化、取消/并发及跨轮恢复；npm run test:agent-extensions 使用本地 stdio/HTTP MCP fixture 检查目录逃逸拦截、技能资源边界、命令白名单/工作目录、Schema 校验、工具授权、MCP 资源/提示与调用；npm run test:agent-runtime 覆盖会话重放、工具阶段和旧模型会话。没有使用个人凭据或真实第三方模型。
 
 相关验证：`npm run test:model-providers` 检查思考参数、加密持久化、删除请求头和失效默认值；`npm run test:model-auth` 检查随包 SDK 的自定义头；`npm run test:ui` 覆盖多选、搜索、默认值回退、重开编辑器、重复头校验与窄窗口。Rust 的 `model_providers::tests` 还会向本地 HTTP fixture 发送请求，检查模型隔离、加密和原生请求头注入。测试不使用个人密钥或请求商业模型。
 
@@ -57,6 +63,9 @@ node scripts/prepare-ort.mjs
 npm run build
 npm run test:agent-runtime
 npm run test:context-compaction
+npm run test:tool-output-store
+npm run test:tool-output-compaction
+npm run test:tool-output-browser
 npm run test:agent-extensions
 npm run test:model-providers
 npm run test:model-auth

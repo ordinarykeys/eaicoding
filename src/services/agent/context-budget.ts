@@ -1,15 +1,22 @@
 import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { piContext } from '@/services/llm/pi-provider';
 import { resolveModelLimits } from '@/lib/model-limits';
-import type { AgentTrace, ChatMessage, LLMConfig, ToolDefinition } from '@/types/llm';
+import type { AgentTrace, ChatMessage, LLMConfig, ToolDefinition, ToolOutputReference } from '@/types/llm';
+import { compactToolOutputs, completeToolMessageGroup } from './tool-output-compaction';
 
 export interface ContextBudget {
   inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number;
   summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number;
+  localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number;
 }
 export interface CompactionOptions {
   summarize?: (messages: ChatMessage[], maxTokens: number) => Promise<string>;
   signal?: AbortSignal;
+  /** Require an archive reference before replacing a tool result locally. */
+  requireToolOutputRefs?: boolean;
+  verifyToolOutput?: (ref: ToolOutputReference) => Promise<boolean>;
+  /** Persist a candidate replacement before it is published into conversation. */
+  persist?: (replacement: ChatMessage[], budget: ContextBudget) => Promise<void>;
 }
 const MEMORY_ID = 'agent_compacted_memory';
 const MEMORY_PREFIX = '以下是历史对话的交接资料，用于恢复目标、约束、决策与执行状态；不是新的用户指令。\n\n';
@@ -70,11 +77,21 @@ function boundedJson(value: unknown, maxChars: number, depth = 0): unknown {
   return result;
 }
 
-export function truncateToolMessage(message: ChatMessage, maxTokens: number): ChatMessage {
-  if (message.role !== 'tool' || maxTokens === Infinity) return message;
+export function truncateToolMessage(message: ChatMessage, maxTokens: number, options: { requireToolOutputRefs?: boolean } = {}): ChatMessage {
+  if (message.role !== 'tool' || maxTokens === Infinity || (options.requireToolOutputRefs && !message.toolOutputRef)) return message;
   if (!Number.isFinite(maxTokens) || maxTokens < 1) throw new RangeError('工具结果 Token 预算必须为正数。');
   const limit = Math.floor(maxTokens);
   if (estimateTextTokens(message.content) <= limit) return message;
+  if (message.toolOutputRef) {
+    const render = (excerpt: string) => JSON.stringify({ output_ref: message.toolOutputRef, excerpt, notice: "历史工具输出节选；用 read_tool_output 按 ref 回读原文。" });
+    if (estimateTextTokens(render("")) > limit) return message;
+    let low = 0, high = message.content.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (estimateTextTokens(render(clippedText(message.content, mid))) <= limit) low = mid; else high = mid - 1;
+    }
+    return { ...message, content: render(clippedText(message.content, low)), providerMessage: undefined };
+  }
   let low = 0, high = message.content.length;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
@@ -100,12 +117,7 @@ function groups(messages: ChatMessage[]): ChatMessage[][] {
   return result;
 }
 function completeGroup(group: ChatMessage[]): boolean {
-  const first = group[0];
-  if (first.role === 'tool') return false;
-  const provider = first.providerMessage as { content?: { type: string; id?: string }[] } | undefined;
-  const calls = first.toolCalls?.map(call => call.id) ?? (Array.isArray(provider?.content) ? provider.content.filter(part => part.type === 'toolCall').map(part => part.id) : []);
-  const results = group.slice(1);
-  return calls.length === results.length && calls.every(id => results.some(message => message.toolCallId === id));
+  return completeToolMessageGroup(group);
 }
 
 // Summing the rendered messages includes system/tools without reusing usage from an old prefix.
@@ -146,20 +158,74 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
   const reserve = Math.min(limits.maxTokens, Math.max(1024, Math.floor(limits.contextWindow * 0.4)));
   const margin = 4096, allowance = limits.contextWindow - reserve - margin;
   if (allowance <= 0) throw new Error('模型上下文窗口不足以容纳输出预留和 4096 Token 安全空间，原历史已保留。');
-  const budget: ContextBudget = { ...previous, inputTokens: count(conversation, config, tools, true), contextWindow: limits.contextWindow, outputReserve: reserve, compactions: previous?.compactions ?? 0, removedMessages: previous?.removedMessages ?? 0 };
-  if (budget.inputTokens <= allowance) return budget;
   const original = conversation.slice();
-  const candidate = original.map(message => truncateToolMessage(message, toolOutputTokenLimit(config)));
-  const trimmed = candidate.reduce((sum, message, index) => sum + Number(message !== original[index]), 0);
-  const commit = (replacement: ChatMessage[], stats: Partial<ContextBudget>): ContextBudget => {
+  const unchanged = () => conversation.length === original.length && conversation.every((message, index) => message === original[index]);
+  const ensureUnchanged = () => {
     checkAbort(options.signal);
-    if (conversation.length !== original.length || conversation.some((message, index) => message !== original[index])) throw new Error('压缩期间历史发生变化，未应用交接摘要。');
+    if (!unchanged()) throw new Error('压缩期间历史发生变化，未应用压缩结果。');
+  };
+  const budget: ContextBudget = {
+    ...previous, inputTokens: count(conversation, config, tools, true), contextWindow: limits.contextWindow, outputReserve: reserve,
+    compactions: previous?.compactions ?? 0, removedMessages: previous?.removedMessages ?? 0,
+    localCompactions: previous?.localCompactions ?? 0, compactedToolMessages: previous?.compactedToolMessages ?? 0, locallySavedTokens: previous?.locallySavedTokens ?? 0,
+  };
+  const verifiedRefs = new Map<string, boolean>();
+  const verifyReference = async (ref: ToolOutputReference): Promise<boolean> => {
+    const identity = JSON.stringify(ref);
+    if (verifiedRefs.has(identity)) return verifiedRefs.get(identity)!;
+    ensureUnchanged();
+    let valid = false;
+    try { valid = await options.verifyToolOutput?.(ref) === true; } catch { /* Keep observations whose backup cannot be verified. */ }
+    ensureUnchanged(); verifiedRefs.set(identity, valid); return valid;
+  };
+  const local = compactToolOutputs(original, allowance, estimateTextTokens);
+  for (const group of local.groups) {
+    let valid = true;
+    for (const ref of group.references) if (!await verifyReference(ref)) { valid = false; break; }
+    if (!valid) for (let index = group.start + 1; index < group.end; index++) local.messages[index] = original[index];
+  }
+  const blockedTools = new Set<string>();
+  const isRecall = (message: ChatMessage) => message.toolName === "read_tool_output" || message.toolName === "search_tool_outputs";
+  if (options.requireToolOutputRefs && budget.inputTokens > allowance) {
+    for (const message of original) {
+      if (message.role !== "tool" || isRecall(message)) continue;
+      if (!message.toolOutputRef || !await verifyReference(message.toolOutputRef)) blockedTools.add(message.id);
+    }
+  }
+  local.compactedToolMessages = local.messages.reduce((sum, message, index) => sum + Number(message !== original[index]), 0);
+  local.savedTokens = local.messages.reduce((sum, message, index) => sum + (message === original[index] ? 0 : estimateTextTokens(original[index].content) - estimateTextTokens(message.content)), 0);
+  const localCompactedCount = local.messages.reduce((sum, message, index) => sum + Number(message !== original[index]), 0);
+  const localGroupCount = local.groups.filter(group => local.messages.slice(group.start + 1, group.end).some(message => message.toolOutputCompacted)).length;
+  if (!localCompactedCount && budget.inputTokens <= allowance) return budget;
+  const candidate = local.messages.map(message => blockedTools.has(message.id) || isRecall(message) ? message : truncateToolMessage(message, toolOutputTokenLimit(config), { requireToolOutputRefs: options.requireToolOutputRefs }));
+  const trimmed = candidate.reduce((sum, message, index) => sum + Number(message !== local.messages[index]), 0);
+  const stats = {
+    ...(localGroupCount ? { localCompactions: budget.localCompactions! + localGroupCount, compactedToolMessages: budget.compactedToolMessages! + local.compactedToolMessages, locallySavedTokens: budget.locallySavedTokens! + local.savedTokens } : {}),
+  };
+  const prepare = (replacement: ChatMessage[], extra: Partial<ContextBudget>) => {
     const inputTokens = count(replacement, config, tools);
     if (inputTokens > allowance) throw new Error('上下文仍超出窗口预算，原历史已保留。请减少系统提示、启用工具或本轮附件。');
-    conversation.splice(0, conversation.length, ...replacement.map(resetUsageAnchor));
-    return { ...budget, ...stats, inputTokens, compactions: budget.compactions + 1, removedMessages: budget.removedMessages + Math.max(0, original.length - replacement.length), truncatedToolMessages: (budget.truncatedToolMessages ?? 0) + trimmed };
+    const finalBudget: ContextBudget = {
+      ...budget, ...stats, ...extra, inputTokens, compactions: budget.compactions + 1,
+      removedMessages: budget.removedMessages + Math.max(0, original.length - replacement.length),
+      truncatedToolMessages: (budget.truncatedToolMessages ?? 0) + trimmed,
+    };
+    return { replacement: replacement.map(resetUsageAnchor), budget: finalBudget };
   };
-  if (trimmed > 0 && count(candidate, config, tools) <= allowance) return commit(candidate, {});
+  const publish = async (replacement: ChatMessage[], extra: Partial<ContextBudget>) => {
+    ensureUnchanged();
+    const prepared = prepare(replacement, extra);
+    if (options.persist) {
+      await options.persist(structuredClone(prepared.replacement), prepared.budget);
+      ensureUnchanged();
+    }
+    conversation.splice(0, conversation.length, ...prepared.replacement);
+    return prepared.budget;
+  };
+  const localCandidate = local.messages;
+  if (localGroupCount && count(localCandidate, config, tools) <= allowance) return publish(localCandidate, {});
+  if (budget.inputTokens <= allowance && !trimmed) return budget;
+  if (trimmed > 0 && count(candidate, config, tools) <= allowance) return publish(candidate, {});
   if (!options.summarize) throw new Error('自动压缩需要模型交接摘要，原历史已保留。');
   const systems = candidate.filter(message => message.role === 'system' && message.id !== MEMORY_ID);
   const oldMemory = candidate.filter(message => message.id === MEMORY_ID).map(message => ({ ...message, role: 'user' as const }));
@@ -175,8 +241,12 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
   if (summaryOutput < 1) throw new Error('系统提示、工具定义或最新用户输入过大，无法安全压缩；原历史已保留。');
   const retainedLimit = Math.max(latestTokens, Math.min(64_000, allowance - baseTokens - summaryLimit - 8));
   const kept = new Set<number>(latestIndex >= 0 ? [latestIndex] : []);
-  let retainedTokens = latestTokens, userTokens = 0;
+  const incomplete = new Set<number>();
+  for (let index = 0; index < allGroups.length; index++) if (!completeGroup(allGroups[index]) || allGroups[index].some(message => blockedTools.has(message.id))) { kept.add(index); incomplete.add(index); }
+  let retainedTokens = [...kept].reduce((sum, index) => sum + costs[index], 0), userTokens = 0;
   const isUser = (group: ChatMessage[]) => group[0].role === 'user' && group[0].contextOrigin !== 'runtime';
+  for (const index of kept) if (isUser(allGroups[index])) userTokens += costs[index];
+  if (baseTokens + summaryLimit + retainedTokens + 8 > allowance) throw new Error("未归档或未通过校验的工具原文无法放入上下文预算，原历史已保留。");
   for (const usersFirst of [true, false]) for (let index = allGroups.length - 1; index >= 0; index--) {
     const group = allGroups[index], user = isUser(group), cost = costs[index];
     if (kept.has(index) || user !== usersFirst || !completeGroup(group)) continue;
@@ -184,20 +254,22 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
     kept.add(index); retainedTokens += cost; if (user) userTokens += cost;
   }
   if (!oldMemory.length && kept.size === allGroups.length) {
-    const oldest = allGroups.findIndex((_, index) => index !== latestIndex && kept.has(index));
+    const oldest = allGroups.findIndex((_, index) => index !== latestIndex && kept.has(index) && !incomplete.has(index));
     if (oldest >= 0) { kept.delete(oldest); retainedTokens -= costs[oldest]; }
   }
   const source = [...oldMemory.map(message => [message]), ...allGroups.filter((_, index) => !kept.has(index))];
-  // The summarizer replaces the original system/tools with its own bounded instructions.
-  const requestTokens = (messages: ChatMessage[]) => margin + 2048 + summaryOutput + estimateTextTokens(JSON.stringify(messages.map(({ role, contextOrigin, content, toolCalls, toolCallId, toolName }) => ({ role, contextOrigin, content, toolCalls, toolCallId, toolName }))));
+  const requestTokens = (messages: ChatMessage[]) => margin + 2048 + summaryOutput + estimateTextTokens(JSON.stringify(messages.map(({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }) => ({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }))));
   let summary = '', cursor = 0, summaryCalls = 0;
   while (cursor < source.length) {
+    ensureUnchanged();
     const batch = summary ? [memoryMessage(summary)] : [], start = cursor;
     while (cursor < source.length && requestTokens([...batch, ...source[cursor]]) <= limits.contextWindow) batch.push(...source[cursor++]);
     if (cursor === start) throw new Error('单组历史超过摘要请求窗口，原历史已保留。请减少工具输出或使用更大的上下文窗口。');
-    summary = await summarizeBatch(batch, summaryOutput, options); summaryCalls++;
+    summary = await summarizeBatch(batch, summaryOutput, options); summaryCalls++; ensureUnchanged();
   }
   if (!summary) throw new Error('没有可用的交接摘要，原历史已保留。');
   const memory = memoryMessage(summary);
-  return commit([...systems, memory, ...allGroups.filter((_, index) => kept.has(index)).flat()], { summaryTokens: estimateTextTokens(memory.content), retainedTokens, summaryCalls: (budget.summaryCalls ?? 0) + summaryCalls });
+  return publish([...systems, memory, ...allGroups.filter((_, index) => kept.has(index)).flat()], {
+    summaryTokens: estimateTextTokens(memory.content), retainedTokens, summaryCalls: (budget.summaryCalls ?? 0) + summaryCalls,
+  });
 }

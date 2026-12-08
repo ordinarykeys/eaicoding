@@ -32,6 +32,7 @@ export function repairToolResults(messages: ChatMessage[], journal: ExecutionSna
       const result = matches && entry.state === 'completed' ? entry.result : undefined;
       const uncertain = entry ? !result : unknownIfMissing;
       missing.push({ id: 'recovered_' + call.id, role: 'tool', toolCallId: call.id, toolName: call.name, timestamp: Date.now(),
+        toolOutputRef: result?.outputRef,
         content: JSON.stringify(result ?? { error: uncertain ? '应用中断，该调用是否生效未知。禁止直接重复副作用操作，先读取文件/检查结果再决定下一步。' : '该调用在中断前未执行，请基于当前文件状态重新决定操作。', executionUncertain: uncertain }) });
     }
     conversation.splice(end, 0, ...missing);

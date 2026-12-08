@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
@@ -9,8 +8,9 @@ import { emit } from "@tauri-apps/api/event";
 globalThis.window = globalThis;
 globalThis.localStorage = { getItem: () => null };
 globalThis.fixtureIdb = new Map();
-const root = process.cwd(),
-  temp = await mkdtemp(path.join(tmpdir(), "eaicoding-providers-"));
+const root = process.cwd();
+await mkdir(path.join(root, ".tmp"), { recursive: true });
+const temp = await mkdtemp(path.join(root, ".tmp/eaicoding-providers-"));
 try {
   await build({
     stdin: {
@@ -32,8 +32,8 @@ try {
             namespace: "fixture",
           }));
           b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
-            contents:
-              "export const get=async k=>globalThis.fixtureIdb.get(k);export const set=async(k,v)=>{globalThis.fixtureIdb.set(k,v)};export const del=async k=>globalThis.fixtureIdb.delete(k);export const createStore=()=>({});",
+            contents: "import { createToolOutputIdbFixture } from " + JSON.stringify(path.join(root, "scripts/helpers/tool-output-idb-fixture.mjs")) + "; const fixture = createToolOutputIdbFixture(globalThis.fixtureIdb); export const { createStore, get, set, del, keys, delMany, update } = fixture;",
+            loader: "js", resolveDir: root,
           }));
         },
       },

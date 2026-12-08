@@ -1,6 +1,7 @@
 import { createJSONStorage, type StateStorage } from "zustand/middleware";
 import type { ChatSession } from "@/types/llm";
 import { idbStorage } from "@/lib/idb-storage";
+import { clearToolOutputs } from "@/services/agent/tool-output-store";
 
 const LEGACY_KEY = "eaicoding-chat";
 const INDEX_KEY = "eaicoding-chat-index";
@@ -69,6 +70,7 @@ async function writeSplitState(value: string): Promise<void> {
 
   for (const staleId of previousIndex?.sessionIds ?? []) {
     if (!nextIdSet.has(staleId)) {
+      await clearToolOutputs(staleId);
       await idbStorage.removeItem(`${SESSION_PREFIX}${staleId}`);
       lastWrittenBySessionId.delete(staleId);
     }
@@ -212,6 +214,7 @@ export const splitChatStorage: StateStorage = {
       .then(async () => {
         const index = parseJson<ChatIndex>(await idbStorage.getItem(INDEX_KEY));
         for (const id of index?.sessionIds ?? []) {
+          await clearToolOutputs(id);
           await idbStorage.removeItem(`${SESSION_PREFIX}${id}`);
         }
         lastWrittenBySessionId.clear();

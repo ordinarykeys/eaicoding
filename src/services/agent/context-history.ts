@@ -7,6 +7,7 @@ function modelMessage(message: ChatMessage): ChatMessage {
   return {
     id: message.id, role: message.role, contextOrigin: message.contextOrigin, content: message.content, timestamp: message.timestamp,
     toolCallId: message.toolCallId, toolName: message.toolName, toolCalls: message.toolCalls,
+    toolOutputRef: message.toolOutputRef, toolOutputCompacted: message.toolOutputCompacted, toolOutputStatus: message.toolOutputStatus,
     reasoningContent: message.reasoningContent || answer?.reasoningContent,
     providerMessage: message.providerMessage ?? answer?.providerMessage,
   };
@@ -29,7 +30,7 @@ export function shapeHistoryForLLM(history: ChatMessage[]): ChatMessage[] {
 }
 
 export function captureReplacementHistory(conversation: ChatMessage[], trace: AgentTrace, journal: ExecutionSnapshot['journal'] = {}): void {
-  if (!conversation.some(message => message.id === 'agent_compacted_memory')) return;
+  if (!conversation.some(message => message.id === 'agent_compacted_memory' || message.toolOutputRef || message.toolOutputCompacted)) return;
   const completed = { ...journal };
   for (const step of trace.steps) for (const call of step.toolCalls) {
     if (completed[call.id]) continue;
