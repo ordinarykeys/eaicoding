@@ -35,7 +35,9 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import {
   scanEasyLanguageEnv,
+  probeEasyLanguageEnv,
   type EasyLanguageEnvScan,
+  type EasyLanguageEnvProbe,
 } from "@/services/easy-language-env";
 const AgentCheckpointPanel = lazy(() => import("./agent-checkpoint-panel"));
 import { DefaultPermissionRow } from "@/components/permission-select";
@@ -198,6 +200,13 @@ function CodingPreferences() {
 // Easy Language environment card
 // ---------------------------------------------------------------------------
 
+const ROOT_SOURCE_LABEL: Record<string, string> = {
+  configured: "设置",
+  registry: "注册表",
+  probe: "自动探测",
+  missing: "未找到",
+};
+
 function EasyLanguageEnvironmentCard({
   root,
   onRootChange,
@@ -214,6 +223,7 @@ function EasyLanguageEnvironmentCard({
   onCompileDirChange: (path: string) => void;
 }) {
   const [scan, setScan] = useState<EasyLanguageEnvScan | null>(null);
+  const [probe, setProbe] = useState<EasyLanguageEnvProbe | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const scanBusy = useRef(false);
   const scanRequest = useRef(0);
@@ -223,7 +233,17 @@ function EasyLanguageEnvironmentCard({
     // when the configured root changes or the modal closes.
     setScan(null);
     scanRequest.current += 1;
-    return () => { scanRequest.current += 1; };
+    setProbe(null);
+    // Probe only the key paths so the card shows the real environment without a
+    // manual scan; the button below still runs the full statistics walk.
+    let active = true;
+    // Debounced: the root field is an input, so typing must not stat the disk per key.
+    const timer = setTimeout(() => {
+      void probeEasyLanguageEnv(root)
+        .then(result => { if (active) setProbe(result); })
+        .catch(() => { if (active) setProbe(null); });
+    }, 300);
+    return () => { active = false; clearTimeout(timer); scanRequest.current += 1; };
   }, [root]);
 
   const handleBrowse = async () => {
@@ -329,6 +349,30 @@ function EasyLanguageEnvironmentCard({
             ? "正在后台检查工具链、支持库和例程，可以继续切换设置或关闭弹窗。"
             : scan?.counts_complete === false ? "部分目录未完成统计，当前数量仅包含已扫描文件。" : "环境扫描完成。"}
         </p>}
+
+        {!scan && probe && (
+          <div className="rounded-md bg-card p-3 text-xs">
+            <div className="flex items-center gap-2">
+              {probe.exists ? (
+                <CheckCircle className="h-4 w-4 text-green-600" weight="fill" />
+              ) : (
+                <WarningCircle className="h-4 w-4 text-amber-600" weight="fill" />
+              )}
+              <span className="font-medium">
+                {probe.exists
+                  ? probe.is_compile_ready ? "编译链状态正常" : "编译链需要检查"
+                  : "未找到易语言安装目录"}
+              </span>
+              <span className="text-muted-foreground">来源：{ROOT_SOURCE_LABEL[probe.root_source] ?? probe.root_source}</span>
+            </div>
+            <div className="mt-1 truncate font-mono text-muted-foreground">{probe.root}</div>
+            {probe.exists && (
+              <div className="mt-1 text-muted-foreground">
+                支持库 {probe.support_library_files} · 模块 {probe.module_files} · 点「扫描环境」查看完整清单
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="settings-directory-grid">
           <DirectorySettingField

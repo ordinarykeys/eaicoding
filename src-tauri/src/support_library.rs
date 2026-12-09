@@ -180,23 +180,7 @@ fn relative_library_key(library_dir: &Path, fne_path: &Path) -> Result<String, S
 
 #[cfg(windows)]
 async fn registered_easy_language_library_dir() -> Result<PathBuf, String> {
-    let mut command = tokio::process::Command::new("reg.exe");
-    command.args(["query", r"HKCU\Software\FlySky\E\Install", "/v", "Path", "/reg:32"]).kill_on_drop(true).creation_flags(0x08000000);
-    let output = tokio::time::timeout(Duration::from_secs(3), command.output()).await.map_err(|_| "读取易语言安装路径超时")?.map_err(|e| format!("读取易语言安装路径失败：{e}"))?;
-    if !output.status.success() { return Err(format!("未找到易语言 32 位安装路径注册表项：{}", String::from_utf8_lossy(&output.stderr).trim())); }
-    let text = String::from_utf8(output.stdout.clone()).unwrap_or_else(|_| encoding_rs::GBK.decode(&output.stdout).0.into_owned());
-    let mut value = None;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("Path") { continue; }
-        let Some(kind) = fields.next() else { continue; };
-        if kind != "REG_SZ" && kind != "REG_EXPAND_SZ" { continue; }
-        let marker = line.find(kind).ok_or("易语言注册表路径格式无效")? + kind.len();
-        value = Some(line[marker..].trim().to_string());
-        break;
-    }
-    let value = value.filter(|value| !value.is_empty()).ok_or("易语言注册表路径缺少 Path 值")?;
-    let path = PathBuf::from(value);
+    let path = crate::easy_language_sdk::registry_install_root().await?;
     let library_dir = if path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("lib")) { path } else { path.join("lib") };
     fs::canonicalize(&library_dir).map_err(|e| format!("易语言库目录不可访问：{}：{e}", library_dir.display()))
 }

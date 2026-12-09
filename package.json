@@ -19,6 +19,7 @@
     "test:llm-errors": "node scripts/test-llm-errors.mjs",
     "test:agent-extensions": "node scripts/test-agent-extensions.mjs",
     "test:context-compaction": "node scripts/test-context-compaction.mjs",
+    "test:context-injection": "node scripts/test-context-injection.mjs",
     "test:manual-compaction": "node scripts/test-manual-compaction.mjs",
     "test:workflow": "node --unhandled-rejections=strict scripts/test-workflow.mjs",
     "test:timeline": "node scripts/test-timeline.mjs",

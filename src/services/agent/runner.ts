@@ -36,6 +36,7 @@ import {
   type ToolExecContext,
 } from "@/services/agent/tools";
 import { captureReplacementHistory, shapeHistoryForLLM } from './context-history';
+import { buildAgentContextMessage } from './context-injection';
 import { createContextSummarizer } from './context-compaction';
 import { saveAgentCheckpoint } from "@/services/agent/checkpoint";
 import {
@@ -1920,6 +1921,18 @@ async function prepareRunRequestContext(options: RequestContextOptions, scopeId:
       const extensionMessage = { id: 'agent_extensions', role: 'system' as const, content: extensionContext, timestamp: Date.now() };
       headers.push(extensionMessage);
     }
+
+    // Workspace instruction files and local environment facts ride in one framed
+    // message so the model never has to scan the machine before its first step.
+    const contextSettings = useSettingsStore.getState();
+    const contextMessage = await buildAgentContextMessage({
+      workspaceRoot: options.workspaceRoot,
+      easyLanguageRoot: contextSettings.easyLanguageRoot,
+      generateDir: contextSettings.easyLanguageGenerateDir,
+      compileDir: contextSettings.easyLanguageCompileDir,
+      socialTurn,
+    });
+    if (contextMessage) headers.push(contextMessage);
 
     const toolDefinitions = [...TOOL_DEFINITIONS, ...WORKFLOW_TOOL_DEFINITIONS, ...TIMELINE_TOOL_DEFINITIONS, ...Object.values(extensions?.tools ?? {}).map(tool => tool.definition)]
       .filter(tool => (!restricted || WORKFLOW_TOOL_DEFINITIONS.some(item => item.name === tool.name) || TIMELINE_TOOL_DEFINITIONS.some(item => item.name === tool.name) || isReadOnlyTool(tool.name, extensions?.tools)) && (!isWebTool(tool.name) || (!options.config.profileId && useSettingsStore.getState().deepseekWebEnabled)));

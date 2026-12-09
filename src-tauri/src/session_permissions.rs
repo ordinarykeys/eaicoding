@@ -185,6 +185,8 @@ const READ_COMMANDS: &[&str] = &[
     "read_text_file_for_agent",
     "list_workspace_directory",
     "scan_easy_language_env",
+    "probe_easy_language_env",
+    "collect_workspace_instructions",
     "search_jingyi_module_rust",
 ];
 const WRITE_COMMANDS: &[&str] = &[
