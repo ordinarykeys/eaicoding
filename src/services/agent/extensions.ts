@@ -98,7 +98,7 @@ export function toolPermissionPaths(toolName: string, args: Record<string, unkno
   const paths: { path: string; write: boolean }[] = [];
   for (const [key, value] of Object.entries(args)) {
     if (['module_paths', 'module_path'].includes(key) && Array.isArray(value)) for (const file of value) if (typeof file === 'string') paths.push({ path: file, write: false });
-    if (typeof value !== 'string' || !value.trim() || !/^(path|file_path|target_path|ecode_dir|directory|root|root_path|rootPath|working_dir|output_path|output_dir|source_output_path|exe_output_path|workflow_state_path|snapshot_path)$/.test(key)) continue;
+    if (typeof value !== 'string' || !value.trim() || !/^(path|file_path|target_path|ecode_dir|directory|root|root_path|rootPath|working_dir|output_path|output_dir|source_output_path|exe_output_path|workflow_state_path|snapshot_path|fne_path)$/.test(key)) continue;
     paths.push({ path: value, write: /output/.test(key) || (writeFields[toolName] ?? []).includes(key) });
   }
   return paths;

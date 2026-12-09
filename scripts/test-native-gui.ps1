@@ -1,4 +1,4 @@
-﻿param([string]$EasyLanguageRoot = 'D:\e')
+param([string]$EasyLanguageRoot = 'D:\e')
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $fixtureDir = Join-Path $repoRoot ('.tmp\native-gui-' + [guid]::NewGuid().ToString('N'))
@@ -11,11 +11,20 @@ try {
 $toolsDir = Join-Path $repoRoot 'src-tauri\resources\eagent-tools'
 $sourceFile = $fixtureDir + '.e'
 $exeFile = $fixtureDir + '.exe'
-& (Join-Path $toolsDir 'e2txt\e2txt.exe') -log -enc UTF-8 -ns 2 -e -src $fixtureDir -dst $sourceFile -mode t2e | Out-Null
+$conversionLog = @(& (Join-Path $toolsDir 'e2txt\e2txt.exe') -log -enc UTF-8 -ns 2 -e -src $fixtureDir -dst $sourceFile -mode t2e 2>&1)
+$conversionExit = $LASTEXITCODE
+$conversionText = $conversionLog -join [Environment]::NewLine
+$conversionText | Set-Content -LiteralPath ($fixtureDir + '.e2txt.log') -Encoding UTF8
+if ($conversionExit -ne 0 -or $conversionText -notmatch 'SUCC:' -or $conversionText -match '(?im)\[(错误|ERROR|FATAL)\]|^(ERR|ERROR|FATAL):') { throw ('e2txt failed: ' + $conversionExit + [Environment]::NewLine + $conversionText) }
 for ($i=0; $i -lt 50 -and !(Test-Path -LiteralPath $sourceFile); $i++) { Start-Sleep -Milliseconds 100 }
-if (!(Test-Path -LiteralPath $sourceFile)) { throw 'e2txt did not create .e' }
-& (Join-Path $toolsDir 'ecl\ecl.exe') make $sourceFile $exeFile -epath (Join-Path $EasyLanguageRoot 'e.exe') -nologo -s | Out-Null
-if (!(Test-Path -LiteralPath $exeFile)) { throw 'ecl did not create EXE' }
+if (!(Test-Path -LiteralPath $sourceFile) -or (Get-Item -LiteralPath $sourceFile).Length -eq 0) { throw 'e2txt did not create a nonempty .e' }
+$compileLog = @(& (Join-Path $toolsDir 'ecl\ecl.exe') make $sourceFile $exeFile -epath (Join-Path $EasyLanguageRoot 'e.exe') -nologo -s 2>&1)
+$compileExit = $LASTEXITCODE
+$compileText = $compileLog -join [Environment]::NewLine
+$compileText | Set-Content -LiteralPath ($fixtureDir + '.ecl.log') -Encoding UTF8
+if ($compileExit -notin @(0,1) -or !(Test-Path -LiteralPath $exeFile) -or (Get-Item -LiteralPath $exeFile).Length -eq 0) { throw ('ecl failed: ' + $compileExit + [Environment]::NewLine + $compileText) }
+$pe = [System.IO.File]::ReadAllBytes($exeFile)
+if ($pe.Length -lt 64 -or $pe[0] -ne 77 -or $pe[1] -ne 90) { throw 'ecl output is not a PE executable' }
 Add-Type @'
 using System;
 using System.Text;

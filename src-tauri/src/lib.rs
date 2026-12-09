@@ -5,6 +5,10 @@ mod deepseek_web;
 mod desktop_menu;
 mod eagent_tools;
 mod easy_language_sdk;
+mod support_library;
+mod project_snapshot;
+mod ecode_lexer;
+mod ecode_project;
 mod ecode_parser;
 mod gui_project;
 mod jingyi_search;
@@ -78,6 +82,11 @@ pub fn run() {
                 decrypt_secret,
                 detect_eagent_tools,
                 scan_easy_language_env,
+                support_library::inspect_support_library,
+                project_snapshot::snapshot_project,
+                project_snapshot::read_project_snapshot,
+                project_snapshot::diff_project_snapshot,
+                project_snapshot::restore_project_snapshot,
                 search_jingyi_module_rust,
                 deepseek_account::deepseek_account_status,
                 deepseek_account::deepseek_account_details,

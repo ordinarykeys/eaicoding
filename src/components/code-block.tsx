@@ -4,7 +4,7 @@ import { DocumentPreviewContext } from "./document-preview-context";
 import type { HighlighterCore, ThemedToken } from "shiki/core";
 import { CodeHighlightCache } from "@/lib/code-highlight";
 import { save } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
+import { saveDialogText } from "@/services/save-dialog-text";
 import { toast } from "sonner";
 import { EplRenderer } from "@/components/epl-renderer";
 import { useSettingsStore } from "@/stores/settings";
@@ -84,7 +84,7 @@ export const CodeBlock = memo(function CodeBlock({ language, code, embedded = fa
     try {
       const ext = epl ? "epl" : ({ javascript: "js", typescript: "ts", python: "py", rust: "rs" }[lang] ?? (/^[a-z0-9]+$/.test(lang) ? lang : "txt"));
       const path = await save({ defaultPath: `代码.${ext}`, filters: [{ name: "源代码", extensions: [ext] }] });
-      if (path) { await invoke("write_text_file", { filePath: path, content: code, encoding: epl ? "gbk" : "utf-8" }); toast.success("代码已保存"); }
+      if (path) { await saveDialogText(path, code, epl ? "gbk" : "utf-8"); toast.success("代码已保存"); }
     } catch (error) { toast.error(`保存失败：${String(error)}`); }
   };
   return <div ref={root} className="source-card" data-code-wrap={wrapped} data-embedded={embedded} style={{ "--source-gutter": `${Math.max(2, String(startLine + lines.length - 1).length)}ch`, "--source-line-start": startLine - 1 } as React.CSSProperties}>

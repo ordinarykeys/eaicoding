@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -144,7 +145,24 @@ try {
       }
       nativeWrites++; await writeFile(target, args.content); return { path: target, bytes: Buffer.byteLength(args.content) };
     }
-    if (command === 'read_text_file_for_agent') return { path: args.filePath, content: await readFile(args.filePath, 'utf8'), encoding: 'utf-8', bytes: 3, truncated: false };
+    if (command === 'read_text_file_for_agent') {
+      try {
+        const content = await readFile(args.filePath, 'utf8');
+        return { path: args.filePath, content, encoding: 'utf-8', bytes: Buffer.byteLength(content), truncated: false, code_hash: createHash('sha256').update(content).digest('hex') };
+      } catch (error) { if (error.code === 'ENOENT') throw new Error('not_found: ' + args.filePath); throw error; }
+    }
+    if (command === 'read_project_snapshot') return JSON.parse(await readFile(args.request.snapshotPath, 'utf8'));
+    if (command === 'restore_project_snapshot') {
+      assert(args.agentPermission, 'restores must carry the trusted permission context');
+      const input = { scopeId: args.agentPermission.scopeId, agentPermission: args.agentPermission };
+      const call = runtime.call(input); assert(call && !call.readOnly);
+      assert.equal(args.request.workflowId, 'fixture');
+      assert.equal(args.request.allowCreateDeleted, true);
+      const target = await runtime.checkPath(input, insideFile, true);
+      assert.deepEqual(args.request.expectedCurrentHashes, [{ relativePath: 'inside.txt', currentHash: createHash('sha256').update(await readFile(target)).digest('hex') }]);
+      nativeWrites++; await writeFile(target, 'restored');
+      return { restored_files: [target], deleted_files: [], restored_count: 1, deleted_count: 0 };
+    }
     if (command === 'cancel_agent_task') return;
     throw new Error('Unexpected native IPC: ' + command);
   }, { shouldMockEvents: true });
@@ -178,9 +196,14 @@ try {
   const cancelled = await waiting; assert.equal(cancelled.ok, false); assert.match(cancelled.error, /取消/);
   assert.equal(await readFile(outsideFile, 'utf8'), 'full');
   ctx.requestPermissionApproval = async () => { approvals++; return true; };
-  const snapshotPath = path.join(workspace, 'fixture.snapshot.json');
-  await writeFile(snapshotPath, JSON.stringify({ workflowId: 'fixture', ecodeDir: workspace, files: [{ path: insideFile, content: 'restored', encoding: 'utf-8' }] }));
-  assert.equal((await api.executeTool('restore_project_snapshot', 'restore', { snapshot_path: snapshotPath }, ctx)).ok, true);
+  const snapshotPath = path.join(workspace, '.eagent', 'closed-loop', 'fixture.snapshot.json');
+  await mkdir(path.dirname(snapshotPath), { recursive: true });
+  const snapshotHash = createHash('sha256').update('restored').digest('hex');
+  await writeFile(snapshotPath, JSON.stringify({ version: 1, workflow_id: 'fixture', project_dir: workspace, root_hash: snapshotHash, file_count: 1, total_bytes: 8, complete: true, files: [{ relative_path: 'inside.txt', absolute_path: insideFile, bytes: 8, hash: snapshotHash }] }));
+  const restoreArgs = { workflow_id: 'fixture', ecode_dir: workspace, snapshot_path: snapshotPath, expected_current_hashes: [{ relative_path: 'inside.txt', current_hash: createHash('sha256').update(await readFile(insideFile)).digest('hex') }], allow_create_deleted: true };
+  assert.equal((await api.executeTool('restore_project_snapshot', 'restore-missing-cas', { workflow_id: 'fixture', ecode_dir: workspace, snapshot_path: snapshotPath }, ctx)).ok, false);
+  const restored = await api.executeTool('restore_project_snapshot', 'restore', restoreArgs, ctx);
+  assert.equal(restored.ok, true, restored.error);
   assert.equal(await readFile(insideFile, 'utf8'), 'restored');
   mode = 'danger-full-access';
   const extensionCtx = { ...ctx, extensionTools: Object.fromEntries(api.EXTENSION_TOOLS.map(tool => [tool.definition.name, tool])) };

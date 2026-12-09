@@ -180,6 +180,8 @@ pub fn prepare_runtime(input: &Value) -> Result<(), String> {
 
 const READ_COMMANDS: &[&str] = &[
     "summarize_ecode_project_for_agent",
+    "read_project_snapshot",
+    "diff_project_snapshot",
     "read_text_file_for_agent",
     "list_workspace_directory",
     "scan_easy_language_env",
@@ -187,6 +189,9 @@ const READ_COMMANDS: &[&str] = &[
 ];
 const WRITE_COMMANDS: &[&str] = &[
     "parse_efile",
+    "inspect_support_library",
+    "snapshot_project",
+    "restore_project_snapshot",
     "write_text_file",
     "apply_text_patch_for_agent",
     "export_efile_to_ecode",
