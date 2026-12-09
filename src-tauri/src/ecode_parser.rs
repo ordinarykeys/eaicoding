@@ -1061,15 +1061,39 @@ fn validate_ecode_source_declarations(
 }
 
 fn declaration_line_has_initializer(line: &str) -> bool {
-    if !(line.starts_with(".全局变量 ")
-        || line.starts_with(".程序集变量 ")
-        || line.starts_with(".局部变量 "))
-    {
+    let line = line.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    let Some((directive, fields)) = line.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !matches!(directive, ".全局变量" | ".程序集变量" | ".局部变量") {
         return false;
     }
 
-    let comma_count = line.matches(',').count();
-    comma_count >= 4 && (line.contains('"') || line.contains('“') || line.contains('”'))
+    // Only assignments before the free-form remark are unambiguous initializers.
+    // Commas inside quoted array dimensions belong to the same field.
+    let mut field = 0;
+    let mut quote_end = None;
+    for ch in fields.chars() {
+        if let Some(end) = quote_end {
+            if ch == end {
+                quote_end = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quote_end = Some('"'),
+            '“' => quote_end = Some('”'),
+            ',' | '，' => {
+                field += 1;
+                if field == 4 {
+                    break;
+                }
+            }
+            '=' | '＝' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn e2txt_succeeded(exit_ok: bool, stdout: &str, stderr: &str) -> bool {
@@ -1681,42 +1705,62 @@ mod tests {
     }
 
     #[test]
-    fn detects_initializer_in_variable_declaration_line() {
-        assert!(declaration_line_has_initializer(
-            ".全局变量 URL_主站, 文本型, , , \"http://example.com\""
-        ));
-        assert!(declaration_line_has_initializer(
-            ".局部变量 默认值, 文本型, , , “abc”"
-        ));
-        assert!(!declaration_line_has_initializer(
-            ".全局变量 URL_主站, 文本型"
-        ));
-        assert!(!declaration_line_has_initializer(
-            ".程序集变量 浏览器, 队长chrome类"
-        ));
+    fn variable_declarations_allow_arrays_and_free_text_remarks() {
+        for line in [
+            r#".程序集变量 Matrix, 小数型, , "4,4""#,
+            r#".局部变量 矩阵, 小数型, , "4,4""#,
+            r#".全局变量 缓冲, 字节型, 公开, "2,3,4", 备注含逗号, 引号"和等号="#,
+            r#".局部变量 数组, 整数型, 静态, "4,4", "默认值" = 0"#,
+            r#".全局变量 URL_主站, 文本型, , , "http://example.com?a=b""#,
+            ".局部变量 默认值, 文本型, , , “abc”",
+            ".局部变量 空数组, 整数型, , \"0\"",
+            ".程序集变量 浏览器, 队长chrome类",
+        ] {
+            assert!(!declaration_line_has_initializer(line), "{line}");
+        }
     }
 
     #[test]
-    fn precheck_reports_declaration_initializer_with_file_and_line() {
+    fn variable_declarations_reject_explicit_initializers_before_remarks() {
+        for line in [
+            r#".全局变量 URL_主站 = "http://example.com", 文本型"#,
+            ".程序集变量 次数, 整数型 ＝ 1",
+            ".局部变量 默认值, 文本型 = “abc”",
+            r#".局部变量 缓冲, 字节型, 静态, "4,4" = 0"#,
+            "    .局部变量\t值, 整数型 = 1",
+        ] {
+            assert!(declaration_line_has_initializer(line), "{line}");
+        }
+        assert!(!declaration_line_has_initializer(".常量 默认值, 1"));
+        assert!(!declaration_line_has_initializer("值 ＝ 1"));
+    }
+
+    #[test]
+    fn precheck_handles_arrays_and_reports_real_initializer_with_file_and_line() {
         let temp_root = std::env::temp_dir().join(format!(
-            "ecode-parser-precheck-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
+            "ecode-parser-precheck-{:016x}",
+            rand::random::<u64>()
         ));
-        fs::create_dir_all(&temp_root).expect("create temp dir");
-        fs::write(
-            temp_root.join("全局变量.e.txt"),
-            ".版本 2\r\n.全局变量 URL_主站, 文本型, , , \"http://example.com\"\r\n",
-        )
-        .expect("write source");
+        let code_dir = temp_root.join("代码");
+        fs::create_dir_all(&code_dir).expect("create source dir");
+        let source = code_dir.join("窗口程序集_启动窗口.form.e.txt");
+        let valid = concat!(
+            "\u{feff}.版本 2\r\n",
+            ".程序集变量 Matrix, 小数型, , \"4,4\"\r\n",
+            ".局部变量 矩阵, 小数型, , \"4,4\", 备注, \"示例\" = 0\r\n",
+        );
+        fs::write(&source, valid).expect("write valid source");
+        validate_ecode_project_before_generate(&temp_root).expect("arrays and remarks are valid");
+        assert_eq!(fs::read_to_string(&source).unwrap(), valid);
 
+        fs::write(&source, format!("{valid}.局部变量 次数, 整数型 = 1\r\n"))
+            .expect("write invalid source");
         let err = validate_ecode_project_before_generate(&temp_root).unwrap_err();
-        assert!(err.contains("全局变量.e.txt:2"));
+        assert!(err.contains("窗口程序集_启动窗口.form.e.txt:4"));
         assert!(err.contains("声明行包含默认值"));
-
-        let _ = fs::remove_dir_all(&temp_root);
+        assert!(!err.contains("Matrix"));
+        assert!(!err.contains("矩阵"));
+        fs::remove_dir_all(&temp_root).expect("remove fixture");
     }
 
     #[test]
