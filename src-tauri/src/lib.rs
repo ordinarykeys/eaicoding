@@ -1,4 +1,5 @@
 mod agent_runtime;
+mod agent_context;
 mod crypto;
 mod deepseek_account;
 mod deepseek_web;
@@ -25,7 +26,8 @@ mod workspace;
 
 use crypto::{decrypt_secret, encrypt_secret};
 use eagent_tools::detect_eagent_tools;
-use easy_language_sdk::scan_easy_language_env;
+use agent_context::collect_workspace_instructions;
+use easy_language_sdk::{probe_easy_language_env, scan_easy_language_env};
 use ecode_parser::{
     compile_efile, export_efile_to_ecode, generate_efile_from_code, generate_efile_from_ecode,
     generate_gui_project, parse_efile, summarize_ecode_project_for_agent,
@@ -82,6 +84,8 @@ pub fn run() {
                 decrypt_secret,
                 detect_eagent_tools,
                 scan_easy_language_env,
+                probe_easy_language_env,
+                collect_workspace_instructions,
                 support_library::inspect_support_library,
                 project_snapshot::snapshot_project,
                 project_snapshot::read_project_snapshot,

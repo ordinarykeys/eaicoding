@@ -130,9 +130,17 @@ mockIPC((cmd, args) => {
   if (cmd === 'deepseek_account_browser') { window.fixtureBrowserAction = args; return null; }
   if (cmd === 'deepseek_account_logout') { window.fixtureAccountView = { signedIn: false, name: null, contact: null, phase: 'signed-out', error: null, attemptId: null }; return null; }
   if (cmd === 'scan_easy_language_env') {
-    return new Promise(resolve => { window.fixtureResolveEnv = () => resolve({ root: args.rootPath, exists: true, is_compile_ready: true,
+    return new Promise(resolve => { window.fixtureResolveEnv = () => resolve({ root: args.rootPath, root_source: 'configured', exists: true, is_compile_ready: true,
       tools: [], support_libraries: [], modules: [], warnings: [], counts_complete: true,
       counts: { support_library_files: 17, module_files: 12, sample_e_files: 3, help_html_files: 42 } }); });
+  }
+  if (cmd === 'probe_easy_language_env') {
+    return { root: args.rootPath ?? 'D:/fixture/e', root_source: args.rootPath ? 'configured' : 'registry', exists: true, is_compile_ready: true,
+      tools: [{ name: 'e.exe', path: 'D:/fixture/e/e.exe', exists: true }], lib_dir: 'D:/fixture/e/lib', ecom_dir: 'D:/fixture/e/ecom',
+      static_lib_dir: 'D:/fixture/e/static_lib', support_library_files: 17, module_files: 12, warnings: [] };
+  }
+  if (cmd === 'collect_workspace_instructions') {
+    return { project_root: 'D:/fixture', workspace_root: args.workspaceRoot, files: [], oversized: [], notes: [] };
   }
   if (cmd === 'default_workspace') return 'D:/fixture/workspace';
   if (cmd === 'plugin:clipboard-manager|write_text') {

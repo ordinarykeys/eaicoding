@@ -29,6 +29,8 @@ export interface EasyLanguageEnvCounts {
 
 export interface EasyLanguageEnvScan {
   root: string;
+  /** configured | registry | probe | missing */
+  root_source?: string;
   exists: boolean;
   is_compile_ready: boolean;
   e_exe: string | null;
@@ -50,6 +52,28 @@ export interface EasyLanguageEnvScan {
 
 export async function scanEasyLanguageEnv(rootPath?: string | null) {
   return invoke<EasyLanguageEnvScan>("scan_easy_language_env", {
+    rootPath: rootPath?.trim() ? rootPath.trim() : null,
+  });
+}
+
+/** Cheap environment facts (key tools plus directory counts) for prompt injection. */
+export interface EasyLanguageEnvProbe {
+  root: string;
+  /** configured | registry | probe | missing */
+  root_source: string;
+  exists: boolean;
+  is_compile_ready: boolean;
+  tools: EasyLanguageToolInfo[];
+  lib_dir: string | null;
+  ecom_dir: string | null;
+  static_lib_dir: string | null;
+  support_library_files: number;
+  module_files: number;
+  warnings: string[];
+}
+
+export async function probeEasyLanguageEnv(rootPath?: string | null) {
+  return invoke<EasyLanguageEnvProbe>("probe_easy_language_env", {
     rootPath: rootPath?.trim() ? rootPath.trim() : null,
   });
 }

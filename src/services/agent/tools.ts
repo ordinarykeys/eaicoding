@@ -2638,7 +2638,8 @@ const scanEasyLanguageEnv: RegisteredTool = {
     name: "scan_easy_language_env",
     description:
       "扫描本机易语言安装目录，只返回环境与依赖清单（支持库 .fne、模块 .ec、编译相关工具），不建立帮助文档知识库。" +
-      "在分析/优化/编译项目时可先调用它确认本机有哪些支持库和模块，避免推荐不存在的依赖。",
+      "在分析/优化/编译项目时可先调用它确认本机有哪些支持库和模块，避免推荐不存在的依赖。" +
+      "root_path 留空时使用设置里的安装目录，其次读注册表，最后探测常见路径。",
     parameters: {
       type: "object",
       properties: {
@@ -2651,7 +2652,8 @@ const scanEasyLanguageEnv: RegisteredTool = {
     },
   },
   executor: async (args, ctx) => {
-    const rootPath = readString(args, "root_path");
+    const rootPath = readString(args, "root_path")
+      ?? (useSettingsStore.getState().easyLanguageRoot?.trim() || null);
     const result = await invokeTask<EasyLanguageEnvScanResult>("scan_easy_language_env", {
       rootPath: rootPath ?? null,
     }, ctx.signal);
@@ -3235,7 +3237,12 @@ const inspectSupportLibrary: RegisteredTool = {
   executor: async (args, ctx) => {
     const fnePath = readString(args, "fne_path");
     if (!fnePath) throw new Error("缺少支持库 fne_path");
-    return invokeTask("inspect_support_library", { fnePath, query: readString(args, "query") ?? null, maxItems: typeof args.max_items === "number" ? args.max_items : null }, ctx.signal);
+    return invokeTask("inspect_support_library", {
+      fnePath,
+      query: readString(args, "query") ?? null,
+      maxItems: typeof args.max_items === "number" ? args.max_items : null,
+      easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot?.trim() || null,
+    }, ctx.signal);
   },
 };
 
