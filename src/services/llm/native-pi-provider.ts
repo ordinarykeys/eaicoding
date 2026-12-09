@@ -2,9 +2,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { ChatMessage, StreamCallbacks, StreamOptions } from '@/types/llm';
-import { BaseLLMProvider, LLMOutputLimitError } from './base';
+import { BaseLLMProvider, LLMOutputLimitError, toLlmError } from './base';
+import type { LlmFailure } from '../../../runtime/llm-errors.mjs';
 import { piContext } from './pi-provider';
 import { normalizeUsage } from './usage';
+import { prepareImageData } from './image-content';
 
 /** Builtin providers use the complete Node SDK, including OAuth refresh/AWS/ADC. */
 export class NativePiProvider extends BaseLLMProvider {
@@ -28,11 +30,13 @@ export class NativePiProvider extends BaseLLMProvider {
       });
       if (controller.signal.aborted) return;
       const config = this.config;
-      await invoke('model_runtime_run', { requestId, profileId: config.profileId, input: {
-        operation: 'stream', context: piContext(messages, config, options),
+      const imageData = await prepareImageData(messages, config, controller.signal);
+      const result = await invoke<{ completed?: boolean; failure?: LlmFailure }>('model_runtime_run', { requestId, profileId: config.profileId, input: {
+        operation: 'stream', context: piContext(messages, config, options, imageData),
         config: { model: config.model, maxTokens: config.maxTokens, contextWindow: config.contextWindow, temperature: config.temperature, reasoningEffort: config.reasoningEffort },
       } });
       if (controller.signal.aborted) return;
+      if (result?.failure) throw toLlmError(result.failure);
       if (!final) throw new Error('模型响应在结束标记之前中断，本轮工具未执行。');
       if (final.stopReason === 'length') throw new LLMOutputLimitError(config.maxTokens);
       for (const part of final.content) if (part.type === 'toolCall') callbacks.onToolCall?.({ id: part.id, name: part.name, arguments: part.arguments, rawArguments: JSON.stringify(part.arguments) });
@@ -41,7 +45,7 @@ export class NativePiProvider extends BaseLLMProvider {
       if (!controller.signal.aborted) {
         const message = error instanceof Error ? error.message : String(error);
         if (message.includes('Token 上限')) { const error = new LLMOutputLimitError(this.config.maxTokens); error.message = message; callbacks.onError(error); }
-        else callbacks.onError(new Error(message));
+        else callbacks.onError(toLlmError(error));
       }
     } finally { unlisten?.(); controller.signal.removeEventListener('abort', abort); }
   }

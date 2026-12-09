@@ -4,13 +4,14 @@ import type {
   StreamOptions,
   ToolCall,
 } from "@/types/llm";
-import { BaseLLMProvider, LLMOutputLimitError, LLMError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, httpLlmError, toLlmError } from "./base";
 import { providerFetch } from "./provider-fetch";
 import { createSseJsonEventParser } from "./openai-shared";
 import { piContext } from './pi-provider';
 import { resolveModelLimits } from '@/lib/model-limits';
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { normalizeUsage } from './usage';
+import { prepareImageData } from './image-content';
 
 // pi-ai google-shared wire mapping (MIT), kept local to avoid its Node auth imports.
 function usesGoogleThinkingLevel(model: { id: string }) {
@@ -45,6 +46,7 @@ function getDisabledGoogleThinkingConfig(model: {
   };
 }
 type Part = {
+  inlineData?: { mimeType: string; data: string };
   text?: string;
   thought?: boolean;
   thoughtSignature?: string;
@@ -60,8 +62,9 @@ export class GeminiProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const imageData = await prepareImageData(messages, this.config, controller.signal);
       const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
-      const budget = outputBudget(piContext(messages, this.config, options), limits.contextWindow, limits.maxTokens);
+      const budget = outputBudget(piContext(messages, this.config, options, imageData), limits.contextWindow, limits.maxTokens);
       const contents: { role: string; parts: Part[] }[] = [];
       const names = new Map(
         messages.flatMap((m) =>
@@ -86,6 +89,7 @@ export class GeminiProvider extends BaseLLMProvider {
                 ? replay.geminiContent?.parts.map((p) => ({ ...p }))
                 : undefined) ?? [
                 ...(m.content ? [{ text: m.content }] : []),
+                ...(m.images ?? []).map(image => ({ inlineData: { mimeType: image.mimeType, data: imageData.get(image.id)!.data } })),
                 ...(m.toolCalls ?? []).map((c) => ({
                   functionCall: { name: c.name, args: c.arguments, id: c.id },
                 })),
@@ -158,7 +162,7 @@ export class GeminiProvider extends BaseLLMProvider {
         },
       );
       if (!response.ok)
-        throw new LLMError(`模型接口 HTTP ${response.status}`, response.status);
+        throw httpLlmError(response.status, await response.text(), response.headers);
       let text = "",
         reasoning = "",
         length = false,
@@ -226,7 +230,7 @@ export class GeminiProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error),
         );
     }
   }

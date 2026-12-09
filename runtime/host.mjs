@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { operate } from './model-runtime.mjs';
+import { LLMError } from './llm-errors.mjs';
 // Pipes are asynchronous on Windows. Flush the final frame before exiting,
 // otherwise long tool arguments / replay signatures can be cut mid-JSON.
 const output = value => new Promise(resolve => process.stdout.write(JSON.stringify(value) + '\n', () => resolve()));
@@ -49,6 +50,10 @@ lines.on('line', line => {
       return exchange('prompt', { prompt: visible }, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
     },
   }).then(result => output({ type: 'result', result }))
-    .catch(error => output({ type: 'failure', code: error.code, message: redact(error.message || '模型认证或请求失败') }))
+    .catch(error => {
+      const message = redact(error.message || '模型认证或请求失败');
+      const failure = error instanceof LLMError ? { ...error.toJSON(), message } : undefined;
+      return output({ type: 'failure', code: error.code, message, failure });
+    })
     .finally(() => { lines.close(); process.exit(0); });
 });

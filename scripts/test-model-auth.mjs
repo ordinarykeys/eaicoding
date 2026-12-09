@@ -127,5 +127,29 @@ try{
   assert(long.rows.some(row=>row.type==='result'&&row.result.completed));
   assert.equal(long.rows.find(row=>row.type==='done').message.content.find(part=>part.type==='text').text,longText);
 }finally{await new Promise(r=>streaming.close(r));}
+let gatewayStatus = 403;
+const gateway = createServer((req, res) => {
+  req.resume();
+  res.writeHead(gatewayStatus, { 'content-type': 'text/html', 'retry-after-ms': '250', 'x-request-id': 'packaged-gateway-fixture' });
+  res.end('<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Bearer fixture-key network challenge</body></html>');
+});
+gateway.listen(0, '127.0.0.1'); await once(gateway, 'listening');
+try {
+  for (const provider of ['anthropic', 'openai']) {
+    const gatewayModel = providers.find(entry => entry.id === provider).getModels()[0];
+    for (const status of [403, 429, 502, 503, 504]) {
+      gatewayStatus = status;
+      const result = await runHost({ operation: 'stream', provider, credential: { type: 'api_key', key: 'fixture-key' },
+        baseUrl: 'http://127.0.0.1:' + gateway.address().port, config: { model: gatewayModel.id, maxTokens: 128 },
+        context: { messages: [{ role: 'user', content: 'hello', timestamp: 1 }] } }, () => '');
+      const error = result.rows.find(row => row.type === 'failure');
+      assert(error, provider); assert.equal(error.failure.status, status, provider);
+      assert.equal(error.failure.code, status === 403 ? 'AUTH' : status === 429 ? 'RATE_LIMIT' : 'SERVER', provider);
+      assert.equal(error.failure.providerRetryAfterMs, 250); assert.equal(error.failure.requestId, 'packaged-gateway-fixture');
+      assert(error.message.length < 200); assert(!/DOCTYPE|<html|fixture-key|network challenge/.test(error.message));
+    }
+  }
+} finally { await new Promise(resolve => gateway.close(resolve)); }
+console.log('PASS packaged OpenAI and Anthropic preserve structured gateway failure facts across 10 local HTTP cases');
 globalThis.fetch=safeFetch;
 console.log('PASS packaged AWS SigV4 stack and complete large UTF-8 stream/replay frames against local HTTP fixtures');

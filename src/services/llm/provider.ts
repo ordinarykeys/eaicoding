@@ -1,7 +1,8 @@
 import type { ChatMessage, StreamCallbacks, StreamOptions } from "@/types/llm";
-import { BaseLLMProvider, LLMError } from "./base";
+import { BaseLLMProvider, httpLlmError, toLlmError } from "./base";
 import { streamJsonViaTauri } from "./tauri-proxy";
 import { createSseJsonEventParser } from "./openai-shared";
+import { prepareImageData } from './image-content';
 
 // ── Minimal shapes for the Messages API (the provider) SSE events ────────── //
 
@@ -33,12 +34,16 @@ export class MessagesProvider extends BaseLLMProvider {
   ): Promise<void> {
     const controller = new AbortController();
     this.abortController = controller;
+    let imageData;
+    try { imageData = await prepareImageData(messages, this.config, controller.signal); }
+    catch (error) { if (!controller.signal.aborted) callbacks.onError(toLlmError(error)); return; }
 
     const systemMessage = messages.find((m) => m.role === "system");
     const rest = messages.filter((m) => m.role !== "system");
     const systemContent = systemMessage?.content ?? this.config.systemPrompt ?? undefined;
 
-    type MessagesMsg = { role: "user" | "assistant"; content: string };
+    type ContentBlock = { type: 'text'; text: string } | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } };
+    type MessagesMsg = { role: "user" | "assistant"; content: string | ContentBlock[] };
     const conversationMessages: MessagesMsg[] = rest.map((message): MessagesMsg => {
       if (message.role === "tool") {
         return {
@@ -54,6 +59,10 @@ export class MessagesProvider extends BaseLLMProvider {
           content: message.content || JSON.stringify({ tool_calls: message.toolCalls }),
         };
       }
+      if (message.images?.length) return { role: 'user', content: [
+        ...(message.content ? [{ type: 'text' as const, text: message.content }] : []),
+        ...message.images.map(image => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: image.mimeType, data: imageData.get(image.id)!.data } })),
+      ] };
       return {
         role: message.role === "assistant" ? "assistant" : "user",
         content: message.content,
@@ -71,7 +80,8 @@ export class MessagesProvider extends BaseLLMProvider {
     for (const msg of conversationMessages) {
       const last = collapsed[collapsed.length - 1];
       if (last && last.role === msg.role) {
-        last.content = `${last.content}\n\n${msg.content}`;
+        if (typeof last.content === 'string' && typeof msg.content === 'string') last.content = `${last.content}\n\n${msg.content}`;
+        else last.content = [...(typeof last.content === 'string' ? [{ type: 'text' as const, text: last.content }] : last.content), ...(typeof msg.content === 'string' ? [{ type: 'text' as const, text: msg.content }] : msg.content)];
       } else {
         collapsed.push({ ...msg });
       }
@@ -119,18 +129,14 @@ export class MessagesProvider extends BaseLLMProvider {
       );
     } catch (err) {
       if ((err as Error).name === "AbortError") return;
-      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      callbacks.onError(toLlmError(err));
       return;
     }
     if (controller.signal.aborted) return;
     sseParser.flush();
     if (response.status < 200 || response.status >= 300) {
-      const text = response.text;
       callbacks.onError(
-        new LLMError(
-          `HTTP ${response.status} ${response.statusText}: ${text}`,
-          response.status,
-        ),
+        httpLlmError(response.status, response.text, response.headers),
       );
       return;
     }
@@ -151,7 +157,7 @@ export class MessagesProvider extends BaseLLMProvider {
       callbacks.onComplete(fullText);
     } catch (err) {
       if ((err as Error).name === "AbortError") return;
-      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      callbacks.onError(toLlmError(err));
     }
   }
 }

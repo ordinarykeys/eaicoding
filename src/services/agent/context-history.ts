@@ -6,6 +6,7 @@ function modelMessage(message: ChatMessage): ChatMessage {
   const answer = step?.finishReason === 'answer' ? step : undefined;
   return {
     id: message.id, role: message.role, contextOrigin: message.contextOrigin, content: message.content, timestamp: message.timestamp,
+    images: message.images,
     toolCallId: message.toolCallId, toolName: message.toolName, toolCalls: message.toolCalls,
     toolOutputRef: message.toolOutputRef, toolOutputCompacted: message.toolOutputCompacted, toolOutputStatus: message.toolOutputStatus,
     reasoningContent: message.reasoningContent || answer?.reasoningContent,

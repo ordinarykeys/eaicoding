@@ -59,7 +59,7 @@ export function foldHistoryForTurnLimit(messages: ChatMessage[], options: TurnFo
   // A missing/duplicate result or native-only call cannot become a readable archive.
   if (prefix.some(group => !completeToolMessageGroup(group)
     || (group.length > 1 && !group[0].toolCalls?.length)
-    || group.some(message => message.isStreaming || message.providerMessage !== undefined))) return unchanged();
+    || group.some(message => message.isStreaming || message.providerMessage !== undefined || message.images?.length))) return unchanged();
 
   const projected: ChatMessage[] = [];
   let pending: ChatMessage[] = [];

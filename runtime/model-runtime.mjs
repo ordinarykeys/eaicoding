@@ -9,6 +9,8 @@ import { access } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { outputBudget } from './token-budget.mjs';
+import { toLlmError } from './llm-errors.mjs';
+import { assertPiImageInput } from './image-input.mjs';
 
 // Explicit static hooks are provided by the SDK for bundled desktop hosts.
 // Variable-specifier Node imports cannot resolve once folded into one file.
@@ -25,7 +27,7 @@ export function methods(provider) {
   ];
 }
 export const catalog = providers.map(p => ({ id: p.id, name: p.name, methods: methods(p) }));
-const displayModels = (rows, provider) => rows.map(model => ({ ...model, ownedBy: provider, protocol: 'pi-ai' }));
+const displayModels = (rows, provider) => rows.map(model => ({ ...model, inputModalities: model.input, ownedBy: provider, protocol: 'pi-ai' }));
 
 export async function operate(input, bridge, dependencies = {}) {
   if (input.operation === 'status_all') {
@@ -90,6 +92,8 @@ export async function operate(input, bridge, dependencies = {}) {
   delete model.ownedBy;
   delete model.headersEncrypted;
   delete model.headerNames;
+  if (Array.isArray(model.inputModalities)) model.input = model.inputModalities;
+  assertPiImageInput(input.context, model.input);
   if (known?.headers || override?.headers) {
     const headers = new Headers(known?.headers);
     for (const [name, value] of Object.entries(override?.headers ?? {})) headers.set(name, value);
@@ -105,15 +109,26 @@ export async function operate(input, bridge, dependencies = {}) {
   let reasoning = config.reasoningEffort;
   if (reasoning === 'ultra') { model.thinkingLevelMap = { ...model.thinkingLevelMap, max: 'ultra' }; reasoning = 'max'; }
   if (reasoning === 'off') reasoning = undefined;
+  let lastResponse;
   const options = { signal: bridge.signal, maxTokens: budget.maxTokens, temperature: config.temperature, reasoning, maxRetries: 0,
+    onResponse: response => { lastResponse = response; },
     onPayload: payload => { const actual = payload.max_tokens ?? payload.max_completion_tokens ?? payload.max_output_tokens; if (typeof actual === 'number') actualMaxTokens = actual; } };
+  // pi-ai 1.1.0 reports SDK HTTP failures before its onResponse hook runs.
+  if (['openai-completions', 'openai-responses', 'azure-openai-responses', 'anthropic-messages', 'openai-codex-responses', 'pi-messages', 'mistral-conversations'].includes(model.api)) {
+    options.fetch = async (input, init) => {
+      lastResponse = undefined;
+      const response = await globalThis.fetch(input, init);
+      lastResponse = { status: response.status, headers: Object.fromEntries(response.headers) };
+      return response;
+    };
+  }
   const events = models.streamSimple(model, input.context, options);
   let done = false;
   for await (const event of events) {
     if (event.type !== 'text_delta' && event.type !== 'thinking_delta' && event.type !== 'done' && event.type !== 'error') bridge.emit({ type: 'activity' });
     bridge.signal.throwIfAborted();
     if (event.type === 'text_delta' || event.type === 'thinking_delta') bridge.emit({ type: event.type, delta: event.delta });
-    if (event.type === 'error') throw new Error(event.error.errorMessage || '模型请求失败');
+    if (event.type === 'error') throw toLlmError(event.error.errorMessage || '模型请求失败', lastResponse, event.error.rawStopReason);
     if (event.type === 'done') {
       bridge.emit({ type: 'usage', message: { usage: event.message.usage } });
       if (event.message.stopReason === 'length') { const e = new Error(`模型输出达到 Token 上限（本轮上限 ${actualMaxTokens} Token，设置值 ${model.maxTokens}，上下文窗口 ${model.contextWindow}），本轮工具未执行。`); e.code = 'output_limit'; throw e; }
@@ -121,6 +136,6 @@ export async function operate(input, bridge, dependencies = {}) {
       bridge.emit({ type: 'done', message: event.message });
     }
   }
-  if (!done) throw new Error('模型响应在结束标记之前中断，本轮工具未执行。');
+  if (!done) throw toLlmError('模型响应在结束标记之前中断，本轮工具未执行。');
   return { completed: true };
 }

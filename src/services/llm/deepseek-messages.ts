@@ -6,12 +6,13 @@ import type {
   StreamOptions,
   ToolCall,
 } from "@/types/llm";
-import { BaseLLMProvider, LLMError, LLMOutputLimitError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, httpLlmError, toLlmError } from "./base";
 import { createSseJsonEventParser } from "./openai-shared";
 import { providerFetch } from "./provider-fetch";
 import { piContext } from './pi-provider';
 import { resolveModelLimits } from '@/lib/model-limits';
 import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { prepareImageData } from './image-content';
 
 type Block = {
   type: string;
@@ -23,6 +24,7 @@ type Block = {
   input?: Record<string, unknown>;
   tool_use_id?: string;
   content?: string;
+  source?: { type: 'base64'; media_type: string; data: string };
 };
 
 /** Like Harness, reasoning is durable content; signatures are model-specific replay metadata. */
@@ -46,24 +48,6 @@ function thinkingBlocks(message: ChatMessage, model: string): Block[] {
   return message.reasoningContent ? [{ type: "thinking", thinking: message.reasoningContent }] : [];
 }
 
-/** Keep the server's useful validation message without dumping response bodies or credentials. */
-function errorDetail(text: string): string {
-  let detail = "";
-  try {
-    const value = JSON.parse(text);
-    const error = value?.error;
-    detail = typeof error?.message === "string" ? error.message
-      : typeof value?.message === "string" ? value.message : "";
-  } catch { /* HTML/proxy error pages are not useful validation messages. */ }
-  detail = detail.replace(/Bearer\s+\S+|\bsk-[A-Za-z0-9_-]+/gi, "[已隐藏]")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 1200);
-  return detail;
-}
-
-function httpError(status: number, text: string): LLMError {
-  const detail = errorDetail(text);
-  return new LLMError(`DeepSeek HTTP ${status}${detail ? `：${detail}` : ""}`, status);
-}
 export class DeepSeekMessagesProvider extends BaseLLMProvider {
   async stream(
     messages: ChatMessage[],
@@ -73,8 +57,9 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const imageData = await prepareImageData(messages, this.config, controller.signal);
       const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
-      const budget = outputBudget(piContext(messages, this.config, options), limits.contextWindow, limits.maxTokens);
+      const budget = outputBudget(piContext(messages, this.config, options, imageData), limits.contextWindow, limits.maxTokens);
       const history: { role: string; content: Block[] }[] = [];
       for (const message of messages.filter((m) => m.role !== "system")) {
         const content: Block[] =
@@ -88,6 +73,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
               ]
             : [
                 ...thinkingBlocks(message, this.config.model),
+                ...(message.images ?? []).map(image => ({ type: 'image', source: { type: 'base64' as const, media_type: image.mimeType, data: imageData.get(image.id)!.data } })),
                 ...(message.content
                   ? [{ type: "text", text: message.content }]
                   : []),
@@ -172,7 +158,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
         signal: controller.signal,
       });
       if (!response.ok)
-        throw httpError(response.status, await response.text());
+        throw httpLlmError(response.status, await response.text(), response.headers);
       const usageRaw: Record<string, unknown> = {};
       const blocks: Block[] = [],
         args = new Map<number, string>();
@@ -202,7 +188,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
         };
         const index = event.index ?? 0;
         if (event.type === "error")
-          throw new Error(`DeepSeek 流返回错误：${errorDetail(JSON.stringify({ error: event.error })) || "本轮工具未执行。"}`);
+          throw httpLlmError(undefined, JSON.stringify({ error: event.error }));
         if (event.type === "content_block_start" && event.content_block) {
           blocks[index] = { ...event.content_block };
           if (event.content_block.type === "text" && event.content_block.text) {
@@ -292,7 +278,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error),
         );
     }
   }

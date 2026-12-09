@@ -1,5 +1,5 @@
 import type { ChatMessage, StreamCallbacks, StreamOptions, ToolCall } from "@/types/llm";
-import { BaseLLMProvider, LLMError } from "./base";
+import { BaseLLMProvider, httpLlmError, toLlmError } from "./base";
 import {
   buildOpenAIEndpoint,
   createSseJsonEventParser,
@@ -10,6 +10,7 @@ import {
   summarizeOpenAIJson,
 } from "./openai-shared";
 import { streamJsonViaTauri } from "./tauri-proxy";
+import { prepareImageData } from './image-content';
 
 export class OpenAIResponsesProvider extends BaseLLMProvider {
   async stream(
@@ -19,6 +20,9 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
   ): Promise<void> {
     const controller = new AbortController();
     this.abortController = controller;
+    let imageData;
+    try { imageData = await prepareImageData(messages, this.config, controller.signal); }
+    catch (error) { if (!controller.signal.aborted) callbacks.onError(toLlmError(error)); return; }
 
     const systemMessage = messages.find((message) => message.role === "system");
     const transcript = messages
@@ -34,7 +38,13 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
 
     const body: Record<string, unknown> = {
       model: this.config.model,
-      input: transcript || " ",
+      input: imageData.size ? messages.filter(message => message.role !== 'system').map(message => ({
+        role: message.role === 'assistant' ? 'assistant' : 'user',
+        content: [
+          ...(message.content ? [{ type: message.role === 'assistant' ? 'output_text' : 'input_text', text: message.content }] : []),
+          ...(message.images ?? []).map(image => ({ type: 'input_image', detail: 'auto', image_url: `data:${image.mimeType};base64,${imageData.get(image.id)!.data}` })),
+        ],
+      })) : transcript || " ",
       instructions: systemMessage?.content ?? this.config.systemPrompt,
       stream: true,
       store: false,
@@ -75,7 +85,7 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
       );
     } catch (err) {
       if ((err as Error).name === "AbortError") return;
-      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      callbacks.onError(toLlmError(err));
       return;
     }
 
@@ -84,10 +94,7 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
 
     if (response.status < 200 || response.status >= 300) {
       callbacks.onError(
-        new LLMError(
-          `HTTP ${response.status} ${response.statusText}: ${response.text}`,
-          response.status,
-        ),
+        httpLlmError(response.status, response.text, response.headers),
       );
       return;
     }

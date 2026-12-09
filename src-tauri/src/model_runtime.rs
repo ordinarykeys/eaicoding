@@ -229,6 +229,9 @@ pub async fn run_host(
                 return Ok(event["result"].clone());
             }
             Some("failure") => {
+                if event["failure"].is_object() {
+                    return Ok(json!({"failure":event["failure"]}));
+                }
                 return Err(event["message"]
                     .as_str()
                     .unwrap_or("模型认证或请求失败")

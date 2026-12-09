@@ -199,6 +199,18 @@ fn discovered_model_limits(row: &Value) -> Value {
     limits
 }
 
+fn discovered_input_modalities(row: &Value) -> Option<Value> {
+    let values = [&row["inputModalities"], &row["input"], &row["input_modalities"], &row["architecture"]["input_modalities"]];
+    for value in values {
+        if let Some(modalities) = value.as_array() {
+            let input: Vec<&str> = modalities.iter().filter_map(Value::as_str)
+                .filter(|value| matches!(*value, "text" | "image")).collect();
+            if !input.is_empty() { return Some(json!(input)); }
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Result<(), String> {
     if input.id == "default" || input.id.is_empty() || input.id.len() > 128 {
@@ -573,6 +585,7 @@ pub async fn model_provider_discover(
                 .or_else(|| row["name"].as_str())
                 .unwrap_or(&id);
             let mut model = json!({"id":id,"name":name,"ownedBy":null});
+            if let Some(input) = discovered_input_modalities(&row) { model["inputModalities"] = input; }
             model
                 .as_object_mut()?
                 .extend(discovered_model_limits(&row).as_object()?.clone());
@@ -585,6 +598,14 @@ pub async fn model_provider_discover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_input_capabilities_preserve_only_declared_modalities() {
+        for row in [json!({"inputModalities":["text","image"]}), json!({"input":["text","image"]}), json!({"architecture":{"input_modalities":["text","image"]}})] {
+            assert_eq!(discovered_input_modalities(&row), Some(json!(["text","image"])));
+        }
+        assert_eq!(discovered_input_modalities(&json!({"input":["text"]})), Some(json!(["text"])));
+        assert_eq!(discovered_input_modalities(&json!({"id":"vision-sounding-model"})), None);
+    }
     #[test]
     fn discovered_model_limits_preserve_declared_capabilities() {
         for row in [

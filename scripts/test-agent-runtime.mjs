@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
+import { emit } from '@tauri-apps/api/event';
 
 const root = process.cwd();
 await mkdir(path.join(root, '.tmp'), { recursive: true });
@@ -27,7 +28,7 @@ const traceOf = steps => ({ goal: '优化工程', steps, finalAnswer: '', outcom
 const code = '.版本 2\n.程序集 程序集1\n.子程序 _启动子程序, 整数型\n返回 (0)';
 try {
   await build({
-    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { useChatStore } from '../stores/chat'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings'; export { DEFAULT_CONTEXT_WINDOW, DEFAULT_CUSTOM_MAX_TOKENS, resolveModelLimits } from '../lib/model-limits';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
+    stdin: { contents: `export * from './agent/runner'; export * from './agent/runner-transport'; export * from './agent/epl-syntax'; export * from './agent/answer-compile-check'; export * from './llm/openai'; export * from './llm/index'; export * from './agent/tools'; export * from './agent/tool-output-store'; export { useChatStore } from '../stores/chat'; export { splitChatStorage, flushChatStorage } from '../stores/chat-storage'; export { searchUserModules } from './knowledge/module-search'; export { useSettingsStore, DEFAULT_PROVIDER_PROFILE } from '../stores/settings'; export { DEFAULT_CONTEXT_WINDOW, DEFAULT_CUSTOM_MAX_TOKENS, resolveModelLimits } from '../lib/model-limits'; export {saveNormalizedImage,loadImageData} from './image-attachments'; export {foldHistoryForTurnLimit} from './agent/turn-folding';`, resolveDir: path.join(root, 'src/services'), loader: 'ts' },
     outfile: path.join(temp, 'runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
     external: ['@huggingface/transformers', 'onnxruntime-node'],
     plugins: [{ name: 'inspect-runner-policies', setup(b) {
@@ -814,6 +815,90 @@ try {
   assert.equal(disabledTrace.outcome, "answer", disabledTrace.finalAnswer); assert.equal(disabledFoldRequests, 1);
   clearMocks();
   console.log("PASS model-level turn folding is opt-in, request-only, and leaves durable run history unchanged");
+
+  for (const useSdk of [false, true]) {
+    const gatewayConfig = useSdk ? { ...config, provider: 'fixture', profileId: 'fixture-route' } : config;
+    for (const scenario of ['forbidden', 'recover', 'exhausted', 'cancel']) {
+      let attempts = 0; const statuses = []; let handle;
+      mockIPC(async (cmd, args) => {
+        if (cmd === 'cancel_agent_task') return null;
+        if (cmd !== 'llm_proxy_stream') throw new Error(cmd);
+        attempts++;
+        const status = scenario === 'forbidden' ? 403 : scenario === 'recover' && attempts > 1 ? 200 : 503;
+        await emit('llm-proxy-stream-start', { requestId: args.request.requestId, status, statusText: 'Fixture', headers: { 'retry-after-ms': '1', 'content-type': status === 200 ? 'text/event-stream' : 'text/html' } });
+        if (status === 200) {
+          const text = 'data: ' + JSON.stringify({ choices: [{ delta: { content: 'Recovered safely.' }, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n';
+          const answer = { status: 200, statusText: 'OK', text };
+          await emit('llm-proxy-stream-chunk', { requestId: args.request.requestId, text: answer.text });
+          return answer;
+        }
+        return { status, statusText: 'Fixture', text: '<!DOCTYPE html><html><title>Just a moment...</title><body>network challenge</body></html>' };
+      }, { shouldMockEvents: true });
+      const mockInvoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (cmd, args, options) => mockInvoke(cmd, cmd === 'plugin:event|unlisten' ? { ...args, id: args.eventId } : args, options);
+      handle = api.startAgentRun({ config: gatewayConfig, mode: 'read-only', userInput: 'Inspect existing architecture.', history: [], sessionId: null, onStatus: status => { statuses.push(status); if (scenario === 'cancel' && status.includes('重试中')) queueMicrotask(() => handle.abort()); } });
+      const trace = await handle.promise;
+      assert.equal(attempts, scenario === 'exhausted' ? 6 : scenario === 'recover' ? 2 : 1, scenario);
+      assert.equal(trace.outcome, scenario === 'recover' ? 'answer' : scenario === 'cancel' ? 'aborted' : 'error', trace.finalAnswer);
+      assert(!/DOCTYPE|<html|network challenge/.test(trace.finalAnswer), scenario);
+      if (scenario === 'forbidden') assert.equal(statuses.some(status => status.includes('重试中')), false);
+      if (scenario === 'recover') assert.equal(trace.finalAnswer, 'Recovered safely.');
+      clearMocks();
+    }
+  }
+  console.log('PASS legacy and SDK runner gateway errors: terminal 403, recovery, bounded retries, clean final messages and cancellation during backoff');
+
+  const imageData = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+  const image = await api.saveNormalizedImage({ bytes: imageData, width: 1, height: 1, name: 'fixture.png' });
+  const imageConfig = { ...config, inputModalities: ['text', 'image'] };
+  const historyWithImage = [{ id: 'image-history-user', role: 'user', contextOrigin: 'user', content: 'Earlier diagram', images: [image], timestamp: 1 }];
+  assert.deepEqual(api.shapeHistoryForLLM(historyWithImage)[0].images, [image]);
+  const foldWithImage = foldHistory.map((message, i) => i === 0 ? { ...message, images: [image] } : message);
+  assert.equal(api.foldHistoryForTurnLimit(foldWithImage, { maxAssistantTurns: 90, keepRecentAssistantTurns: 12 }).folded, false, 'history folding cannot silently turn images into text');
+  for (const history of [[], historyWithImage]) {
+    let requests = 0;
+    mockIPC(async (cmd, args) => {
+      if (cmd !== 'llm_proxy_stream') throw new Error(cmd); requests++;
+      const images = args.request.body.messages.filter(message => Array.isArray(message.content)).flatMap(message => message.content).filter(part => part.type === 'image_url');
+      assert.equal(images.length, history.length + 1);
+      assert(images.every(part => part.image_url.url.endsWith(Buffer.from(imageData).toString('base64'))));
+      if (requests === 1) return { status: 503, statusText: 'Busy', headers: { 'retry-after-ms': '1' }, text: '<html>busy</html>' };
+      return response('Inspected the diagram.');
+    }, { shouldMockEvents: true });
+    const scope = history.length ? 'image-history-fixture' : 'image-new-fixture'; seedSession(scope);
+    const trace = await api.startAgentRun({ config: imageConfig, userInput: 'Inspect the attached diagram.', userImages: [image], history, sessionId: scope, mode: 'read-only' }).promise;
+    assert.equal(trace.outcome, 'answer', trace.finalAnswer); assert.equal(requests, 2);
+    clearMocks();
+  }
+  let interruptedHandle, interruptedStatuses = [];
+  mockIPC(async (cmd) => {
+    if (cmd !== 'llm_proxy_stream') throw new Error(cmd);
+    return { status: 503, statusText: 'Busy', headers: { 'retry-after-ms': '5000' }, text: '<html>busy</html>' };
+  }, { shouldMockEvents: true });
+  const interruptedScope = 'image-interrupted-fixture'; seedSession(interruptedScope);
+  interruptedHandle = api.startAgentRun({ config: imageConfig, userInput: 'Inspect interrupted diagram.', userImages: [image], history: [], sessionId: interruptedScope, mode: 'read-only',
+    onStatus: status => { interruptedStatuses.push(status); if (status.includes('重试中')) queueMicrotask(() => interruptedHandle.abort()); } });
+  const interruptedTrace = await interruptedHandle.promise;
+  assert.equal(interruptedTrace.outcome, 'aborted');
+  const snapshotText = globalThis.fixtureIdb.get('eaicoding-agent-execution:' + interruptedScope);
+  assert(snapshotText, 'an interrupted run must retain its checkpoint');
+  const checkpoint = JSON.parse(snapshotText);
+  assert.equal(checkpoint.state, 'interrupted');
+  assert(checkpoint.conversation.some(message => message.images?.[0]?.id === image.id));
+  assert(!snapshotText.includes(Buffer.from(imageData).toString('base64')), 'checkpoints must not persist image bytes');
+  clearMocks();
+  let imageHandle, rounds = 0;
+  mockIPC((cmd, args) => {
+    if (cmd !== 'llm_proxy_stream') throw new Error(cmd); rounds++;
+    if (rounds === 1) { assert(imageHandle.steer('', () => 'image-steered', [image])); return response('Earlier draft.'); }
+    const corrected = args.request.body.messages.find(message => Array.isArray(message.content));
+    assert(corrected.content.some(part => part.type === 'image_url')); return response('Inspected the new image.');
+  }, { shouldMockEvents: true });
+  imageHandle = api.startAgentRun({ config: imageConfig, userInput: 'Inspect architecture.', history: [], sessionId: null, mode: 'read-only' });
+  const steeredImage = await imageHandle.promise; assert.equal(steeredImage.outcome, 'answer', steeredImage.finalAnswer); assert.equal(rounds, 2);
+  clearMocks();
+  console.log('PASS image pixels survive actual runner retries, image-only steering, JSON checkpoints and prior-history projection');
+
 } finally {
   clearMocks(); delete globalThis.window;
   await rm(temp, { recursive: true, force: true });

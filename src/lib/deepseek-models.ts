@@ -18,5 +18,7 @@ export function deepSeekModelLabel(id: string): string {
 
 export const deepSeekModelCatalog = () => DEEPSEEK_MODELS.map(({ id, name, ownedBy }) => ({
   id, name, ownedBy, reasoning: true, defaultEffort: "high",
+  // DSH llm-deepseek/models.ts declares vision for Flash; Pro remains text-only.
+  inputModalities: id === 'deepseek-flash' ? ['text', 'image'] : ['text'],
   thinkingLevelMap: { off: "off", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
 }));
