@@ -6,7 +6,7 @@ import type {
   ToolCall,
   ToolDefinition,
 } from "@/types/llm";
-import { BaseLLMProvider, LLMError, LLMOutputLimitError } from "./base";
+import { BaseLLMProvider, LLMError, LLMOutputLimitError, httpLlmError, toLlmError } from "./base";
 import {
   buildOpenAIEndpoint,
   createSseJsonEventParser,
@@ -17,6 +17,7 @@ import {
   summarizeOpenAIJson,
 } from "./openai-shared";
 import { streamJsonViaTauri } from "./tauri-proxy";
+import { prepareImageData } from './image-content';
 
 export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
   async stream(
@@ -26,6 +27,9 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
   ): Promise<void> {
     const controller = new AbortController();
     this.abortController = controller;
+    let imageData;
+    try { imageData = await prepareImageData(messages, this.config, controller.signal); }
+    catch (error) { if (!controller.signal.aborted) callbacks.onError(toLlmError(error)); return; }
 
     type OpenAIToolCall = {
       id: string;
@@ -33,7 +37,7 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
       function: { name: string; arguments: string };
     };
     type OpenAIMsg =
-      | { role: "system" | "user"; content: string }
+      | { role: "system" | "user"; content: string | ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[] }
       | { role: "assistant"; content: string; reasoning_content?: string; tool_calls?: OpenAIToolCall[] }
       | { role: "tool"; tool_call_id: string; content: string };
 
@@ -55,6 +59,12 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
         };
       }
 
+      if (message.role === 'user' && message.images?.length) return {
+        role: 'user', content: [
+          ...(message.content ? [{ type: 'text' as const, text: message.content }] : []),
+          ...message.images.map(image => ({ type: 'image_url' as const, image_url: { url: `data:${image.mimeType};base64,${imageData.get(image.id)!.data}` } })),
+        ],
+      };
       if (message.role === "assistant" && message.toolCalls && message.toolCalls.length > 0) {
         if (!nativeToolsEnabled) {
           return {
@@ -183,7 +193,7 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
       response = await requestChatCompletions(body);
     } catch (err) {
       if ((err as Error).name === "AbortError") return;
-      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      callbacks.onError(toLlmError(err));
       return;
     }
 
@@ -192,10 +202,7 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
 
     if (response.status < 200 || response.status >= 300) {
       callbacks.onError(
-        new LLMError(
-          `HTTP ${response.status} ${response.statusText}: ${response.text}`,
-          response.status,
-        ),
+        httpLlmError(response.status, response.text, response.headers),
       );
       return;
     }
@@ -261,7 +268,7 @@ export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
       callbacks.onComplete(fullText, { reasoningContent });
     } catch (err) {
       if ((err as Error).name === "AbortError") return;
-      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      callbacks.onError(toLlmError(err));
     }
   }
 }

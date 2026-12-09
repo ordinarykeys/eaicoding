@@ -14,7 +14,8 @@ const temp = await mkdtemp(path.join(root, ".tmp/eaicoding-providers-"));
 try {
   await build({
     stdin: {
-      contents: `export {createLLMProvider} from './src/services/llm/index'; export {useSettingsStore} from './src/stores/settings'; export {webTools} from './src/services/agent/web-tools'; export {createBonusNoticeController} from './src/lib/account-notices'; export {parseRequestHeaders} from './src/lib/model-headers'; export {withReasoningLevels,resolveReasoningEffort} from './src/lib/model-reasoning';`,
+      contents: `export {createLLMProvider} from './src/services/llm/index'; export {useSettingsStore} from './src/stores/settings'; export {webTools} from './src/services/agent/web-tools'; export {createBonusNoticeController} from './src/lib/account-notices'; export {parseRequestHeaders} from './src/lib/model-headers'; export {withReasoningLevels,resolveReasoningEffort} from './src/lib/model-reasoning'; export {saveNormalizedImage,loadImageData,isImagePath} from './src/services/image-attachments'; export {OpenAIChatCompletionsProvider} from './src/services/llm/openai'; export {OpenAIResponsesProvider} from './src/services/llm/openai-responses'; export {MessagesProvider} from './src/services/llm/provider';`,
+      // Exercise the real attachment store alongside every production protocol adapter.
       resolveDir: root,
       loader: "ts",
     },
@@ -85,6 +86,7 @@ try {
         status,
         statusText: "OK",
         headers: {
+          ...(status >= 400 ? { 'retry-after-ms': '1', 'x-request-id': 'gateway-fixture' } : {}),
           "content-type": latest.url.includes("/converse")
             ? "application/json"
             : "text/event-stream",
@@ -500,11 +502,59 @@ try {
   assert(!/fixture-secret|sk-fixturesecret/.test(invalidRequest.error.message));
   assert.equal(invalidRequest.error.retryable, false);
   assert(!invalidRequest.complete && invalidRequest.calls.length === 0);
+  for (const protocol of ['openai-chat-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'bedrock-converse', 'deepseek-messages']) {
+    for (const rejectedStatus of [403, 429, 502, 503, 504]) {
+      status = rejectedStatus;
+      errorBody = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><script>fixture-secret</script>network challenge' + 'x'.repeat(20000) + '</body></html>';
+      const rejected = await run(protocol);
+      assert.equal(rejected.error?.name, 'LLMError', protocol);
+      assert.equal(rejected.error.status, status, protocol);
+      assert.equal(rejected.error.code, status === 403 ? 'AUTH' : status === 429 ? 'RATE_LIMIT' : 'SERVER', protocol);
+      assert.equal(rejected.error.retryable, status !== 403, protocol);
+      assert.equal(rejected.error.providerRetryAfterMs, 1, protocol);
+      assert.equal(rejected.error.requestId, 'gateway-fixture', protocol);
+      assert(!/DOCTYPE|<html|script|fixture-secret/i.test(rejected.error.message), protocol);
+      assert(rejected.error.message.length < 200, protocol);
+      assert(!rejected.complete && rejected.calls.length === 0, protocol);
+    }
+  }
+  console.log('PASS six provider paths preserve HTTP classification, Retry-After and request identity without exposing HTML across 30 gateway cases');
   status = 200;
   console.log("PASS DeepSeek empty history, current tool replay with signed thinking, preflight validation and redacted HTTP 400 details");
   console.log(
     "PASS five provider protocols plus official DeepSeek Messages, real SDK stream/tool parsing, replay, truncation and credential-free transport",
   );
+  const imageBytes = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+  const image = await api.saveNormalizedImage({ bytes: imageBytes, width: 1, height: 1, name: 'diagram.png' });
+  const expectedImage = Buffer.from(imageBytes).toString('base64');
+  assert(!JSON.stringify(image).includes(expectedImage), 'chat image reference must not contain bytes');
+  const persistedImage = JSON.parse(JSON.stringify(image));
+  assert.equal((await api.loadImageData(persistedImage)).data, expectedImage);
+  const imageHistory = [{ id: 'image-user', role: 'user', content: 'Inspect this diagram', images: [persistedImage], timestamp: 0 }];
+  config.inputModalities = ['text', 'image']; mode = 'text';
+  for (const protocol of ['openai-chat-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'bedrock-converse', 'deepseek-messages']) {
+    const result = await run(protocol, imageHistory); assert.ifError(result.error); assert(result.complete);
+    const body = latest.body;
+    const blocks = protocol === 'google-generative-ai' ? body.contents.flatMap(message => message.parts)
+      : protocol === 'openai-responses' ? body.input.filter(message => Array.isArray(message.content)).flatMap(message => message.content)
+      : body.messages.filter(message => Array.isArray(message.content)).flatMap(message => message.content);
+    const part = blocks.find(part => part.image_url || part.type === 'image' || part.image || part.inlineData);
+    assert(part, protocol + ' must send an image block');
+    const actual = part.image_url ? (typeof part.image_url === 'string' ? part.image_url : part.image_url.url).split(',')[1] : part.source?.data ?? part.inlineData?.data ?? part.image?.source.bytes;
+    assert.equal(actual, expectedImage, protocol);
+    config.inputModalities = ['text']; const before = latest;
+    const unsupported = await run(protocol, imageHistory);
+    assert.equal(unsupported.error?.code, 'UNSUPPORTED_CONTENT'); assert(!unsupported.complete); assert.equal(latest, before, 'unsupported images must not reach the network');
+    config.inputModalities = ['text', 'image'];
+  }
+  const savedImage = globalThis.fixtureIdb.get(image.id);
+  globalThis.fixtureIdb.set(image.id, { ...savedImage, data: savedImage.data.replace('AAAA', 'AAAB') });
+  await assert.rejects(api.loadImageData(image), /校验|无效|类型/);
+  globalThis.fixtureIdb.set(image.id, savedImage);
+  assert.equal(api.isImagePath('notespng'), false); assert.equal(api.isImagePath('C:/fixture/DIAGRAM.PNG'), true);
+  console.log('PASS six protocol image inputs carry verified pixels, preserve JSON history references, reject text-only models and detect corrupted attachment bytes');
+  delete config.inputModalities;
+
   // Same Harness notice controller: expiry, head promotion and stale-account isolation.
   clearMocks();
   for (const finish of ["stop", "length", "missing"]) {
@@ -527,6 +577,40 @@ try {
     clearMocks();
   }
   console.log("PASS native SDK provider transport isolates requests and gates tools on complete, untruncated responses");
+  mockIPC(async (cmd, args) => {
+    if (cmd !== 'model_runtime_run') return null;
+    return { failure: { message: 'upstream unavailable', code: 'SERVER', status: 503, providerRetryAfterMs: 250, requestId: 'native-gateway' } };
+  }, { shouldMockEvents: true });
+  let nativeFailure;
+  await api.createLLMProvider({ ...config, protocol: 'pi-ai' }).stream([], { onToken() {}, onComplete() { assert.fail('native gateway failure accepted'); }, onError: error => { nativeFailure = error; } });
+  assert.equal(nativeFailure.status, 503); assert.equal(nativeFailure.code, 'SERVER'); assert(nativeFailure.retryable);
+  assert.equal(nativeFailure.providerRetryAfterMs, 250); assert.equal(nativeFailure.requestId, 'native-gateway');
+  clearMocks();
+  console.log('PASS native process failure facts survive the Tauri bridge');
+  for (const Provider of [api.OpenAIChatCompletionsProvider, api.OpenAIResponsesProvider, api.MessagesProvider]) {
+    let wire;
+    mockIPC(async (cmd, args) => {
+      if (cmd !== 'llm_proxy_stream') return null; wire = args.request.body;
+      const text = args.request.url.endsWith('/messages') ? 'data: ' + JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok' } }) + '\n\n' : JSON.stringify({ output_text: 'ok', choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+      return { status: 200, statusText: 'OK', text };
+    }, { shouldMockEvents: true });
+    let error, done;
+    await new Provider({ ...config, provider: 'deepseek', profileId: undefined, inputModalities: ['text', 'image'] }).stream(imageHistory, { onToken() {}, onComplete: () => { done = true; }, onError: value => { error = value; } });
+    assert.ifError(error); assert(done); assert(JSON.stringify(wire).includes(expectedImage), Provider.name); clearMocks();
+  }
+  console.log('PASS legacy Chat Completions, Responses and Messages adapters send actual image bytes');
+  mockIPC(async (cmd, args) => {
+    if (cmd !== 'model_runtime_run') return null;
+    const imagePart = args.input.context.messages[0].content.find(part => part.type === 'image');
+    assert.equal(imagePart.data, expectedImage); assert.equal(imagePart.mimeType, 'image/png');
+    await emit('model-runtime-event', { requestId: args.requestId, event: { type: 'done', message: { role: 'assistant', stopReason: 'stop', content: [] } } });
+    return { completed: true };
+  }, { shouldMockEvents: true });
+  let nativeImageError;
+  await api.createLLMProvider({ ...config, protocol: 'pi-ai', inputModalities: ['text', 'image'] }).stream(imageHistory, { onToken() {}, onComplete() {}, onError: error => { nativeImageError = error; } });
+  assert.ifError(nativeImageError); clearMocks();
+  console.log('PASS durable image references become pi-ai image content at the native process boundary');
+
   const encrypted = new Map();
   let savedProvider;
   mockIPC(async (cmd, args) => {

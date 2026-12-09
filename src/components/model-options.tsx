@@ -31,6 +31,11 @@ export function ModelTokenLimits({ model, index, disabled, onChange }: {
         onChange={event => onChange({ maxTokensInput: event.target.value })} />
     </label>
     <label className={css.turnFoldingToggle}>
+      <input type="checkbox" aria-label={`图片输入 ${index + 1}`} checked={(model.inputModalities ?? model.input)?.includes('image') === true}
+        disabled={disabled} onChange={event => onChange({ inputModalities: event.target.checked ? ['text', 'image'] : ['text'], input: event.target.checked ? ['text', 'image'] : ['text'] })} />
+      <span>支持图片输入（按模型实际能力设置）</span>
+    </label>
+    <label className={css.turnFoldingToggle}>
       <input type="checkbox" aria-label={`折叠历史轮次 ${index + 1}`} checked={model.foldHistoryForTurnLimit === true}
         disabled={disabled} onChange={event => onChange({ foldHistoryForTurnLimit: event.target.checked })} />
       <span>折叠旧轮次（兼容网关轮数上限）</span>

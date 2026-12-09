@@ -15,6 +15,7 @@ await writeFile(destination + '/NODE-LICENSE.txt', nodeLicense);
 // Derive notices from the files actually bundled, including Node-only AWS/ADC.
 const roots = [...new Set(Object.keys({ ...result.metafile.inputs, ...agentResult.metafile.inputs }).map(p => p.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)(?:\/|$)/)?.[1]).filter(Boolean))].sort();
 const notices = ['Third-party components bundled in EAiCoding model-runtime/host.cjs.\nNode.js and its dependencies: see NODE-LICENSE.txt.\n'];
+notices.push('DeepSeek Harness 0.2.3-alpha.4 error classification and retry policy\n' + await readFile('third_party/model-runtime/DSH-LICENSE', 'utf8'));
 for (const root of roots) {
   const pkg = JSON.parse(await readFile(root + '/package.json', 'utf8'));
   const files = (await readdir(root)).filter(name => /^(licen[sc]e|copying|notice)(\.|$)/i.test(name));

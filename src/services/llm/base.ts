@@ -1,16 +1,6 @@
 import type { LLMConfig, ChatMessage, StreamCallbacks, StreamOptions } from "@/types/llm";
-
-export class LLMError extends Error {
-  status: number;
-  retryable: boolean;
-
-  constructor(message: string, status: number) {
-    super(message);
-    this.name = "LLMError";
-    this.status = status;
-    this.retryable = status === 429 || status >= 500;
-  }
-}
+import { LLMError } from '../../../runtime/llm-errors.mjs';
+export { LLMError, toLlmError, httpLlmError } from '../../../runtime/llm-errors.mjs';
 
 /** A complete response with an explicit length stop; never a usable tool turn. */
 export class LLMOutputLimitError extends LLMError {

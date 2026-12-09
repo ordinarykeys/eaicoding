@@ -21,6 +21,8 @@ export interface LLMConfig {
   foldHistoryForTurnLimit?: boolean;
   temperature?: number;
   systemPrompt?: string;
+  /** Whether the selected model accepts image input content. */
+  inputModalities?: string[];
 }
 
 export type ChatRole = "user" | "assistant" | "system" | "tool";
@@ -39,6 +41,8 @@ export interface ChatMessage {
   /** Distinguishes user input from runtime reminders carried in user-role messages. */
   contextOrigin?: 'user' | 'runtime';
   content: string;
+  /** Durable user image references; bytes are loaded only when building a model request. */
+  images?: ChatImage[];
   timestamp: number;
   isStreaming?: boolean;
   /** Linked tool-call id when role === "tool" */
@@ -57,6 +61,16 @@ export interface ChatMessage {
   agentTrace?: AgentTrace;
   /** Transient tool currently executing in this assistant turn. */
   activeToolCallId?: string;
+}
+
+export interface ChatImage {
+  id: string;
+  name: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  bytes: number;
+  sha256: string;
+  width: number;
+  height: number;
 }
 
 export interface ChatSession {

@@ -1,7 +1,7 @@
 {
   "name": "eaicoding-desktop",
   "private": true,
-  "version": "0.1.15",
+  "version": "0.1.17",
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/prepare-ort.mjs",
@@ -16,6 +16,7 @@
     "test:agent-epl": "node scripts/test-epl-diagnostics.mjs",
     "test:agent-retrieval": "node scripts/test-agent-retrieval.mjs",
     "test:agent-runtime": "node scripts/test-agent-runtime.mjs",
+    "test:llm-errors": "node scripts/test-llm-errors.mjs",
     "test:agent-extensions": "node scripts/test-agent-extensions.mjs",
     "test:context-compaction": "node scripts/test-context-compaction.mjs",
     "test:manual-compaction": "node scripts/test-manual-compaction.mjs",

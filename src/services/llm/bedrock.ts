@@ -4,12 +4,13 @@ import type {
   StreamOptions,
   ToolCall,
 } from "@/types/llm";
-import { BaseLLMProvider, LLMError, LLMOutputLimitError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, httpLlmError, toLlmError } from "./base";
 import { providerFetch } from "./provider-fetch";
 import { piContext } from './pi-provider';
 import { resolveModelLimits } from '@/lib/model-limits';
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { normalizeUsage } from './usage';
+import { prepareImageData } from './image-content';
 /** Bedrock's bearer-token Converse API; native AWS profile/SigV4 login is not advertised. */
 export class BedrockProvider extends BaseLLMProvider {
   async stream(
@@ -20,8 +21,9 @@ export class BedrockProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const imageData = await prepareImageData(messages, this.config, controller.signal);
       const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
-      const budget = outputBudget(piContext(messages, this.config, options), limits.contextWindow, limits.maxTokens);
+      const budget = outputBudget(piContext(messages, this.config, options, imageData), limits.contextWindow, limits.maxTokens);
       const conversation: { role: string; content: unknown[] }[] = [];
       for (const m of messages.filter((m) => m.role !== "system")) {
         const content: unknown[] =
@@ -37,6 +39,7 @@ export class BedrockProvider extends BaseLLMProvider {
               ]
             : [
                 ...(m.content ? [{ text: m.content }] : []),
+                ...(m.images ?? []).map(image => ({ image: { format: image.mimeType.split('/')[1], source: { bytes: imageData.get(image.id)!.data } } })),
                 ...(m.toolCalls ?? []).map((c) => ({
                   toolUse: {
                     toolUseId: c.id,
@@ -84,7 +87,7 @@ export class BedrockProvider extends BaseLLMProvider {
         },
       );
       if (!response.ok)
-        throw new LLMError(`Bedrock HTTP ${response.status}`, response.status);
+        throw httpLlmError(response.status, await response.text(), response.headers);
       const value = await response.json();
       callbacks.onActivity?.();
       const usage = normalizeUsage(value.usage); if (usage) callbacks.onUsage?.(usage);
@@ -109,7 +112,7 @@ export class BedrockProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error),
         );
     }
   }

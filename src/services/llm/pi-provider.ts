@@ -5,14 +5,16 @@ import type {
   Model,
   Api,
   SimpleStreamOptions,
+  ProviderResponse,
 } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { LLMConfig, ChatMessage, StreamCallbacks, StreamOptions } from "@/types/llm";
-import { BaseLLMProvider, LLMOutputLimitError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, toLlmError } from "./base";
 import { providerFetch } from "./provider-fetch";
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { resolveModelLimits } from '@/lib/model-limits';
 import { normalizeUsage } from './usage';
+import { prepareImageData, userImageContent, modelInputModalities, type ImageData } from './image-content';
 
 const zeroUsage = {
   input: 0,
@@ -30,8 +32,10 @@ export class PiProvider extends BaseLLMProvider {
   ): Promise<void> {
     const controller = new AbortController();
     this.abortController = controller;
+    let lastResponse: ProviderResponse | undefined;
     try {
       const config = this.config;
+      const imageData = await prepareImageData(messages, config, controller.signal);
       const api =
         config.protocol === "openai-chat-completions"
           ? "openai-completions"
@@ -54,21 +58,28 @@ export class PiProvider extends BaseLLMProvider {
         api,
         baseUrl: config.baseUrl,
         reasoning: metadata.reasoning ?? false,
-        input: ["text"],
+        input: modelInputModalities(config) ?? ['text'],
         contextWindow: limits.contextWindow,
         maxTokens: limits.maxTokens,
         cost: zeroUsage.cost,
       } as unknown as Model<Api>;
       // The SDK's neutral enum ends at max; preserve the configured wire value for ultra.
       if (config.reasoningEffort === 'ultra') model.thinkingLevelMap = { ...model.thinkingLevelMap, max: 'ultra' };
-      const context = piContext(messages, config, options);
+      const context = piContext(messages, config, options, imageData);
       const budget = outputBudget(context, limits.contextWindow, limits.maxTokens);
       let actualMaxTokens = budget.maxTokens;
+      const requestFetch = providerFetch(config.profileId, config.protocol, config.model);
       const streamOptions: SimpleStreamOptions = {
         signal: controller.signal,
         apiKey: "native-provider-key",
-        fetch: providerFetch(config.profileId, config.protocol, config.model),
+        fetch: async (input, init) => {
+          lastResponse = undefined;
+          const response = await requestFetch(input, init);
+          lastResponse = { status: response.status, headers: Object.fromEntries(response.headers) };
+          return response;
+        },
         maxTokens: budget.maxTokens,
+        onResponse: response => { lastResponse = response; },
         onPayload: payload => {
           const body = payload as Record<string, unknown>;
           const actual = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens;
@@ -98,7 +109,7 @@ export class PiProvider extends BaseLLMProvider {
           callbacks.onReasoningToken?.(event.delta);
         }
         if (event.type === "error")
-          throw new Error(event.error.errorMessage || "模型请求失败");
+          throw toLlmError(event.error.errorMessage || "模型请求失败", lastResponse, event.error.rawStopReason);
         if (event.type === "done") {
           const usage = normalizeUsage(event.message.usage); if (usage) callbacks.onUsage?.(usage);
           if (event.message.stopReason === "length")
@@ -123,13 +134,13 @@ export class PiProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error, lastResponse),
         );
     }
   }
 }
 
-export function piContext(messages: ChatMessage[], config: LLMConfig, options?: StreamOptions) {
+export function piContext(messages: ChatMessage[], config: LLMConfig, options?: StreamOptions, images?: ImageData) {
   const api = config.modelMetadata?.api ?? (config.protocol === "openai-chat-completions" ? "openai-completions" : config.protocol);
       const history: Message[] = messages
         .filter((m) => m.role !== "system")
@@ -144,7 +155,7 @@ export function piContext(messages: ChatMessage[], config: LLMConfig, options?: 
               timestamp: m.timestamp,
             };
           if (m.role === "user")
-            return { role: "user", content: m.content, timestamp: m.timestamp };
+            return { role: "user", content: m.images?.length ? userImageContent(m, images) : m.content, timestamp: m.timestamp };
           // Preserve signatures and provider replay metadata within and across tool steps.
           if (
             m.providerMessage &&

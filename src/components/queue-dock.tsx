@@ -1,5 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { CaretDown, CaretUp, Check, File, X } from "@phosphor-icons/react";
+import type { ChatImage } from "@/types/llm";
+import { ImageAttachments } from "./image-attachments";
 
 import { QueueIcon, QueueEditIcon, QueueTrashIcon, QueueSendIcon } from "./queue-icons";
 
@@ -8,6 +10,7 @@ export interface QueuedMessage {
   sessionId: string;
   text: string;
   files: string[];
+  images?: ChatImage[];
   origin?: "workflow";
 }
 
@@ -31,7 +34,7 @@ export function QueueDock({ items, running, onSend, onEdit, onRemove }: {
   const edit = items.some(item => item.id === editing?.id) ? editing : null;
   const expanded = !collapsed || Boolean(edit || busy);
   const save = () => {
-    if (!edit?.text.trim()) return;
+    if (!edit || (!edit.text.trim() && !items.some(item => item.id === edit.id && (item.files.length || item.images?.length)))) return;
     onEdit(edit.id, edit.text.trim());
     setEditing(null);
   };
@@ -52,11 +55,12 @@ export function QueueDock({ items, running, onSend, onEdit, onRemove }: {
               if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); save(); }
             }} /> : <>
             {item.files.length > 0 && <span className="composer-queue-files">{item.files.map(path => <span key={path}><File size={14} />{path.split(/[\\/]/).pop()}</span>)}</span>}
-            <span className="composer-queue-preview">{item.text}</span>
+            {!!item.images?.length && <ImageAttachments images={item.images} compact />}
+            <span className="composer-queue-preview">{item.text || (item.images?.length ? "图片附件" : "")}</span>
           </>}
           <div className="composer-queue-actions">
             {edit?.id === item.id ? <>
-              <button type="button" aria-label="保存排队消息" disabled={!edit.text.trim()} onClick={save}><Check size={14} /></button>
+              <button type="button" aria-label="保存排队消息" disabled={!edit.text.trim() && !item.files.length && !item.images?.length} onClick={save}><Check size={14} /></button>
               <button type="button" aria-label="取消编辑排队消息" onClick={() => setEditing(null)}><X size={14} /></button>
             </> : <>
               <button type="button" aria-label="编辑排队消息" disabled={Boolean(busy)} onClick={() => setEditing({ id: item.id, text: item.text })}><QueueEditIcon size={14} /></button>

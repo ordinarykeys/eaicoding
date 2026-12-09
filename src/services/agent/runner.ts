@@ -20,11 +20,13 @@ import type {
   AgentApprovalRequest,
   AgentApprovalDecision,
   ChatMessage,
+  ChatImage,
   LLMConfig,
   ToolCall,
   ToolResult,
 } from "@/types/llm";
-import { createLLMProvider, type BaseLLMProvider, LLMError, LLMOutputLimitError } from "@/services/llm";
+import { createLLMProvider, type BaseLLMProvider, LLMOutputLimitError } from "@/services/llm";
+import { toLlmError, llmRetryDelay, DEFAULT_RETRY_POLICY } from '../../../runtime/llm-errors.mjs';
 import { DEEPSEEK_DEFAULT_MAX_TOKENS } from "@/lib/deepseek-models";
 import {
   TOOL_DEFINITIONS,
@@ -81,6 +83,7 @@ export interface AgentRunOptions {
   config: LLMConfig;
   /** The originating user message text. */
   userInput: string;
+  userImages?: ChatImage[];
   /** Prior conversation messages (system messages will be injected by the runner;
    *  do NOT include the user message that triggered this run, or the new
    *  assistant placeholder — those are added internally). */
@@ -115,7 +118,7 @@ export interface AgentRunOptions {
 
 export interface AgentRunHandle {
   /** Add a user correction at the next safe model/tool boundary. */
-  steer: (content: string, onAccepted?: () => string) => boolean;
+  steer: (content: string, onAccepted?: () => string, images?: ChatImage[]) => boolean;
   /** Resolves with the final trace once the loop terminates. */
   promise: Promise<AgentTrace>;
   /** Aborts the underlying provider stream and stops the loop ASAP. */
@@ -133,9 +136,7 @@ export interface AgentRunHandle {
 
 const LLM_IDLE_TIMEOUT_MS = 600_000;
 const LLM_MAX_DURATION_MS = 3_600_000;
-const LLM_MAX_RETRIES = 2;
 const LLM_OUTPUT_RECOVERY_ATTEMPTS = 2;
-const LLM_RETRY_BASE_MS = 1_000;
 const CHOICE_EVIDENCE_SEARCH_LIMIT = 12;
 
 // ---------------------------------------------------------------------------
@@ -1944,10 +1945,10 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
   const providerRef: { current: BaseLLMProvider | null } = { current: null };
   let aborted = false;
   let finished = false;
-  const pendingSteering: Array<{ content: string; id: string }> = [];
-  const steer = (content: string, onAccepted?: () => string) => {
-    if (aborted || finished || !content.trim()) return false;
-    pendingSteering.push({ content, id: onAccepted?.() ?? nanoid() });
+  const pendingSteering: Array<{ content: string; id: string; images?: ChatImage[] }> = [];
+  const steer = (content: string, onAccepted?: () => string, images?: ChatImage[]) => {
+    if (aborted || finished || !content.trim() && !images?.length) return false;
+    pendingSteering.push({ content, images, id: onAccepted?.() ?? nanoid() });
     return true;
   };
   const controller = new AbortController();
@@ -2004,7 +2005,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
     options.onToolProgress?.(step, { ...trace, steps: [...trace.steps, step], endedAt: step.endedAt, toolCallCount: trace.toolCallCount + toolCalls.length - toolResults.length }, activeToolId);
   };
   const promise = (async (): Promise<AgentTrace> => {
-    let socialTurn = !options.resumeSnapshot && isSocialTurn(options.userInput);
+    let socialTurn = !options.resumeSnapshot && !options.userImages?.length && isSocialTurn(options.userInput);
     // Native tool turns have no arbitrary desktop-wide step ceiling. An
     // integration can still request a strict limit without changing that UI.
     let maxSteps = socialTurn ? 1 : options.maxSteps === undefined
@@ -2051,7 +2052,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
       ? [...prepared.headers, ...recoverConversation(options.resumeSnapshot).filter(message => message.role !== "system")]
       : [...prepared.headers, ...(socialTurn ? [] : shapeHistoryForLLM(options.history)), {
         id: `u_${nanoid(8)}`, role: "user", contextOrigin: options.source === "goal" || options.source === "runtime" ? "runtime" : "user",
-        content: options.userInput, timestamp: Date.now(),
+        content: options.userInput, images: options.userImages, timestamp: Date.now(),
       }];
     activeConversation = conversation;
     const toolOutputScope = options.sessionId ?? `run:${scopeId}`;
@@ -2264,7 +2265,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         break;
       }
 
-      for (const { content, id } of pendingSteering.splice(0)) {
+      for (const { content, id, images } of pendingSteering.splice(0)) {
         if (socialTurn) {
           socialTurn = false;
           maxSteps = options.maxSteps ?? Number.POSITIVE_INFINITY;
@@ -2272,7 +2273,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
           if (options.workspaceRoot) conversation[0].content += `\n当前会话工作区：${JSON.stringify(options.workspaceRoot)}`;
         }
         trace.goal += `\n用户补充：${content}`;
-        conversation.push({ id, role: "user", contextOrigin: "user", content, timestamp: Date.now() });
+        conversation.push({ id, role: "user", contextOrigin: "user", content, images, timestamp: Date.now() });
         (trace.steeringMessageIds ??= []).push(id);
       }
 
@@ -2409,18 +2410,12 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
           options.onStatus?.(`输出达到上限，正在自动拆小操作并重试（${outputRecoveries}/${LLM_OUTPUT_RECOVERY_ATTEMPTS}）`);
           continue;
         }
-        const isRetryable =
-          streamError instanceof LLMError
-            ? streamError.retryable
-            : streamError.message.includes("timed out") ||
-              streamError.message.includes("Failed to fetch") ||
-              streamError.message.includes("NetworkError") ||
-              streamError.message.includes("network") ||
-              !navigator.onLine;
-        if (!isRetryable || networkRetries >= LLM_MAX_RETRIES) break;
+        streamError = toLlmError(streamError);
+        const retryDelay = llmRetryDelay(streamError, networkRetries + 1);
+        if (retryDelay === undefined) break;
         networkRetries++;
-        options.onStatus?.(`重试中（${networkRetries}/${LLM_MAX_RETRIES}）`);
-        await abortableDelay(LLM_RETRY_BASE_MS * 2 ** (networkRetries - 1), signal);
+        options.onStatus?.(`重试中（${networkRetries}/${DEFAULT_RETRY_POLICY.maxRetries}）`);
+        await abortableDelay(retryDelay, signal);
         // If offline, wait until back online (up to 30s) before retrying
         if (!navigator.onLine) {
           await abortableDelay(3_000, signal);

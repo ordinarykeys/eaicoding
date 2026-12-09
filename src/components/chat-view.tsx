@@ -2,6 +2,9 @@ import { useDeepSeekAccount } from "@/stores/deepseek-account";
 import { useChatScroll } from "@/hooks/use-chat-scroll";
 import { QueueDock, type QueuedMessage } from "@/components/queue-dock";
 import { ChatComposer } from "@/components/chat-composer";
+import { ImageAttachments } from "@/components/image-attachments";
+import { importImageFile, importImagePath, isImagePath, validateImageBatch } from "@/services/image-attachments";
+import { assertModelImageInput } from "@/services/llm/image-content";
 import { TrajectoryView } from "@/components/trajectory-view";
 import { TurnReview } from "@/components/turn-review";
 import { turnChanges } from "@/lib/turn-changes";
@@ -77,6 +80,8 @@ import type {
   AgentApprovalDecision,
   AgentUserChoiceRequest,
   ChatMessage,
+  ChatImage,
+  LLMConfig,
   ToolCall,
   ToolResult,
 } from "@/types/llm";
@@ -92,6 +97,9 @@ interface ChatViewProps {
   onToggleSidebar: () => void;
   settingsOpen?: boolean;
 }
+
+interface ComposerDraft { text: string; files: string[]; images: ChatImage[] }
+const EMPTY_DRAFT: ComposerDraft = { text: "", files: [], images: [] };
 
 export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }: ChatViewProps) {
   const { t } = useTranslation();
@@ -140,6 +148,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     status: string | null;
     handle: ReturnType<typeof startAgentRun> | null;
     accountRequest: boolean;
+    config: LLMConfig | null;
     cancelled: boolean;
     cancelFrame?: () => void;
   }>());
@@ -148,16 +157,29 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   const notifyRuns = useCallback(() => { if (mountedRef.current) setRunRevision(value => value + 1); }, []);
   const blockedQueues = useRef(new Set<string>());
   const [pendingMessages, setPendingMessages] = useState<QueuedMessage[]>([]);
-  const [drafts, setDrafts] = useState<Record<string, { text: string; files: string[] }>>({});
+  const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
+  const draftsRef = useRef(drafts);
+  const updateDrafts = useCallback((change: (previous: Record<string, ComposerDraft>) => Record<string, ComposerDraft>) => {
+    const next = change(draftsRef.current);
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+  const imageImports = useRef(new Set<string>());
+  const [, setImageImportRevision] = useState(0);
   const draftKey = activeSessionId ?? "";
   const input = drafts[draftKey]?.text ?? "";
   const attachedFiles = drafts[draftKey]?.files ?? [];
-  const setInput = useCallback((text: string) => setDrafts(previous => ({ ...previous,
-    [draftKey]: { text, files: previous[draftKey]?.files ?? [] },
-  })), [draftKey]);
-  const setAttachedFiles = useCallback((value: string[] | ((files: string[]) => string[])) => setDrafts(previous => ({ ...previous,
-    [draftKey]: { text: previous[draftKey]?.text ?? "", files: typeof value === "function" ? value(previous[draftKey]?.files ?? []) : value },
-  })), [draftKey]);
+  const attachedImages = drafts[draftKey]?.images ?? [];
+  const importingImages = imageImports.current.has(draftKey);
+  const setInput = useCallback((text: string) => updateDrafts(previous => ({ ...previous,
+    [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), text },
+  })), [draftKey, updateDrafts]);
+  const setAttachedFiles = useCallback((value: string[] | ((files: string[]) => string[])) => updateDrafts(previous => ({ ...previous,
+    [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), files: typeof value === "function" ? value(previous[draftKey]?.files ?? []) : value },
+  })), [draftKey, updateDrafts]);
+  const removeImage = useCallback((id: string) => updateDrafts(previous => ({ ...previous,
+    [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), images: (previous[draftKey]?.images ?? []).filter(image => image.id !== id) },
+  })), [draftKey, updateDrafts]);
   const currentRun = activeSessionId ? runs.current.get(activeSessionId) : undefined;
   const isStreaming = Boolean(currentRun);
   const compacting = !!activeSessionId && compactions.current.has(activeSessionId);
@@ -256,7 +278,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       }
       if (state.sessions.length < previous.sessions.length) {
         setPendingMessages(items => items.filter(item => ids.has(item.sessionId)));
-        setDrafts(items => Object.fromEntries(Object.entries(items).filter(([id]) => !id || ids.has(id))));
+        updateDrafts(items => Object.fromEntries(Object.entries(items).filter(([id]) => !id || ids.has(id))));
         notifyRuns();
       }
     });
@@ -269,7 +291,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       runs.current.clear();
       setChatPersistThrottling(false);
     };
-  }, [notifyRuns]);
+  }, [notifyRuns, updateDrafts]);
 
   useEffect(() => {
     setOpenedDocuments([]); setSelectedPreviewId(null); setWorkspaceTab("start"); setWorkspaceFocused(false); setPreviewVisible(false);
@@ -288,55 +310,69 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     } catch (error) { toast.error(`选择工作区失败：${String(error)}`); }
   };
 
-  const handleAttachFile = useCallback(async () => {
-    if (isStreaming) return;
+  const importDraftImages = useCallback(async (key: string, sources: (File | string)[]) => {
+    if (!sources.length) return true;
+    if (imageImports.current.has(key)) { toast.info("正在导入图片，请稍候"); return false; }
+    if (key && !useChatStore.getState().sessions.some(item => item.id === key)) return false;
+    imageImports.current.add(key);
+    setImageImportRevision(value => value + 1);
+    try {
+      const imported: ChatImage[] = [];
+      for (const source of sources) {
+        imported.push(await (typeof source === "string" ? importImagePath(source) : importImageFile(source)));
+        if (!mountedRef.current || key && !useChatStore.getState().sessions.some(item => item.id === key)) return false;
+      }
+      if (!mountedRef.current || key && !useChatStore.getState().sessions.some(item => item.id === key)) return false;
+      // The key belongs to the draft that started this import, even if hidden now.
+      updateDrafts(previous => {
+        const draft = previous[key] ?? EMPTY_DRAFT;
+        const known = new Set(draft.images.map(image => image.sha256));
+        const images = [...draft.images];
+        for (const image of imported) { if (!known.has(image.sha256)) { known.add(image.sha256); images.push(image); } }
+        validateImageBatch(images);
+        return { ...previous, [key]: { ...draft, images } };
+      });
+      return true;
+    } catch (error) {
+      if (mountedRef.current) toast.error(`添加图片失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    } finally {
+      imageImports.current.delete(key);
+      if (mountedRef.current) setImageImportRevision(value => value + 1);
+    }
+  }, [updateDrafts]);
+  const handleAddImages = useCallback((files: File[]) => { void importDraftImages(draftKey, files); }, [draftKey, importDraftImages]);
 
+  const handleAttachFile = useCallback(async () => {
+    const key = draftKey;
+    if (imageImports.current.has(key) || key && compactions.current.has(key)) return;
     try {
       const selected = await openDialog({
         multiple: true,
         title: t("chat.attachDialogTitle"),
         filters: [
-          {
-            name: t("chat.attachEFileFilter"),
-            extensions: ["e", "ec", "epl"],
-          },
-          {
-            name: t("chat.attachLibraryFilter"),
-            extensions: ["dll", "lib"],
-          },
-          {
-            name: t("chat.attachTextFilter"),
-            extensions: ["txt", "ini", "json"],
-          },
+          { name: t("chat.attachEFileFilter"), extensions: ["e", "ec", "epl"] },
+          { name: t("chat.attachLibraryFilter"), extensions: ["dll", "lib"] },
+          { name: t("chat.attachTextFilter"), extensions: ["txt", "ini", "json"] },
+          { name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "gif"] },
         ],
       });
-
-      if (!selected) {
-        toast.info(t("chat.attachCancelled"));
-        return;
-      }
-
+      if (!selected) { toast.info(t("chat.attachCancelled")); return; }
       const paths = (Array.isArray(selected) ? selected : [selected]).filter(Boolean);
-      if (paths.length === 0) {
-        toast.info(t("chat.attachCancelled"));
-        return;
-      }
-
-      setAttachedFiles((prev) => {
-        const existing = new Set(prev);
-        const merged = [...prev];
-        for (const p of paths) {
-          if (!existing.has(p)) merged.push(p);
-        }
-        return merged;
+      if (!paths.length) { toast.info(t("chat.attachCancelled")); return; }
+      if (!mountedRef.current || key && !useChatStore.getState().sessions.some(item => item.id === key)) return;
+      const ordinaryFiles = paths.filter(path => !isImagePath(path));
+      if (ordinaryFiles.length) updateDrafts(previous => {
+        const draft = previous[key] ?? EMPTY_DRAFT;
+        return { ...previous, [key]: { ...draft, files: [...new Set([...draft.files, ...ordinaryFiles])] } };
       });
-
+      if (!await importDraftImages(key, paths.filter(isImagePath))) return;
       toast.success(t("chat.attachSuccess", { count: paths.length }));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       toast.error(t("chat.attachFailed", { message }));
     }
-  }, [isStreaming, t, setAttachedFiles]);
+  }, [draftKey, t, updateDrafts, importDraftImages]);
 
   // ------------------------------------------------------------------------
   // Send / agent loop
@@ -345,6 +381,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   const runAgentMessage = useCallback(async (options: {
     text: string;
     files?: string[];
+    images?: ChatImage[];
     sessionId?: string;
     resumeSnapshot?: ExecutionSnapshot;
     source?: "human" | "goal" | "runtime";
@@ -353,7 +390,8 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   }) => {
     const text = options.text.trim();
     const files = options.files ?? [];
-    if (!text && files.length === 0) return;
+    const images = options.images ?? [];
+    if (!text && files.length === 0 && images.length === 0) return;
     const store = useChatStore.getState();
     const sid = options.sessionId ?? store.activeSessionId ?? store.createSession(deriveSessionTitle(text));
     if (runs.current.has(sid) || compactions.current.has(sid) || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
@@ -364,7 +402,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     const timelineToolBase = useChatStore.getState().sessions.find(item => item.id === sid)?.timeline?.toolCount ?? 0;
     // Lock before awaiting configuration: only this conversation becomes busy.
     const run = { status: "正在思考" as string | null, handle: null as ReturnType<typeof startAgentRun> | null,
-      accountRequest: false, cancelled: false, cancelFrame: () => {} };
+      accountRequest: false, config: null as LLMConfig | null, cancelled: false, cancelFrame: () => {} };
     runs.current.set(sid, run);
     workflowReady.current.delete(sid);
     blockedQueues.current.add(sid);
@@ -396,13 +434,16 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       run.accountRequest = !config.profileId;
       if (run.accountRequest && !useDeepSeekAccount.getState().view.signedIn) return;
       if (options.goalRound && !isGoalRoundClaimCurrent(sid, options.goalRound)) return;
+      validateImageBatch(images);
+      assertModelImageInput(config, images);
+      run.config = config;
       await flushChatStorage();
       if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
       const userContent = messageWithFiles(text, files);
       options.onAccepted?.();
       if (visible()) { toLatest(); emitPet({ state: "thinking", bubble: "Thinking..." }); }
       setChatPersistThrottling(true);
-      appendMessage(sid, { role: "user", contextOrigin: options.source === "goal" || options.source === "runtime" ? "runtime" : "user", content: userContent });
+      appendMessage(sid, { role: "user", contextOrigin: options.source === "goal" || options.source === "runtime" ? "runtime" : "user", content: userContent, images: images.length ? images : undefined });
       assistantMsgId = appendMessage(sid, { role: "assistant", content: "", isStreaming: true });
       const sessionSnapshot = useChatStore.getState().sessions.find(item => item.id === sid);
       const runWorkspace = options.resumeSnapshot?.workspaceRoot ?? sessionSnapshot?.workspacePath ?? defaultWorkspace;
@@ -411,7 +452,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       recordTimelineActivity(sid, { running: true });
       const handle = startAgentRun({
         config, mode: isPlanMode(getSessionWorkflow(sid)) ? "plan" : "agent", source: options.source ?? "human", goalRound: options.goalRound,
-        userInput: userContent, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
+        userInput: userContent, userImages: images, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
         approveSourceEdits: useSettingsStore.getState().approveSourceEdits, unifiedToolApproval: true,
         onApprovalRequest: request => {
           if (run.cancelled) return Promise.resolve({ verdict: "reject" as const });
@@ -499,18 +540,31 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     if (!items.length) return false;
     const sid = items[0].sessionId;
     const run = runs.current.get(sid);
+    const images = [...new Map(items.flatMap(item => item.images ?? []).map(image => [image.id, image])).values()];
+    try {
+      validateImageBatch(images);
+      if (images.length) {
+        if (!run?.config) throw new Error("模型仍在准备中，请稍后发送图片");
+        assertModelImageInput(run.config, images);
+      }
+    } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); return false; }
     const correction = items.map(item => messageWithFiles(item.text, item.files)).join("\n\n");
-    if (run?.cancelled || !run?.handle?.steer(correction, () => appendMessage(sid, { role: "user", contextOrigin: "user", content: correction }))) { toast.error("当前暂时无法插话，请稍后重试"); return false; }
+    if (run?.cancelled || !run?.handle?.steer(correction, () => appendMessage(sid, { role: "user", contextOrigin: "user", content: correction, images: images.length ? images : undefined }), images)) { toast.error("当前暂时无法插话，请稍后重试"); return false; }
     const ids = new Set(items.map(item => item.id));
     setPendingMessages(previous => previous.filter(item => !ids.has(item.id)));
     return true;
   }, [appendMessage]);
 
   const handleSend = useCallback(async (alternate = false) => {
-    const text = input.trim();
-    const files = attachedFiles;
-    const sessionId = useChatStore.getState().activeSessionId;
-    if (!files.length && /^\/(?:goal|plan|compact|timeline)(?:\s|$)/.test(text) && !runs.current.has(sessionId ?? "")) {
+    const submittedDraft = draftsRef.current[draftKey] ?? EMPTY_DRAFT;
+    const text = submittedDraft.text.trim();
+    const files = submittedDraft.files;
+    const images = submittedDraft.images;
+    const sessionId = draftKey || null;
+    if (imageImports.current.has(draftKey)) { toast.info("正在导入图片，请稍后发送"); return; }
+    if (sessionId && !useChatStore.getState().sessions.some(item => item.id === sessionId)) return;
+    const clearAcceptedDraft = (key: string) => updateDrafts(previous => previous[key] === submittedDraft ? { ...previous, [key]: EMPTY_DRAFT } : previous);
+    if (!files.length && !images.length && /^\/(?:goal|plan|compact|timeline)(?:\s|$)/.test(text) && !runs.current.has(sessionId ?? "")) {
       const match = /^\/(goal|plan|compact|timeline)(?:\s+([\s\S]*))?$/.exec(text);
       if (match) {
         const command = match[1], body = match[2]?.trim();
@@ -524,31 +578,35 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       }
     }
     if (sessionId && compactions.current.has(sessionId)) { toast.info("正在压缩上下文，请稍后发送"); return; }
-    if (!text && files.length === 0) {
+    if (!text && files.length === 0 && images.length === 0) {
       if (alternate && sessionId) steerMessages(pendingMessages.filter(item => item.sessionId === sessionId));
       return;
     }
     if (sessionId && runs.current.has(sessionId)) {
+      try {
+        validateImageBatch(images);
+        if (images.length) {
+          const config = runs.current.get(sessionId)?.config;
+          if (!config) throw new Error("模型仍在准备中，请稍后发送图片");
+          assertModelImageInput(config, images);
+        }
+      } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); return; }
       stopGoalContinuation(sessionId);
       const preferred = useSettingsStore.getState().busyEnterBehavior;
       const behavior = alternate ? preferred === "queue" ? "steer" : "queue" : preferred;
-      const item = { id: crypto.randomUUID(), sessionId, text, files };
+      const item = { id: crypto.randomUUID(), sessionId, text, files, images };
       if (behavior !== "steer" || !steerMessages([item])) setPendingMessages(previous => [...previous, item]);
-      setInput(""); setAttachedFiles([]);
+      clearAcceptedDraft(draftKey);
       return;
     }
     if (sessionId) stopGoalContinuation(sessionId);
-    const targetSessionId = sessionId ?? createSession(deriveSessionTitle(text));
-    if (!sessionId) setDrafts(previous => ({ ...previous, "": { text: "", files: [] },
-      [targetSessionId]: previous[draftKey] ?? { text: input, files },
+    const targetSessionId = sessionId ?? createSession(deriveSessionTitle(text || images[0]?.name || ""));
+    if (!sessionId) updateDrafts(previous => ({ ...previous, "": EMPTY_DRAFT,
+      [targetSessionId]: submittedDraft,
     }));
-    await runAgentMessage({ text, files, sessionId: targetSessionId, onAccepted: () => setDrafts(previous => {
-      const draft = previous[targetSessionId];
-      // Configuration can resolve after the user has switched tasks or typed more.
-      if (!draft || draft.text.trim() !== text || draft.files !== files) return previous;
-      return { ...previous, [targetSessionId]: { text: "", files: [] } };
-    }) });
-  }, [input, attachedFiles, runAgentMessage, steerMessages, pendingMessages, setInput, setAttachedFiles, draftKey, createSession]);
+    // Admission can finish after switching sessions or editing this draft.
+    await runAgentMessage({ text, files, images, sessionId: targetSessionId, onAccepted: () => clearAcceptedDraft(targetSessionId) });
+  }, [runAgentMessage, steerMessages, pendingMessages, setInput, updateDrafts, draftKey, createSession]);
 
   useEffect(() => {
     const visited = new Set<string>();
@@ -726,6 +784,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
             {showLatest && <button type="button" className="chat-jump-latest" onClick={toLatest}><CaretDown size={14} />回到最新</button>}
             <ChatComposer value={input} onChange={setInput} onSend={alternate => void handleSend(alternate)} onStop={handleStop} running={isStreaming} hasQueue={pendingMessages.some(item => item.sessionId === activeSessionId)}
               files={attachedFiles} onAttach={() => void handleAttachFile()} onRemove={path => setAttachedFiles(files => files.filter(file => file !== path))}
+              images={attachedImages} onAddImages={handleAddImages} onRemoveImage={removeImage} importing={importingImages}
               onNewChat={() => { createSession(); }}
               focusKey={activeSessionId} compacting={compacting} onWorkflow={openWorkflow} onCompact={() => void handleCompact()} onTimeline={openTimeline} />
           </div>
@@ -861,7 +920,10 @@ const MessageBubble = memo(function MessageBubble({
         )}
       >
         {isUser ? (
-          <p className="user-message-bubble whitespace-pre-wrap break-words px-4 py-3">{displayContent}</p>
+          <>
+            {!!message.images?.length && <ImageAttachments images={message.images} />}
+            {displayContent && <p className="user-message-bubble whitespace-pre-wrap break-words px-4 py-3">{displayContent}</p>}
+          </>
         ) : (
           <DshAssistantFlow
             message={message}
