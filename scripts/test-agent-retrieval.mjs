@@ -123,7 +123,7 @@ const cases = [
 ];
 
 const server = await createServer({
-  server: { middlewareMode: true },
+  server: { middlewareMode: true, watch: null },
   appType: "custom",
   logLevel: "silent",
 });

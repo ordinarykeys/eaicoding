@@ -161,6 +161,7 @@ const AGENT_SYSTEM_PROMPT = `你是 易语言 AI Coding Agent。你负责直接�
 
 【生成与验证】
 - 窗口、界面、登录框：generate_gui_project 生成真实控件和事件，再 compile_efile；交付 .e 和 .exe。不要只给按钮事件片段就宣称完成界面。
+- 用户点名 EXUI 时，先 inspect_support_library 核实实际支持库 GUID、版本和命令签名，再用 generate_gui_project 的 project.backend="exui" 生成。不得擅自替换成 native 控件或要求用户手工换库；只有实际后端返回 unsupported 时，说明具体不支持的能力。
 - 控制台工程：generate_efile_from_code，再 compile_efile。已有 ecode_dir：修改 .e.txt 后 build_ecode_project。
 - 修复/优化已有 .e：start_project_closed_loop；基线可用后按推荐文件读取、修改；finish_project_closed_loop 验证最新修改。需要撤销用 restore_project_snapshot。也可按 parse → export → 项目地图/分析 → 基线 → 源码 → 修改 → 回编编译推进。
 - 最新源码必须经过构建；旧编译成功不能证明新修改有效。编译失败按 stderr 修复，环境缺失则说明具体依赖。仅在确实成功时声称编译通过。
@@ -1230,43 +1231,230 @@ function applyPlanUpdateFromToolResult(
   if (plan) trace.plan = plan;
 }
 
+interface BuildIdentity {
+  project: string | null;
+  source: string | null;
+  workflow: string | null;
+  statePath: string | null;
+  valid: boolean;
+}
+
+interface BuildRequirement {
+  kind: "project" | "generated";
+  identity: BuildIdentity;
+  path: string | null;
+  position: number;
+  verified: boolean;
+  attempts: Map<string, { count: number; result: ToolResult | undefined }>;
+  generated?: { identity: BuildIdentity; position: number };
+}
+
+/** Lexical Windows identity only: no cwd guesses, symlink resolution or substring matching. */
+function normalizeBuildPath(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim() || /[\u0000-\u001f]/.test(value)) return null;
+  let path = value.trim().replace(/\//g, "\\");
+  if (/^\\\\\?\\unc\\/i.test(path)) path = "\\\\" + path.slice(8);
+  else if (/^\\\\\?\\[a-z]:\\/i.test(path)) path = path.slice(4);
+  let root: string, rest: string;
+  if (/^[a-z]:\\/i.test(path)) { root = path.slice(0, 3); rest = path.slice(3); }
+  else {
+    const unc = path.match(/^\\\\([^\\]+)\\+([^\\]+)(?:\\+|$)/);
+    if (!unc || /[<>:"|?*]/.test(unc[1] + unc[2]) || [unc[1], unc[2]].some(part => /[ .]$/.test(part))) return null;
+    root = "\\\\" + unc[1] + "\\" + unc[2] + "\\"; rest = path.slice(unc[0].length);
+  }
+  const parts: string[] = [];
+  for (const part of rest.split(/\\+/)) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (!parts.length) return null; parts.pop(); continue; }
+    if (/[<>:"|?*]/.test(part) || /[ .]$/.test(part)) return null;
+    parts.push(part);
+  }
+  return (root + parts.join("\\")).toLowerCase();
+}
+
+function buildPathInside(path: string | null, root: string | null): boolean {
+  return !!path && !!root && (path === root || path.startsWith(root.endsWith("\\") ? root : root + "\\"));
+}
+
+function buildObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function buildText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function buildIdentity(call: ToolCall, result: ToolResult | undefined, kind: "project" | "generate" | "compile"): BuildIdentity {
+  const args = call.arguments, content = resultContentObject(result) ?? {};
+  const nested = buildObject(content.build), generated = buildObject(content.generated ?? nested.generated);
+  const compiled = buildObject(content.compiled ?? nested.compiled);
+  let valid = true;
+  const path = (...values: unknown[]) => {
+    const supplied = values.filter(value => value !== undefined && value !== null && value !== "");
+    const paths = supplied.map(normalizeBuildPath);
+    if (paths.some(value => value === null) || new Set(paths).size > 1) valid = false;
+    return paths[0] ?? null;
+  };
+  const project = path(content.ecode_dir, content.project_dir, nested.ecode_dir, args.ecode_dir, args.project_dir);
+  // Successful verification needs the actual tool result, not only model arguments.
+  if (kind === "project" && !normalizeBuildPath(content.ecode_dir ?? content.project_dir ?? nested.ecode_dir) && toolResultSucceeded(result)) valid = false;
+  let source: string | null;
+  if (kind === "compile") {
+    source = path(content.source_path, args.target_path, args.source_path);
+    if (toolResultSucceeded(result) && !normalizeBuildPath(content.source_path)) valid = false;
+  } else if (kind === "generate") {
+    source = path(content.output_path, args.output_path);
+    if (!normalizeBuildPath(content.output_path)) valid = false;
+  } else source = path(content.source_path, nested.source_path, generated.output_path, compiled.source_path, args.source_output_path);
+  if (source && !source.endsWith(".e")) valid = false;
+  const workflows = [content.workflow_id, args.workflow_id].map(buildText).filter((value): value is string => !!value);
+  if (new Set(workflows).size > 1) valid = false;
+  const statePath = path(content.workflow_state_path, args.workflow_state_path);
+  return { project, source, workflow: workflows[0] ?? null, statePath, valid };
+}
+
+function buildWorkflowMatches(required: BuildIdentity, actual: BuildIdentity): boolean {
+  if (required.workflow && required.workflow !== actual.workflow) return false;
+  if (required.statePath && required.statePath !== actual.statePath) return false;
+  return true;
+}
+
+function buildProjectMatches(requirement: BuildRequirement, actual: BuildIdentity): boolean {
+  if (!requirement.identity.valid || !actual.valid || !actual.project || !buildWorkflowMatches(requirement.identity, actual)) return false;
+  const expectedSource = requirement.identity.source ?? requirement.generated?.identity.source;
+  if (expectedSource && expectedSource !== actual.source) return false;
+  return requirement.identity.project ? requirement.identity.project === actual.project : buildPathInside(requirement.path, actual.project);
+}
+
+function buildRequirementExhausted(requirement: BuildRequirement): boolean {
+  return [...requirement.attempts.values()].some(attempt => attempt.count >= 3 || isCompileEnvironmentFailure(attempt.result ?? null));
+}
+
+/** Fold real trace observations into outstanding targets; unrelated builds never consume a target or its retry budget. */
+function collectBuildVerificationState(trace: AgentTrace): BuildRequirement[] {
+  const requirements: BuildRequirement[] = [];
+  const projects = new Map<string, BuildIdentity>();
+  const workflows = new Map<string, BuildIdentity>();
+  const latestGenerated = new Map<string, { identity: BuildIdentity; position: number }>();
+  const empty = (): BuildIdentity => ({ project: null, source: null, workflow: null, statePath: null, valid: false });
+  const add = (kind: BuildRequirement["kind"], identity: BuildIdentity, path: string | null, position: number) => {
+    const requirement: BuildRequirement = { kind, identity: { ...identity }, path, position, verified: false, attempts: new Map() };
+    requirements.push(requirement); return requirement;
+  };
+  const remember = (identity: BuildIdentity) => {
+    if (!identity.valid || !identity.project) return;
+    const previous = projects.get(identity.project);
+    projects.set(identity.project, identity.workflow || identity.statePath || !previous ? identity : previous);
+    if (identity.workflow) workflows.set("id:" + identity.workflow, identity);
+    if (identity.statePath) workflows.set("state:" + identity.statePath, identity);
+  };
+  const resolve = (identity: BuildIdentity) => {
+    const known = [identity.workflow && workflows.get("id:" + identity.workflow), identity.statePath && workflows.get("state:" + identity.statePath)].filter((item): item is BuildIdentity => !!item);
+    for (const binding of known) {
+      if ((identity.project && binding.project !== identity.project) || (identity.workflow && binding.workflow && binding.workflow !== identity.workflow) || (identity.statePath && binding.statePath && binding.statePath !== identity.statePath)) identity.valid = false;
+      identity.project ??= binding.project; identity.workflow ??= binding.workflow; identity.statePath ??= binding.statePath;
+    }
+    return identity;
+  };
+  const owner = (path: string | null) => [...projects.values()].filter(identity => buildPathInside(path, identity.project)).sort((a, b) => b.project!.length - a.project!.length)[0];
+  let position = 0;
+  for (const step of trace.steps) for (let index = 0; index < step.toolCalls.length; index++, position++) {
+    const call = step.toolCalls[index], result = step.toolResults[index], content = resultContentObject(result) ?? {};
+    const ok = toolResultSucceeded(result), name = call.name;
+    if (ok && ["start_project_closed_loop", "export_efile_to_ecode", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context"].includes(name)) {
+      const identity = buildIdentity(call, result, "project");
+      // start/export source_path is the original binary, not a regenerated artifact.
+      identity.source = null; remember(resolve(identity));
+    }
+    if (ok) {
+      const sourceChange = result?.sourceChange ?? buildObject(content.source_change);
+      const mutationPaths: unknown[] = [];
+      if (sourceChange.path) mutationPaths.push(sourceChange.path);
+      if (["save_text_file", "apply_search_replace"].includes(name)) mutationPaths.push(content.path ?? approvalTargetPath(call));
+      if (name === "restore_project_snapshot") {
+        const identity = resolve(buildIdentity(call, result, "project"));
+        const paths = [content.restored_files, content.deleted_files].flatMap(value => Array.isArray(value) ? value : []);
+        if (paths.length) mutationPaths.push(...paths);
+        else add("project", identity, null, position);
+      }
+      for (const value of new Set(mutationPaths)) {
+        const path = normalizeBuildPath(value);
+        const binding = (path ? latestGenerated.get(path)?.identity : undefined) ?? owner(path);
+        const identity = { ...(binding ?? empty()), source: path?.endsWith(".e") ? path : null, valid: !!path };
+        if (["save_text_file", "apply_search_replace"].includes(name)) {
+          const requested = normalizeBuildPath(approvalTargetPath(call));
+          if (requested && path !== requested) identity.valid = false;
+        }
+        add(identity.source ? "generated" : "project", identity, path, position);
+        if (identity.valid && identity.source) {
+          const artifact = { identity, position };
+          latestGenerated.set(identity.source, artifact);
+          for (const requirement of requirements) {
+            const generated = requirement.generated;
+            if (!requirement.verified && generated && generated.position >= requirement.position && buildProjectMatches(requirement, identity)) requirement.generated = artifact;
+          }
+        }
+      }
+    }
+    const generating = ["generate_gui_project", "generate_efile_from_code", "generate_efile_from_ecode"].includes(name);
+    const building = ["build_ecode_project", "finish_project_closed_loop"].includes(name);
+    const compiling = name === "compile_efile";
+    if (!generating && !building && !compiling) continue;
+    const identity = resolve(buildIdentity(call, result, compiling ? "compile" : generating ? "generate" : "project"));
+    if (ok && !compiling) remember(identity);
+    if (ok && generating) add("generated", identity, identity.source, position);
+    const generated = buildObject(content.generated ?? buildObject(content.build).generated);
+    if ((generating && ok) || (building && (ok || generated.success === true))) {
+      if (identity.valid && identity.source) {
+        const artifact = { identity, position }; latestGenerated.set(identity.source, artifact);
+        for (const requirement of requirements) if (!requirement.verified && requirement.kind === "project" && requirement.position <= position && buildProjectMatches(requirement, identity)) requirement.generated = artifact;
+      }
+    }
+    if (!building && !compiling) continue;
+    const artifact = identity.source ? latestGenerated.get(identity.source) : undefined;
+    if (compiling && artifact) {
+      const binding = artifact.identity;
+      if ((identity.project && binding.project !== identity.project) || (identity.workflow && binding.workflow !== identity.workflow) || (identity.statePath && binding.statePath !== identity.statePath)) identity.valid = false;
+      identity.project ??= binding.project; identity.workflow ??= binding.workflow; identity.statePath ??= binding.statePath;
+    }
+    const matches = (requirement: BuildRequirement): boolean => {
+      if (!identity.valid || !requirement.identity.valid || !buildWorkflowMatches(requirement.identity, identity)) return false;
+      if (building) return buildProjectMatches(requirement, identity);
+      if (!identity.source) return false;
+      if (requirement.kind === "project") {
+        const generated = requirement.generated;
+        return !!generated && generated === artifact && generated.position >= requirement.position && buildProjectMatches(requirement, generated.identity);
+      }
+      if (requirement.identity.source !== identity.source) return false;
+      if (!artifact) return true;
+      return artifact.position >= requirement.position && buildWorkflowMatches(requirement.identity, artifact.identity) && (!requirement.identity.project || requirement.identity.project === artifact.identity.project);
+    };
+    const pending = requirements.filter(requirement => !requirement.verified && matches(requirement));
+    for (const requirement of pending) {
+      if (!matches(requirement)) continue;
+      const previous = requirement.attempts.get(name);
+      requirement.attempts.set(name, { count: (previous?.count ?? 0) + 1, result });
+      if (ok) requirement.verified = true;
+    }
+  }
+  return requirements;
+}
+
+function pendingBuildDecision(requirements: BuildRequirement[]): ContinueDecision | null {
+  const pending = requirements.find(requirement => !requirement.verified && !buildRequirementExhausted(requirement));
+  if (!pending) return null;
+  const target = pending.identity.project ?? pending.path ?? pending.identity.source ?? "（工具未返回可确认的目标路径）";
+  const tool = pending.kind === "generated" ? "compile_efile" : pending.identity.workflow || pending.identity.statePath ? "finish_project_closed_loop" : "build_ecode_project";
+  return { shouldContinue: true, reminder: `最新${pending.kind === "generated" ? "生成的 .e（包括窗口工程）" : "项目源码/资源/配置修改"}尚未通过对应目标的验证：${target}。请调用 ${tool}；项目、源路径和 workflow 必须与该目标一致。` };
+}
 function evaluateContinueAfterFinalAnswer(
   trace: AgentTrace,
   answer: string | undefined,
 ): ContinueDecision {
   const state = makeAgentWorkflowState(trace, answer);
-  // A build only verifies mutations that precede it. An old successful build
-  // cannot validate a later edit or a newly generated window project.
-  let source = -1, generated = -1, verified = -1, compileAttempt = -1;
-  let buildAttempt = -1, buildTool = "";
-  const attemptsSinceEdit = new Map<string, number>();
-  let position = 0;
-  for (const step of trace.steps) for (let i = 0; i < step.toolCalls.length; i++, position++) {
-    const name = step.toolCalls[i].name;
-    const ok = toolResultSucceeded(step.toolResults[i]);
-    if (ok && ["save_text_file", "apply_search_replace", "restore_project_snapshot", "generate_gui_project", "generate_efile_from_code", "generate_efile_from_ecode"].includes(name)) attemptsSinceEdit.clear();
-    if (ok && ["save_text_file", "apply_search_replace", "restore_project_snapshot"].includes(name)) source = position;
-    if (["generate_gui_project", "generate_efile_from_code", "generate_efile_from_ecode"].includes(name)) {
-      if (ok) generated = position;
-    }
-    if (["compile_efile", "build_ecode_project", "finish_project_closed_loop"].includes(name)) {
-      attemptsSinceEdit.set(name, (attemptsSinceEdit.get(name) ?? 0) + 1);
-      compileAttempt = position;
-      if (name !== "compile_efile") { buildAttempt = position; buildTool = name; }
-      if (name !== "compile_efile" && ok) generated = position;
-      verified = ok && (name !== "compile_efile" || generated >= source) ? position : -1;
-    }
-  }
-  const buildExhausted = buildAttempt >= source && buildTool &&
-    ((attemptsSinceEdit.get(buildTool) ?? 0) >= 3 || isCompileEnvironmentFailure(findLastToolResult(trace, buildTool)));
-  if (source > Math.max(verified, generated) && !buildExhausted) {
-    return { shouldContinue: true, reminder: state.closedLoopStarted
-      ? "最新源码修改尚未验证，请调用 finish_project_closed_loop。"
-      : "最新源码修改尚未验证，请调用 build_ecode_project 回编并编译。" };
-  }
-  if (generated > verified && compileAttempt < generated) {
-    return { shouldContinue: true, reminder: "最新生成的 .e（包括窗口工程）尚未编译，请调用 compile_efile。" };
-  }
+  const buildDecision = pendingBuildDecision(collectBuildVerificationState(trace));
+  if (buildDecision) return buildDecision;
+
 
   if (state.closedLoopStarted && !state.closedLoopReady && !state.savedText) {
     return { shouldContinue: false, reminder: "" };
@@ -1350,63 +1538,6 @@ function evaluateContinueAfterFinalAnswer(
     };
   }
 
-  if (
-    state.generated &&
-    !state.compileAttempted &&
-    !state.buildAttempted &&
-    !hasToolCallAfter(trace, "compile_efile", "generate_efile_from_ecode") &&
-    !hasToolCallAfter(trace, "compile_efile", "generate_efile_from_code")
-  ) {
-    return {
-      shouldContinue: true,
-      reminder: "你已经生成了 .e 文件，请继续调用 compile_efile 编译验证。",
-    };
-  }
-
-  if (
-    state.closedLoopFinishAttempted &&
-    !state.closedLoopBuilt &&
-    (attemptsSinceEdit.get("finish_project_closed_loop") ?? 0) < 3 &&
-    !isCompileEnvironmentFailure(findLastToolResult(trace, "finish_project_closed_loop"))
-  ) {
-    return {
-      shouldContinue: true,
-      reminder: "finish_project_closed_loop 还未成功。请根据 repair_instruction/stdout/stderr 定位错误，读取并修复对应 .e.txt 后再次调用 finish_project_closed_loop。",
-    };
-  }
-
-  if (
-    !state.closedLoopFinishAttempted &&
-    state.buildAttempted &&
-    !state.builtProject &&
-    (attemptsSinceEdit.get("build_ecode_project") ?? 0) < 3 &&
-    !isCompileEnvironmentFailure(findLastToolResult(trace, "build_ecode_project"))
-  ) {
-    return {
-      shouldContinue: true,
-      reminder: "项目回编或编译仍未成功。请根据 build_ecode_project 的 stdout/stderr 定位错误，读取并修复对应源码后再次构建。",
-    };
-  }
-
-  if (
-    !state.closedLoopFinishAttempted &&
-    state.compileAttempted &&
-    !state.compiled &&
-    (attemptsSinceEdit.get("compile_efile") ?? 0) < 3 &&
-    !isCompileEnvironmentFailure(findLastToolResult(trace, "compile_efile"))
-  ) {
-    return {
-      shouldContinue: true,
-      reminder: "编译仍未成功。请根据 compile_efile 的 stdout/stderr 定位错误，读取并修复对应源码后重新生成或编译。",
-    };
-  }
-
-  if (!state.compileAttempted && !state.buildAttempted && state.savedText) {
-    return {
-      shouldContinue: true,
-      reminder: "你已经保存了源码修改，但还没有进行项目级构建或编译验证；请继续完成验证闭环。",
-    };
-  }
 
   return { shouldContinue: false, reminder: "" };
 }

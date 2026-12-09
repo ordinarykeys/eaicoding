@@ -5,7 +5,7 @@ function trimCell(value: string | undefined): string {
   return (value ?? "").trim();
 }
 
-function splitFields(line: string, prefix: string): string[] {
+export function splitFields(line: string, prefix: string): string[] {
   const body = line.slice(prefix.length).trim();
   const fields: string[] = [];
   let cell = "", quoted = false;

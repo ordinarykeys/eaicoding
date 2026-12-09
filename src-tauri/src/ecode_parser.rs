@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -225,45 +225,57 @@ async fn wait_for_path_async(path: &Path, timeout: Duration, poll_interval: Dura
     }
 }
 
-fn stage_module_dependencies(
-    e_root: &Path,
-    module_paths: &[String],
-) -> Result<Vec<String>, String> {
-    if module_paths.is_empty() {
-        return Ok(Vec::new());
-    }
+fn module_file_sha256(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|error| format!("读取文件失败 {}：{}", path.display(), error))?;
+    Ok(sha256_hex(&bytes))
+}
 
+fn stage_module_file(source: &Path, target: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let source_bytes = fs::read(source)
+        .map_err(|err| format!("读取模块失败 {}：{}", source.display(), err))?;
+    let source_hash = sha256_hex(&source_bytes);
+    let check_existing = || -> Result<(), String> {
+        let target_bytes = fs::read(target)
+            .map_err(|err| format!("读取已安装模块失败 {}：{}", target.display(), err))?;
+        let target_hash = sha256_hex(&target_bytes);
+        if source_hash != target_hash {
+            return Err(format!(
+                "模块同名但内容不同，拒绝覆盖安装环境：source={} target={} source_sha256={} target_sha256={}",
+                source.display(), target.display(), source_hash, target_hash
+            ));
+        }
+        Ok(())
+    };
+    // create_new closes the check/copy race: an existing file is never overwritten.
+    let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return check_existing(),
+        Err(error) => return Err(format!("放置模块失败 {} -> {}：{}", source.display(), target.display(), error)),
+    };
+    if let Err(error) = file.write_all(&source_bytes).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(target);
+        return Err(format!("写入模块失败 {}：{}", target.display(), error));
+    }
+    Ok(())
+}
+
+fn stage_module_dependencies(e_root: &Path, module_paths: &[String]) -> Result<Vec<String>, String> {
+    if module_paths.is_empty() { return Ok(Vec::new()); }
     let ecom_dir = e_root.join("ecom");
     fs::create_dir_all(&ecom_dir)
         .map_err(|err| format!("创建模块目录失败 {}：{}", ecom_dir.display(), err))?;
-
     let mut staged = Vec::new();
     for module_path in module_paths {
         let source = PathBuf::from(module_path);
-        if !source.exists() {
-            return Err(format!("模块文件不存在：{}", source.display()));
-        }
-        let file_name = source
-            .file_name()
+        if !source.is_file() { return Err(format!("模块文件不存在：{}", source.display())); }
+        let file_name = source.file_name()
             .ok_or_else(|| format!("无法识别模块文件名：{}", source.display()))?;
         let target = ecom_dir.join(file_name);
-        // A configured installation can already contain the requested module.
-        // Copying a file onto itself would truncate it on some platforms.
-        if source.canonicalize().ok() == target.canonicalize().ok() && target.is_file() {
-            staged.push(target.to_string_lossy().to_string());
-            continue;
-        }
-        fs::copy(&source, &target).map_err(|err| {
-            format!(
-                "复制模块失败 {} -> {}：{}",
-                source.display(),
-                target.display(),
-                err
-            )
-        })?;
+        stage_module_file(&source, &target)?;
         staged.push(target.to_string_lossy().to_string());
     }
-
     Ok(staged)
 }
 
@@ -359,13 +371,8 @@ fn stage_local_ecom_modules(
             continue;
         }
         let target = target_ecom.join(entry.file_name());
-        fs::copy(&source, &target).map_err(|err| {
-            format!(
-                "同步本机模块失败 {} -> {}：{}",
-                source.display(),
-                target.display(),
-                err
-            )
+        stage_module_file(&source, &target).map_err(|error| {
+            format!("同步本机模块失败 {} -> {}：{}", source.display(), target.display(), error)
         })?;
         staged.push(target.to_string_lossy().to_string());
     }
@@ -435,6 +442,12 @@ pub struct ParseResult {
     pub output: String,
     pub summary: Option<serde_json::Value>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
 }
 
 /// Parse an .e or .ec file using eparser32.exe + ECodeParser.dll
@@ -449,8 +462,84 @@ pub async fn parse_efile(
     crate::task_cancel::cancellable(request_id, parse_efile_inner(app, file_path)).await
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn create_unique_parse_output_dir(root: &Path) -> Result<PathBuf, String> {
+    let runs = root.join("parse-runs");
+    fs::create_dir_all(&runs).map_err(|err| format!("创建解析输出目录失败：{}", err))?;
+    for _ in 0..8 {
+        let path = runs.join(format!("{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("创建解析输出目录失败：{}", error)),
+        }
+    }
+    Err("无法分配唯一解析输出目录".into())
+}
+
+#[cfg(test)]
+fn is_mz_pe_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" { return false; }
+    let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    bytes.get(offset..offset.saturating_add(4)) == Some(b"PE\0\0")
+}
+
+fn should_publish_compile(status_ok: bool, source_unchanged: bool, output_is_valid_pe: bool) -> bool {
+    status_ok && source_unchanged && output_is_valid_pe
+}
+
+fn hash_nonempty_pe_file(path: &Path) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|err| format!("读取构建产物失败 {}：{}", path.display(), err))?;
+    let length = file.metadata().map_err(|err| err.to_string())?.len();
+    if length < 64 { return Err(format!("构建产物不是有效PE文件（长度不足）：{}", path.display())); }
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header).map_err(|err| err.to_string())?;
+    if &header[..2] != b"MZ" { return Err(format!("构建产物缺少MZ签名：{}", path.display())); }
+    let offset = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
+    if offset.saturating_add(4) > length { return Err(format!("构建产物PE头偏移越界：{}", path.display())); }
+    file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+    let mut signature = [0u8; 4];
+    file.read_exact(&mut signature).map_err(|err| err.to_string())?;
+    if &signature != b"PE\0\0" { return Err(format!("构建产物缺少PE签名：{}", path.display())); }
+    file.seek(SeekFrom::Start(0)).map_err(|err| err.to_string())?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|err| err.to_string())?;
+        if read == 0 { break; }
+        digest.update(&buffer[..read]);
+    }
+    Ok(digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn read_verified_parser_output(
+    input: &Path,
+    input_sha256: &str,
+    output_path: &Path,
+) -> Result<(String, String), String> {
+    let current_input = fs::read(input)
+        .map_err(|error| format!("无法复核解析输入身份：{}", error))?;
+    if sha256_hex(&current_input) != input_sha256 {
+        return Err("解析期间输入文件发生变化，已拒绝返回结果".into());
+    }
+    let bytes = fs::read(output_path)
+        .map_err(|error| format!("解析器未生成本次输出文件 {}：{}", output_path.display(), error))?;
+    if bytes.is_empty() { return Err("解析器返回成功但本次输出文件为空".into()); }
+    let output_sha256 = sha256_hex(&bytes);
+    let output = decode_tool_output(&bytes);
+    if output.trim_start_matches('﻿').trim().is_empty() {
+        return Err("解析器本次输出没有有效文本内容".into());
+    }
+    Ok((output, output_sha256))
+}
+
 async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseResult, String> {
-    let detected = detect_eagent_tools(app);
+    let detected = detect_eagent_tools(app.clone());
     let exe = detected
         .eparser_exe
         .path
@@ -465,12 +554,21 @@ async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseRes
         .ok_or_else(|| "内置易语言运行环境缺失或解压失败，请重新安装应用".to_string())?;
 
     let input = PathBuf::from(&file_path);
-    if !input.exists() {
+    if !input.is_file() {
         return Err(format!("Input file not found: {}", file_path));
     }
+    let input_bytes = tokio::fs::read(&input)
+        .await
+        .map_err(|err| format!("Failed to read parser input: {}", err))?;
+    let input_sha256 = sha256_hex(&input_bytes);
 
-    // Write parsed output to a sibling file, e.g. foo.parse_output.txt
-    let output_path = input.with_extension("parse_output.txt");
+    // Never reuse a sibling output or sidecar: every invocation gets a fresh directory.
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|err| format!("获取应用数据目录失败：{}", err))?;
+    let output_dir = create_unique_parse_output_dir(&data_dir)?;
+    let output_path = output_dir.join("parsed.txt");
     let output_str = output_path.to_string_lossy().to_string();
 
     let mut cmd = tokio::process::Command::new(&exe);
@@ -482,50 +580,43 @@ async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseRes
 
     let stdout = decode_tool_output(&result.stdout);
     let stderr = decode_tool_output(&result.stderr);
+    let base_failure = |error: String| ParseResult {
+        success: false,
+        output: stdout.clone(),
+        summary: None,
+        error: Some(error),
+        output_path: None,
+        input_sha256: Some(input_sha256.clone()),
+        output_sha256: None,
+    };
 
     if !result.status.success() {
-        return Ok(ParseResult {
-            success: false,
-            output: stdout,
-            summary: None,
-            error: Some(stderr),
-        });
+        return Ok(base_failure(stderr));
     }
 
-    // Read the output file produced by eparser32; fall back to stdout
-    let output_content = if output_path.exists() {
-        let bytes = tokio::fs::read(&output_path)
-            .await
-            .map_err(|e| format!("Failed to read parser output: {}", e))?;
-        // Prefer valid UTF-8; fall back to GBK (common for 易语言 tooling)
-        match String::from_utf8(bytes.clone()) {
-            Ok(s) => s,
-            Err(_) => encoding_rs::GBK.decode(&bytes).0.to_string(),
-        }
-    } else {
-        stdout.clone()
+    let (output_content, output_sha256) = match read_verified_parser_output(
+        &input,
+        &input_sha256,
+        &output_path,
+    ) {
+        Ok(value) => value,
+        Err(error) => return Ok(base_failure(error)),
     };
 
-    // Optionally load a summary.json sidecar produced by the parser
-    let summary_path = input.with_extension("summary.json");
-    let summary: Option<serde_json::Value> = if summary_path.exists() {
-        tokio::fs::read(&summary_path)
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-    } else {
-        None
-    };
+    let summary_path = output_dir.join("summary.json");
+    let summary: Option<serde_json::Value> = tokio::fs::read(&summary_path)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
 
     Ok(ParseResult {
         success: true,
         output: output_content,
         summary,
-        error: if stderr.is_empty() {
-            None
-        } else {
-            Some(stderr)
-        },
+        error: (!stderr.is_empty()).then_some(stderr),
+        output_path: Some(output_path.to_string_lossy().to_string()),
+        input_sha256: Some(input_sha256),
+        output_sha256: Some(output_sha256),
     })
 }
 
@@ -539,6 +630,12 @@ pub struct CompileResult {
     pub stdout: String,
     pub stderr: String,
     pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -552,6 +649,62 @@ pub struct ECodeProjectResult {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ECodeDeclaration {
+    pub kind: String,
+    pub name: String,
+    pub signature: String,
+    pub line: usize,
+    pub fields: Vec<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ECodeProjectFile {
+    pub path: String,
+    pub relative_path: String,
+    pub kind: String,
+    pub bytes: u64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ECodeProjectObject {
+    pub path: String,
+    pub relative_path: String,
+    pub kind: String,
+    pub content: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ECodeCoverage {
+    #[serde(default)]
+    pub schema_version: u32,
+    pub complete: bool,
+    pub enumeration_complete: bool,
+    pub scan_limit: usize,
+    pub scanned_file_count: usize,
+    pub indexed_source_file_count: usize,
+    pub returned_source_file_count: usize,
+    pub omitted_source_file_count: usize,
+    pub skipped_module_file_count: usize,
+    pub failed_paths: Vec<serde_json::Value>,
+    pub truncation_reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ECodeSourceIndexEntry {
+    pub path: String,
+    pub relative_path: String,
+    pub kind: String,
+    pub bytes: u64,
+    pub assembly: Option<String>,
+    pub subprogram_names: Vec<String>,
+    pub declaration_names: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ECodeSubprogramSummary {
     pub name: String,
@@ -560,6 +713,10 @@ pub struct ECodeSubprogramSummary {
     pub line_count: usize,
     pub locals: Vec<String>,
     pub calls: Vec<String>,
+    #[serde(default)]
+    pub parameters: Vec<ECodeDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_note: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -573,10 +730,14 @@ pub struct ECodeSourceFileSummary {
     pub assembly: Option<String>,
     pub assembly_variables: Vec<String>,
     pub subprograms: Vec<ECodeSubprogramSummary>,
+    #[serde(default)]
+    pub declarations: Vec<ECodeDeclaration>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ECodeProjectMapResult {
+    #[serde(default)]
+    pub schema_version: u32,
     pub success: bool,
     pub ecode_dir: String,
     pub source_file_count: usize,
@@ -586,248 +747,23 @@ pub struct ECodeProjectMapResult {
     pub entrypoints: Vec<String>,
     pub recommended_read_order: Vec<String>,
     pub source_files: Vec<ECodeSourceFileSummary>,
+    #[serde(default)]
+    pub project_files: Vec<ECodeProjectFile>,
+    #[serde(default)]
+    pub source_index: Vec<ECodeSourceIndexEntry>,
+    #[serde(default)]
+    pub windows: Vec<ECodeProjectObject>,
+    #[serde(default)]
+    pub configurations: Vec<ECodeProjectObject>,
+    #[serde(default)]
+    pub module_references: Vec<ECodeProjectObject>,
+    #[serde(default)]
+    pub resources: Vec<ECodeProjectFile>,
+    #[serde(default)]
+    pub coverage: Option<ECodeCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_note: Option<String>,
     pub summary: String,
-}
-
-fn decode_text_file(path: &Path) -> Result<String, String> {
-    let bytes =
-        fs::read(path).map_err(|err| format!("读取文件失败 {}：{}", path.display(), err))?;
-    match String::from_utf8(bytes.clone()) {
-        Ok(text) => Ok(text),
-        Err(_) => Ok(encoding_rs::GBK.decode(&bytes).0.to_string()),
-    }
-}
-
-fn relative_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('/', "\\")
-}
-
-fn is_module_dir(path: &Path) -> bool {
-    path.file_name()
-        .map(|name| name.to_string_lossy() == "模块")
-        .unwrap_or(false)
-}
-
-fn is_ecode_source_file(path: &Path) -> bool {
-    path.file_name()
-        .map(|name| name.to_string_lossy().ends_with(".e.txt"))
-        .unwrap_or(false)
-}
-
-fn count_source_files(path: &Path) -> usize {
-    if path.is_file() {
-        return usize::from(is_ecode_source_file(path));
-    }
-
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-
-    entries
-        .flatten()
-        .map(|entry| count_source_files(&entry.path()))
-        .sum()
-}
-
-fn collect_ecode_source_files(
-    path: &Path,
-    include_modules: bool,
-    out: &mut Vec<PathBuf>,
-    skipped_module_file_count: &mut usize,
-) {
-    let Ok(entries) = fs::read_dir(path) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            if !include_modules && is_module_dir(&entry_path) {
-                *skipped_module_file_count += count_source_files(&entry_path);
-                continue;
-            }
-            collect_ecode_source_files(
-                &entry_path,
-                include_modules,
-                out,
-                skipped_module_file_count,
-            );
-        } else if is_ecode_source_file(&entry_path) {
-            out.push(entry_path);
-        }
-    }
-}
-
-fn ecode_file_kind(path: &Path) -> String {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-
-    if file_name.ends_with(".form.e.txt") {
-        "窗口程序集".to_string()
-    } else if file_name.ends_with(".class.e.txt") {
-        "类模块".to_string()
-    } else if file_name.ends_with(".static.e.txt") {
-        "程序集".to_string()
-    } else if file_name == "全局变量.e.txt" {
-        "全局变量".to_string()
-    } else if file_name == "常量.e.txt" {
-        "常量".to_string()
-    } else if file_name == "自定义类型.e.txt" {
-        "自定义类型".to_string()
-    } else {
-        "源码".to_string()
-    }
-}
-
-fn ecode_read_rank(relative_path: &str) -> usize {
-    let normalized = relative_path.replace('/', "\\");
-    if normalized == "全局变量.e.txt" || normalized.ends_with("\\全局变量.e.txt") {
-        return 0;
-    }
-    if normalized.contains("\\代码\\") && normalized.ends_with(".form.e.txt") {
-        return 1;
-    }
-    if normalized.contains("\\代码\\") && normalized.ends_with(".class.e.txt") {
-        return 2;
-    }
-    if normalized.contains("\\代码\\") && normalized.ends_with(".static.e.txt") {
-        return 3;
-    }
-    9
-}
-
-fn after_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let trimmed = line.trim_start();
-    trimmed.strip_prefix(prefix).map(str::trim)
-}
-
-fn split_e_signature_name(signature_tail: &str) -> String {
-    signature_tail
-        .split([',', '，'])
-        .next()
-        .unwrap_or(signature_tail)
-        .trim()
-        .to_string()
-}
-
-fn push_limited_unique(items: &mut Vec<String>, value: String, limit: usize) {
-    if value.trim().is_empty() || items.iter().any(|item| item == &value) || items.len() >= limit {
-        return;
-    }
-    items.push(value);
-}
-
-fn collect_line_calls(line: &str, calls: &mut Vec<String>) {
-    for marker in [" (", "（"] {
-        let mut start = 0;
-        while let Some(offset) = line[start..].find(marker) {
-            let marker_index = start + offset;
-            let before = line[..marker_index].trim_end();
-            let candidate = before
-                .split(|ch: char| {
-                    ch.is_whitespace() || ch == '＝' || ch == '=' || ch == '+' || ch == '＋'
-                })
-                .filter(|item| !item.trim().is_empty())
-                .last()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['.', ':', '：', '(', '（']);
-
-            if !candidate.is_empty()
-                && !candidate.starts_with('.')
-                && candidate.chars().count() <= 40
-                && (candidate.contains('_')
-                    || candidate.contains('.')
-                    || candidate
-                        .chars()
-                        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)))
-            {
-                push_limited_unique(calls, candidate.to_string(), 16);
-            }
-
-            start = marker_index + marker.len();
-        }
-    }
-}
-
-fn summarize_ecode_source_file(root: &Path, path: &Path) -> Result<ECodeSourceFileSummary, String> {
-    let content = decode_text_file(path)?;
-    let mut support_libraries = Vec::new();
-    let mut assembly = None;
-    let mut assembly_variables = Vec::new();
-    let mut subprograms: Vec<ECodeSubprogramSummary> = Vec::new();
-    let mut current_subprogram: Option<usize> = None;
-    let lines: Vec<&str> = content.lines().collect();
-
-    for (index, line) in lines.iter().enumerate() {
-        if let Some(name) = after_prefix(line, ".支持库") {
-            push_limited_unique(&mut support_libraries, name.to_string(), 80);
-            continue;
-        }
-
-        if let Some(name) = after_prefix(line, ".程序集变量") {
-            push_limited_unique(&mut assembly_variables, name.to_string(), 80);
-            continue;
-        }
-
-        if let Some(name) = after_prefix(line, ".程序集") {
-            if !line.trim_start().starts_with(".程序集变量") {
-                assembly = Some(split_e_signature_name(name));
-            }
-            continue;
-        }
-
-        if let Some(signature_tail) = after_prefix(line, ".子程序") {
-            let signature = line.trim().to_string();
-            subprograms.push(ECodeSubprogramSummary {
-                name: split_e_signature_name(signature_tail),
-                signature,
-                line: index + 1,
-                line_count: 0,
-                locals: Vec::new(),
-                calls: Vec::new(),
-            });
-            current_subprogram = Some(subprograms.len() - 1);
-            continue;
-        }
-
-        if let Some(local) = after_prefix(line, ".局部变量") {
-            if let Some(current) = current_subprogram {
-                push_limited_unique(&mut subprograms[current].locals, local.to_string(), 40);
-            }
-            continue;
-        }
-
-        if let Some(current) = current_subprogram {
-            collect_line_calls(line, &mut subprograms[current].calls);
-        }
-    }
-
-    for index in 0..subprograms.len() {
-        let start = subprograms[index].line;
-        let end = subprograms
-            .get(index + 1)
-            .map(|item| item.line.saturating_sub(1))
-            .unwrap_or(lines.len());
-        subprograms[index].line_count = end.saturating_sub(start).saturating_add(1);
-    }
-
-    Ok(ECodeSourceFileSummary {
-        path: path.to_string_lossy().to_string(),
-        relative_path: relative_path(root, path),
-        kind: ecode_file_kind(path),
-        chars: content.chars().count(),
-        lines: lines.len(),
-        support_libraries,
-        assembly_variables,
-        assembly,
-        subprograms,
-    })
 }
 
 #[tauri::command]
@@ -836,94 +772,11 @@ pub async fn summarize_ecode_project_for_agent(
     include_modules: Option<bool>,
     max_files: Option<usize>,
 ) -> Result<ECodeProjectMapResult, String> {
-    let root = PathBuf::from(&ecode_dir);
-    if !root.exists() {
-        return Err(format!("文本工程目录不存在：{}", root.display()));
-    }
-
-    let include_modules = include_modules.unwrap_or(false);
-    let max_files = max_files.unwrap_or(40).clamp(1, 500);
-    let mut source_paths = Vec::new();
-    let mut skipped_module_file_count = 0;
-    collect_ecode_source_files(
-        &root,
-        include_modules,
-        &mut source_paths,
-        &mut skipped_module_file_count,
-    );
-
-    source_paths.sort_by(|left, right| {
-        let left_rel = relative_path(&root, left);
-        let right_rel = relative_path(&root, right);
-        ecode_read_rank(&left_rel)
-            .cmp(&ecode_read_rank(&right_rel))
-            .then_with(|| left_rel.cmp(&right_rel))
-    });
-
-    let source_file_count = source_paths.len();
-    let mut support_libraries = BTreeSet::new();
-    let mut assemblies = BTreeSet::new();
-    let mut entrypoints = Vec::new();
-    let mut source_files = Vec::new();
-
-    for path in source_paths.iter().take(max_files) {
-        let summary = summarize_ecode_source_file(&root, path)?;
-        for item in &summary.support_libraries {
-            support_libraries.insert(item.clone());
-        }
-        if let Some(assembly) = &summary.assembly {
-            assemblies.insert(assembly.clone());
-        }
-        for subprogram in &summary.subprograms {
-            if subprogram.name.starts_with('_')
-                || subprogram.name.contains("创建完毕")
-                || subprogram.name.contains("被单击")
-                || subprogram.name.contains("周期事件")
-            {
-                push_limited_unique(
-                    &mut entrypoints,
-                    format!(
-                        "{}:{} {}",
-                        summary.relative_path, subprogram.line, subprogram.name
-                    ),
-                    40,
-                );
-            }
-        }
-        source_files.push(summary);
-    }
-
-    let recommended_read_order = source_files
-        .iter()
-        .take(12)
-        .map(|item| item.path.clone())
-        .collect::<Vec<_>>();
-    let subprogram_count = source_files
-        .iter()
-        .map(|item| item.subprograms.len())
-        .sum::<usize>();
-    let summary = format!(
-        "发现主工程源码文件 {} 个，本次摘要返回 {} 个，跳过模块源码 {} 个；程序集 {} 个，子程序 {} 个，支持库 {} 个。",
-        source_file_count,
-        source_files.len(),
-        skipped_module_file_count,
-        assemblies.len(),
-        subprogram_count,
-        support_libraries.len(),
-    );
-
-    Ok(ECodeProjectMapResult {
-        success: true,
-        ecode_dir: root.to_string_lossy().to_string(),
-        source_file_count,
-        skipped_module_file_count,
-        support_libraries: support_libraries.into_iter().collect(),
-        assemblies: assemblies.into_iter().collect(),
-        entrypoints,
-        recommended_read_order,
-        source_files,
-        summary,
-    })
+    crate::ecode_project::summarize(
+        Path::new(&ecode_dir),
+        include_modules.unwrap_or(false),
+        max_files,
+    )
 }
 
 fn e2txt_base_args() -> Vec<String> {
@@ -1387,6 +1240,8 @@ pub struct GuiProjectResult {
     layout_path: String,
     window_count: usize,
     control_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    library_binding: Option<crate::support_library::ExuiLibraryBinding>,
 }
 
 #[tauri::command]
@@ -1413,6 +1268,10 @@ pub async fn generate_gui_project(
             .join(format!("gui-{}", id));
         copy_dir_all(Path::new(&template), &work_dir)?;
         let layout_path = crate::gui_project::write_gui_project(&work_dir, &project)?;
+        let library_binding = if project.backend == "exui" {
+            let root = tools.e_root.path.as_deref().ok_or("内置易语言运行环境缺失，无法绑定EXUI库")?;
+            Some(crate::support_library::prepare_exui_binding(&work_dir, Path::new(root)).await?)
+        } else { None };
         write_ecode_module_refs(&work_dir, module_paths.as_deref().unwrap_or(&[]))?;
         let output = output_path
             .filter(|s| !s.trim().is_empty())
@@ -1425,6 +1284,7 @@ pub async fn generate_gui_project(
             layout_path,
             window_count: project.windows.len(),
             control_count: project.windows.iter().map(|w| w.controls.len()).sum(),
+            library_binding,
         })
     })
     .await
@@ -1490,9 +1350,10 @@ async fn compile_efile_inner(
     };
 
     let source = PathBuf::from(&source_path);
-    if !source.exists() {
+    if !source.is_file() {
         return Err(format!("Source file not found: {}", source_path));
     }
+    let input_sha256 = module_file_sha256(&source)?;
 
     let output = output_path
         .as_ref()
@@ -1542,9 +1403,21 @@ async fn compile_efile_inner(
     let mut stderr = decode_tool_output_with_preference(&result.stderr, true);
     let exit_code = result.status.code();
     let status_ok = result.status.success() || matches!(exit_code, Some(1));
-    let output_exists = pending.0.metadata().map(|m| m.len() > 0).unwrap_or(false);
-    if status_ok && output_exists {
+    let output_sha256 = hash_nonempty_pe_file(&pending.0).ok();
+    let output_exists = output_sha256.is_some();
+    let source_unchanged = module_file_sha256(&source)
+        .map(|hash| hash == input_sha256)
+        .unwrap_or(false);
+    if should_publish_compile(status_ok, source_unchanged, output_exists) {
         pending.publish(&output)?;
+    }
+    if status_ok && output_exists && !source_unchanged {
+        stderr = format!(
+            "编译期间源文件发生变化，拒绝发布结果。source={} input_sha256={} current_sha256={}",
+            source.display(),
+            input_sha256,
+            module_file_sha256(&source).unwrap_or_else(|_| "unavailable".into())
+        );
     }
 
     if !staged_modules.is_empty() {
@@ -1571,6 +1444,12 @@ async fn compile_efile_inner(
     }
 
     if status_ok && !output_exists {
+        if stderr.trim().is_empty() {
+            stderr = format!(
+                "ecl.exe 未生成有效PE目标 EXE：{}。",
+                pending.0.display()
+            );
+        }
         let detail = [stderr.trim(), stdout.trim()]
             .into_iter()
             .filter(|item| !item.is_empty())
@@ -1591,11 +1470,15 @@ async fn compile_efile_inner(
         );
     }
 
+    let success = should_publish_compile(status_ok, source_unchanged, output_exists);
     Ok(CompileResult {
-        success: status_ok && output_exists,
+        success,
         stdout,
         stderr,
-        output_path: (status_ok && output_exists).then(|| output.to_string_lossy().to_string()),
+        output_path: success.then(|| output.to_string_lossy().to_string()),
+        source_path: Some(source.to_string_lossy().to_string()),
+        input_sha256: Some(input_sha256),
+        output_sha256: success.then(|| output_sha256.unwrap_or_default()),
     })
 }
 
@@ -1640,6 +1523,75 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn parser_output_directory_is_unique_per_invocation() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp/yi-fixes/native")
+            .join(format!("parse-runs-{:016x}", rand::random::<u64>()));
+        let first = super::create_unique_parse_output_dir(&root).unwrap();
+        let second = super::create_unique_parse_output_dir(&root).unwrap();
+        assert_ne!(first, second);
+        fs::write(first.join("parsed.txt"), b"prior output").unwrap();
+        assert!(!second.join("parsed.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parser_output_verification_rejects_changed_input_and_empty_output() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp/yi-fixes/native")
+            .join(format!("parse-verify-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let input = root.join("input.e");
+        let output = root.join("parsed.txt");
+        fs::write(&input, b"input-v1").unwrap();
+        fs::write(&output, "parsed output").unwrap();
+        let identity = super::sha256_hex(&fs::read(&input).unwrap());
+        assert!(super::read_verified_parser_output(&input, "wrong-hash", &output).is_err());
+        fs::write(&output, b"").unwrap();
+        assert!(super::read_verified_parser_output(&input, &identity, &output).is_err());
+        fs::write(&output, "parsed output").unwrap();
+        fs::write(&input, b"input-v2").unwrap();
+        assert!(super::read_verified_parser_output(&input, &identity, &output).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parser_file_output_decodes_gbk_without_losing_content() {
+        let source = "解析器输出：窗口标题与命令参数";
+        let (encoded, _, invalid) = encoding_rs::GBK.encode(source);
+        assert!(!invalid);
+        assert_eq!(super::decode_tool_output(&encoded), source);
+    }
+
+    #[test]
+    fn compile_publish_gate_rejects_changed_input_or_invalid_output() {
+        assert!(super::should_publish_compile(true, true, true));
+        assert!(!super::should_publish_compile(true, false, true));
+        assert!(!super::should_publish_compile(true, true, false));
+        assert!(!super::should_publish_compile(false, true, true));
+    }
+
+    #[test]
+    fn compile_output_requires_real_mz_pe_signature_and_hashes_complete_file() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp/yi-fixes/native")
+            .join(format!("pe-probe-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let valid_path = root.join("valid.exe");
+        let invalid_path = root.join("invalid.exe");
+        let mut bytes = vec![0u8; 128];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        fs::write(&valid_path, &bytes).unwrap();
+        fs::write(&invalid_path, b"MZ but no PE header").unwrap();
+        assert!(super::is_mz_pe_image(&bytes));
+        assert_eq!(super::hash_nonempty_pe_file(&valid_path).unwrap(), super::sha256_hex(&bytes));
+        assert!(super::hash_nonempty_pe_file(&invalid_path).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn build_staging_preserves_old_artifact_until_new_output_exists() {
         let root =
             std::env::temp_dir().join(format!("eaicoding-artifact-{:016x}", rand::random::<u64>()));
@@ -1670,6 +1622,31 @@ mod tests {
         fs::write(&module, b"module contents").unwrap();
         super::stage_module_dependencies(&root, &[module.to_string_lossy().to_string()]).unwrap();
         assert_eq!(fs::read(&module).unwrap(), b"module contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_modules_rejects_same_name_with_different_hash() {
+        let root =
+            std::env::temp_dir().join(format!("eaicoding-module-conflict-{:016x}", rand::random::<u64>()));
+        let source_root = root.join("source");
+        let install_root = root.join("install");
+        fs::create_dir_all(source_root.join("ecom")).unwrap();
+        fs::create_dir_all(install_root.join("ecom")).unwrap();
+        let source = source_root.join("ecom/test.ec");
+        let target = install_root.join("ecom/test.ec");
+        fs::write(&source, b"new module").unwrap();
+        fs::write(&target, b"different installed module").unwrap();
+        let error = super::stage_module_dependencies(
+            &install_root,
+            &[source.to_string_lossy().to_string()],
+        )
+        .unwrap_err();
+        assert!(error.contains("source="));
+        assert!(error.contains("target="));
+        assert!(error.contains("source_sha256="));
+        assert!(error.contains("target_sha256="));
+        assert_eq!(fs::read(&target).unwrap(), b"different installed module");
         fs::remove_dir_all(root).unwrap();
     }
 

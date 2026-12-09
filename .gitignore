@@ -16,6 +16,7 @@ src-tauri/target/
 *.tsbuildinfo
 *.local
 *.exe
+!src-tauri/resources/eagent-tools/support-library/support-library-probe.exe
 *.pdb
 *.ilk
 *.obj

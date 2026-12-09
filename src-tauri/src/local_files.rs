@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
-static FILE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static FILE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn code_hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -52,21 +52,36 @@ pub async fn write_text_file(
     expected_hash: Option<String>,
 ) -> Result<WriteTextResult, String> {
     let _lock = FILE_WRITE_LOCK.lock().await;
-    if let Some(expected) = expected_hash {
-        let current = tokio::fs::read(&file_path)
-            .await
-            .map_err(|e| e.to_string())?;
-        if code_hash(&current) != expected {
-            return Err("源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into());
+    let path = PathBuf::from(&file_path);
+    let create_new = match tokio::fs::metadata(&path).await {
+        Ok(_) => {
+            let expected = expected_hash.ok_or_else(|| {
+                "expected_hash_required: 已有文件覆盖必须提供当前 code_hash".to_string()
+            })?;
+            let current = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("read_current_failed:{}", e))?;
+            if code_hash(&current) != expected {
+                return Err("conflict: 源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into());
+            }
+            false
         }
-    }
-    write_text_file_inner(file_path, content, encoding).await
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if expected_hash.is_some() {
+                return Err("not_found: expected_hash 指向的已有文件不存在".into());
+            }
+            true
+        }
+        Err(error) => return Err(format!("read_current_failed:{}", error)),
+    };
+    write_text_file_inner(file_path, content, encoding, create_new).await
 }
 
 async fn write_text_file_inner(
     file_path: String,
     content: String,
     encoding: Option<String>,
+    create_new: bool,
 ) -> Result<WriteTextResult, String> {
     let path = PathBuf::from(&file_path);
     // Capture both sides under FILE_WRITE_LOCK; never infer a baseline from a paged read.
@@ -109,9 +124,14 @@ async fn write_text_file_inner(
     } else {
         None
     };
-    tokio::fs::write(&path, bytes)
-        .await
-        .map_err(|err| format!("写入文件失败：{}", err))?;
+    use tokio::io::AsyncWriteExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true);
+    if create_new { options.create_new(true); } else { options.truncate(true); }
+    let mut file = options.open(&path).await
+        .map_err(|err| format!("write_conflict_or_failed:{}", err))?;
+    file.write_all(&bytes).await.map_err(|err| format!("写入文件失败：{}", err))?;
+    file.flush().await.map_err(|err| format!("刷新文件失败：{}", err))?;
 
     Ok(WriteTextResult {
         path: path.to_string_lossy().to_string(),
@@ -154,7 +174,7 @@ pub async fn read_text_file_for_agent(
 ) -> Result<ReadFileResult, String> {
     let path = PathBuf::from(&file_path);
     if !path.exists() {
-        return Err(format!("文件不存在：{}", file_path));
+        return Err(format!("not_found: 文件不存在：{}", file_path));
     }
 
     let raw = tokio::fs::read(&path)
@@ -298,7 +318,7 @@ pub async fn apply_text_patch_for_agent(
     let content = replace_unique(&source, &search, &replace)?;
     let changed = content != source;
     let written =
-        write_text_file_inner(file_path, content, encoding.or(Some(detected_encoding))).await?;
+        write_text_file_inner(file_path, content, encoding.or(Some(detected_encoding)), false).await?;
     let updated = tokio::fs::read(&written.path)
         .await
         .map_err(|e| e.to_string())?;
@@ -415,6 +435,22 @@ mod source_tests {
                 "外部编辑\n目标 ＝ 1"
             );
             std::fs::remove_file(path).unwrap();
+        });
+    }
+    #[test]
+    fn existing_file_requires_hash_but_new_file_allows_none() {
+        tauri::async_runtime::block_on(async {
+            let existing = std::env::temp_dir().join(format!("eaicoding-existing-{:016x}.txt", rand::random::<u64>()));
+            let existing_name = existing.to_string_lossy().to_string();
+            fs_write(&existing, "keep");
+            assert!(write_text_file(existing_name.clone(), "overwrite".into(), None, None).await.is_err());
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
+            std::fs::remove_file(&existing).unwrap();
+            let fresh = std::env::temp_dir().join(format!("eaicoding-new-{:016x}.txt", rand::random::<u64>()));
+            let fresh_name = fresh.to_string_lossy().to_string();
+            write_text_file(fresh_name, "created".into(), None, None).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "created");
+            std::fs::remove_file(fresh).unwrap();
         });
     }
     fn fs_write(path: &Path, content: &str) {

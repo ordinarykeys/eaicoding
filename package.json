@@ -43,7 +43,15 @@
     "prepare:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-installer.ps1",
     "test:model-providers": "node scripts/test-model-providers.mjs",
     "test:model-auth": "node scripts/test-model-auth.mjs",
-    "test:mcp-json": "node scripts/test-mcp-json.mjs"
+    "test:mcp-json": "node scripts/test-mcp-json.mjs",
+    "test:parse-output": "node scripts/test-parse-output.mjs",
+    "test:ecode-analysis": "node scripts/test-ecode-analysis.mjs",
+    "test:project-closed-loop": "node scripts/test-project-closed-loop.mjs",
+    "test:build-identity": "node scripts/test-build-identity.mjs",
+    "test:closed-loop-identity": "node scripts/test-closed-loop-identity.mjs",
+    "build:support-library-probe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-support-library-probe.ps1",
+    "test:exui-native": "node scripts/test-exui-toolchain.mjs",
+    "test:exui-metadata": "node scripts/test-exui-native.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.1.0",

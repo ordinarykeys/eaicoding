@@ -37,7 +37,7 @@ try {
         loader: 'js', resolveDir: root,
       }));
       b.onLoad({ filter: /[\\/]agent[\\/]runner\.ts$/ }, async ({ path: file }) => ({
-        contents: (await readFile(file, 'utf8')) + '\nexport { toolResultToMessage, shapeHistoryForLLM, makeAgentWorkflowState, evaluateContinueAfterFinalAnswer, shouldPrimeJingyiKnowledge, collectSuccessfulReadFilePaths, isSocialTurn, shouldRequireJingyiEvidence };',
+        contents: (await readFile(file, 'utf8')) + '\nexport { toolResultToMessage, shapeHistoryForLLM, makeAgentWorkflowState, evaluateContinueAfterFinalAnswer, shouldPrimeJingyiKnowledge, collectSuccessfulReadFilePaths, isSocialTurn, shouldRequireJingyiEvidence, collectBuildVerificationState };',
         loader: 'ts', resolveDir: path.dirname(file),
       }));
     } }],
@@ -71,24 +71,30 @@ try {
   assert.equal(api.collectSuccessfulReadFilePaths(traceOf([page(0, 50)])).size, 0);
   assert.equal(api.collectSuccessfulReadFilePaths(traceOf([page(0, 50), page(50, 50)])).size, 1);
   assert.equal(api.collectSuccessfulReadFilePaths(traceOf([page(0, 50), page(50, 50, 'new')])).size, 0);
+  const projectDir = 'D:\\fixture\\project';
+  const sourcePath = projectDir + '\\main.e';
+  const statePath = projectDir + '\\.eagent\\workflow.json';
+  const identity = { workflow_id: 'w1', workflow_state_path: statePath, ecode_dir: projectDir, source_path: sourcePath, output_path: projectDir + '\\main.exe' };
+  const start = step('start_project_closed_loop', { success: true, ...identity }, { ecode_dir: projectDir, goal: '优化' });
   for (const edit of ['save_text_file', 'apply_search_replace']) {
-    const t = traceOf([step('start_project_closed_loop'), step(edit), step('finish_project_closed_loop')]);
+    const t = traceOf([start, step(edit, { path: projectDir + '\\main.e.txt' }, { path: projectDir + '\\main.e.txt' }), step('finish_project_closed_loop', { success: true, ...identity }, { workflow_id: 'w1', workflow_state_path: statePath, ecode_dir: projectDir })]);
     assert.equal(api.evaluateContinueAfterFinalAnswer(t, '完成').shouldContinue, false);
-    t.steps.push(step(edit));
+    t.steps.push(step(edit, { path: projectDir + '\\main.e.txt' }, { path: projectDir + '\\main.e.txt' }));
     assert.equal(api.evaluateContinueAfterFinalAnswer(t, '完成').shouldContinue, true, 'a later edit invalidates a previous build');
   }
-  const gui = traceOf([step('generate_gui_project')]);
-  const guiBuilt = traceOf([step('generate_gui_project'), step('save_text_file'), step('build_ecode_project')]);
+  const gui = traceOf([step('generate_gui_project', { success: true, output_path: sourcePath, ecode_dir: projectDir }, { output_path: sourcePath, project: { backend: 'native' } })]);
+  const guiBuilt = traceOf([step('generate_gui_project', { success: true, output_path: sourcePath, ecode_dir: projectDir }, { output_path: sourcePath, project: { backend: 'native' } }), step('save_text_file', { path: projectDir + '\\main.e.txt' }, { path: projectDir + '\\main.e.txt' }), step('build_ecode_project', { success: true, ...identity }, { ecode_dir: projectDir })]);
   assert.equal(api.evaluateContinueAfterFinalAnswer(guiBuilt, '完成').shouldContinue, false, 'combined build already includes compilation');
-  guiBuilt.steps.push(step('apply_search_replace'));
+  guiBuilt.steps.push(step('apply_search_replace', { path: projectDir + '\\main.e.txt' }, { path: projectDir + '\\main.e.txt' }));
   assert.equal(api.evaluateContinueAfterFinalAnswer(guiBuilt, '完成').shouldContinue, true, 'a combined build still cannot verify later edits');
-  const failedBuilds = traceOf([step('save_text_file'), ...Array.from({ length: 3 }, () => step('build_ecode_project', { success: false, stderr: 'syntax error' }))]);
+  const failedBuilds = traceOf([start, step('save_text_file', { path: projectDir + '\\main.e.txt' }, { path: projectDir + '\\main.e.txt' }), ...Array.from({ length: 3 }, () => step('build_ecode_project', { success: false, ...identity, stderr: 'syntax error' }, { ecode_dir: projectDir }))]);
   assert.equal(api.evaluateContinueAfterFinalAnswer(failedBuilds, '构建失败，尚未生成可运行程序。').shouldContinue, false, 'failed builds stop at the retry budget');
-  failedBuilds.steps.push(step('apply_search_replace'));
+  failedBuilds.steps.push(step('apply_search_replace', { path: projectDir + '\\main.e.txt' }, { path: projectDir + '\\main.e.txt' }));
   assert.equal(api.evaluateContinueAfterFinalAnswer(failedBuilds, '完成').shouldContinue, true, 'new edits still need a new build');
-  assert.equal(api.evaluateContinueAfterFinalAnswer(gui, '完成').shouldContinue, true);
-  gui.steps.push(step('compile_efile'));
-  assert.equal(api.evaluateContinueAfterFinalAnswer(gui, '完成').shouldContinue, false);
+  const generated = traceOf([step('generate_gui_project', { success: true, output_path: sourcePath, ecode_dir: projectDir }, { output_path: sourcePath, project: { backend: 'native' } })]);
+  assert.equal(api.evaluateContinueAfterFinalAnswer(generated, '完成').shouldContinue, true);
+  generated.steps.push(step('compile_efile', { success: true, source_path: sourcePath, output_path: projectDir + '\\main.exe' }, { target_path: sourcePath }));
+  assert.equal(api.evaluateContinueAfterFinalAnswer(generated, '完成').shouldContinue, false);
   console.log('PASS exact source pages, recent history, retrieval intent, hash-aware coverage and latest-edit build guard');
 
   const migrate = api.useSettingsStore.persist.getOptions().migrate;
@@ -338,7 +344,7 @@ try {
     const projectDir = 'D:/fixture/login-project';
     const sourcePath = projectDir + '/代码/窗口程序集_启动窗口.form.e.txt';
     mockIPC((cmd, args) => {
-      if (cmd === 'generate_gui_project') return { success: true, ecode_dir: projectDir, output_path: projectDir + '/登录窗口.e' };
+      if (cmd === 'generate_gui_project') return { success: true, ecode_dir: projectDir, output_path: projectDir + '/最新登录窗口.e' };
       if (cmd === 'read_text_file_for_agent') return { path: args.filePath, content: 'metadata', encoding: 'utf-8', bytes: 8, truncated: false };
       if (cmd === 'write_text_file') return { path: args.filePath, bytes: args.content.length };
       if (cmd === 'generate_efile_from_ecode') { builds++; return { success: true, output_path: projectDir + '/最新登录窗口.e', stdout: 'SUCC:', stderr: '', files: [] }; }
@@ -353,7 +359,7 @@ try {
       if (rounds < mutations) return response(JSON.stringify({ tool_calls: [{ name: 'read_file', arguments: { file_path: projectDir + '/metadata-' + rounds + '.json' } }] }));
       if (rounds === mutations) return response(JSON.stringify({ tool_calls: [{ name: 'save_text_file', arguments: { path: sourcePath, content: code } }] }));
       if (rounds === mutations + 1) {
-        assert.match(body.messages.at(-1).content, /最新源码修改尚未验证/);
+        assert.match(body.messages.at(-1).content, /compile_efile/);
         return response(JSON.stringify({ tool_calls: [{ name: 'build_ecode_project', arguments: { ecode_dir: projectDir } }] }));
       }
       assert.equal(builds, 1);

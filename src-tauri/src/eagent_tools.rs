@@ -39,8 +39,22 @@ pub struct EAgentTools {
     pub static_lib_dir: ToolCheck,
 }
 
+fn tool_present(path: &Path) -> bool {
+    let requires_file = path.extension().is_some_and(|ext| {
+        matches!(
+            ext.to_string_lossy().to_ascii_lowercase().as_str(),
+            "exe" | "dll" | "fne" | "zip"
+        )
+    });
+    path.metadata()
+        .map(|metadata| {
+            (!requires_file && metadata.is_dir()) || (metadata.is_file() && metadata.len() > 0)
+        })
+        .unwrap_or(false)
+}
+
 fn tool_check(path: Option<PathBuf>, reason: Option<String>) -> ToolCheck {
-    let exists = path.as_ref().is_some_and(|item| item.exists());
+    let exists = path.as_ref().is_some_and(|item| tool_present(item));
     ToolCheck {
         path: path.map(|item| item.to_string_lossy().to_string()),
         exists,
@@ -64,11 +78,12 @@ fn find_local_root() -> Option<PathBuf> {
 
     for candidate in candidates {
         for ancestor in candidate.ancestors() {
-            if ancestor
-                .join("tauri-app")
-                .join("src-tauri")
-                .join("tauri.conf.json")
-                .exists()
+            if ancestor.join("src-tauri").join("tauri.conf.json").is_file()
+                || ancestor
+                    .join("tauri-app")
+                    .join("src-tauri")
+                    .join("tauri.conf.json")
+                    .exists()
                 || ancestor.join("AGENTS.md").exists() && ancestor.join("tauri-app").exists()
                 || ancestor
                     .join("build")
@@ -112,16 +127,46 @@ fn app_tools_root(app: &AppHandle) -> Option<PathBuf> {
         .map(|path| path.join("eagent-tools"))
 }
 
+fn local_resource_tools_root(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("src-tauri/resources/eagent-tools"),
+        root.join("tauri-app/src-tauri/resources/eagent-tools"),
+    ]
+    .into_iter()
+    .find(|path| path.is_dir())
+}
+
+fn cached_tools_present(tools: &EAgentTools) -> bool {
+    [
+        &tools.ebuild_exe,
+        &tools.e2txt_exe,
+        &tools.ecode_template_dir,
+        &tools.eparser_exe,
+        &tools.eparser_dll,
+        &tools.e_root,
+        &tools.ecl_exe,
+        &tools.e_exe,
+        &tools.el_exe,
+        &tools.link_dll,
+        &tools.vc_link_exe,
+        &tools.static_lib_dir,
+    ]
+    .into_iter()
+    .all(|tool| {
+        tool.exists
+            && tool
+                .path
+                .as_ref()
+                .is_some_and(|path| tool_present(Path::new(path)))
+    })
+}
+
 #[cfg(debug_assertions)]
 fn dev_resource_path(relative: &str) -> Option<PathBuf> {
     find_local_root().and_then(|root| {
-        let path = root
-            .join("tauri-app")
-            .join("src-tauri")
-            .join("resources")
-            .join("eagent-tools")
-            .join(relative);
-        path.exists().then_some(path)
+        local_resource_tools_root(&root)
+            .map(|tools| tools.join(relative))
+            .filter(|path| tool_present(path))
     })
 }
 
@@ -191,18 +236,14 @@ fn ensure_bundled_eroot(app: &AppHandle) -> Option<PathBuf> {
 #[tauri::command]
 pub fn detect_eagent_tools(app: AppHandle) -> EAgentTools {
     if let Ok(cache) = DETECTED_TOOLS.lock() {
-        if let Some(tools) = cache.as_ref() {
+        if let Some(tools) = cache.as_ref().filter(|tools| cached_tools_present(tools)) {
             return tools.clone();
         }
     }
 
     let tools = detect_eagent_tools_uncached(&app);
 
-    let complete = tools.ebuild_exe.exists
-        && tools.e2txt_exe.exists
-        && tools.ecode_template_dir.exists
-        && tools.e_root.exists
-        && tools.ecl_exe.exists;
+    let complete = cached_tools_present(&tools);
     if complete {
         if let Ok(mut cache) = DETECTED_TOOLS.lock() {
             *cache = Some(tools.clone());
@@ -220,13 +261,8 @@ fn detect_eagent_tools_uncached(app: &AppHandle) -> EAgentTools {
     let root: Option<PathBuf> = None;
 
     let bundled_root = resource_tools_root(app).or_else(|| {
-        root.as_ref().map(|project_root| {
-            project_root
-                .join("tauri-app")
-                .join("src-tauri")
-                .join("resources")
-                .join("eagent-tools")
-        })
+        root.as_ref()
+            .and_then(|project_root| local_resource_tools_root(project_root))
     });
 
     let bundled_eparser_exe = bundled_or_local_resource(app, r"eparser32\eparser32.exe");
@@ -276,5 +312,28 @@ fn detect_eagent_tools_uncached(app: &AppHandle) -> EAgentTools {
             Some("未找到 VC98linker\\bin\\link.exe".to_string()),
         ),
         static_lib_dir: tool_check(static_lib_dir, Some("未找到 static_lib".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn current_checkout_resources_and_nonempty_tools_are_detected() {
+        let root =
+            std::env::temp_dir().join(format!("eaicoding-tools-{:016x}", rand::random::<u64>()));
+        let tools = root.join("src-tauri/resources/eagent-tools");
+        fs::create_dir_all(&tools).unwrap();
+        assert_eq!(local_resource_tools_root(&root), Some(tools.clone()));
+        let executable = tools.join("probe.exe");
+        fs::write(&executable, []).unwrap();
+        assert!(!tool_check(Some(executable.clone()), None).exists);
+        fs::write(&executable, [77, 90]).unwrap();
+        assert!(tool_check(Some(executable.clone()), None).exists);
+        fs::remove_file(&executable).unwrap();
+        assert!(!tool_present(&executable));
+        fs::create_dir(&executable).unwrap();
+        assert!(!tool_present(&executable));
+        fs::remove_dir_all(&root).unwrap();
     }
 }
