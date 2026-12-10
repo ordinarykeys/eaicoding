@@ -114,30 +114,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|err| format!("创建目录失败 {}：{}", to.display(), err))?;
-    for entry in
-        fs::read_dir(from).map_err(|err| format!("读取目录失败 {}：{}", from.display(), err))?
-    {
-        let entry = entry.map_err(|err| format!("读取目录项失败：{}", err))?;
-        let source = entry.path();
-        let target = to.join(entry.file_name());
-        if source.is_dir() {
-            copy_dir_all(&source, &target)?;
-        } else {
-            fs::copy(&source, &target).map_err(|err| {
-                format!(
-                    "复制文件失败 {} -> {}：{}",
-                    source.display(),
-                    target.display(),
-                    err
-                )
-            })?;
-        }
-    }
-    Ok(())
-}
-
 // Always build into a fresh sibling. Existing user artifacts never count as
 // evidence of success and survive a failed or cancelled compiler invocation.
 struct PendingArtifact(PathBuf);
@@ -151,7 +127,8 @@ impl PendingArtifact {
         )))
     }
     fn publish(&self, output: &Path) -> Result<(), String> {
-        fs::copy(&self.0, output)
+        // The pending file is a sibling, so replacement stays on the same volume.
+        fs::rename(&self.0, output)
             .map_err(|e| format!("保存构建结果失败 {}：{}", output.display(), e))?;
         Ok(())
     }
@@ -159,6 +136,21 @@ impl PendingArtifact {
 impl Drop for PendingArtifact {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct PendingDirectory(PathBuf);
+impl PendingDirectory {
+    fn new(output: &Path) -> Result<Self, String> {
+        let path =
+            output.with_file_name(format!("eaicoding-unpack-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&path).map_err(|error| format!("创建临时解包目录失败：{error}"))?;
+        Ok(Self(path))
+    }
+}
+impl Drop for PendingDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -226,14 +218,15 @@ async fn wait_for_path_async(path: &Path, timeout: Duration, poll_interval: Dura
 }
 
 fn module_file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| format!("读取文件失败 {}：{}", path.display(), error))?;
+    let bytes =
+        fs::read(path).map_err(|error| format!("读取文件失败 {}：{}", path.display(), error))?;
     Ok(sha256_hex(&bytes))
 }
 
 fn stage_module_file(source: &Path, target: &Path) -> Result<(), String> {
     use std::io::Write;
-    let source_bytes = fs::read(source)
-        .map_err(|err| format!("读取模块失败 {}：{}", source.display(), err))?;
+    let source_bytes =
+        fs::read(source).map_err(|err| format!("读取模块失败 {}：{}", source.display(), err))?;
     let source_hash = sha256_hex(&source_bytes);
     let check_existing = || -> Result<(), String> {
         let target_bytes = fs::read(target)
@@ -248,10 +241,21 @@ fn stage_module_file(source: &Path, target: &Path) -> Result<(), String> {
         Ok(())
     };
     // create_new closes the check/copy race: an existing file is never overwritten.
-    let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(target) {
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return check_existing(),
-        Err(error) => return Err(format!("放置模块失败 {} -> {}：{}", source.display(), target.display(), error)),
+        Err(error) => {
+            return Err(format!(
+                "放置模块失败 {} -> {}：{}",
+                source.display(),
+                target.display(),
+                error
+            ))
+        }
     };
     if let Err(error) = file.write_all(&source_bytes).and_then(|_| file.flush()) {
         drop(file);
@@ -261,17 +265,30 @@ fn stage_module_file(source: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stage_module_dependencies(e_root: &Path, module_paths: &[String]) -> Result<Vec<String>, String> {
-    if module_paths.is_empty() { return Ok(Vec::new()); }
+fn stage_module_dependencies(
+    e_root: &Path,
+    module_paths: &[String],
+) -> Result<Vec<String>, String> {
+    if module_paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let ecom_dir = e_root.join("ecom");
     fs::create_dir_all(&ecom_dir)
         .map_err(|err| format!("创建模块目录失败 {}：{}", ecom_dir.display(), err))?;
     let mut staged = Vec::new();
     for module_path in module_paths {
         let source = PathBuf::from(module_path);
-        if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fne")) { continue; }
-        if !source.is_file() { return Err(format!("模块文件不存在：{}", source.display())); }
-        let file_name = source.file_name()
+        if source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("fne"))
+        {
+            continue;
+        }
+        if !source.is_file() {
+            return Err(format!("模块文件不存在：{}", source.display()));
+        }
+        let file_name = source
+            .file_name()
             .ok_or_else(|| format!("无法识别模块文件名：{}", source.display()))?;
         let target = ecom_dir.join(file_name);
         stage_module_file(&source, &target)?;
@@ -280,62 +297,8 @@ fn stage_module_dependencies(e_root: &Path, module_paths: &[String]) -> Result<V
     Ok(staged)
 }
 
-fn module_display_name(source: &Path) -> String {
-    let stem = source
-        .file_stem()
-        .map(|item| item.to_string_lossy().to_string())
-        .unwrap_or_else(|| "模块".to_string());
-
-    if stem.contains("精易") {
-        "精易模块".to_string()
-    } else {
-        stem
-    }
-}
-
-fn escape_json_string(value: &str) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .trim_matches('"')
-        .to_string()
-}
-
-fn write_ecode_module_refs(
-    ecode_dir: &Path,
-    module_paths: &[String],
-) -> Result<Vec<String>, String> {
-    if module_paths.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let module_dir = ecode_dir.join("模块");
-    fs::create_dir_all(&module_dir)
-        .map_err(|err| format!("创建模块引用目录失败 {}：{}", module_dir.display(), err))?;
-
-    let mut refs = Vec::new();
-    for module_path in module_paths {
-        let source = PathBuf::from(module_path);
-        if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fne")) { continue; }
-        if !source.exists() {
-            return Err(format!("模块文件不存在：{}", source.display()));
-        }
-
-        let display_name = module_display_name(&source);
-        let desc_path = module_dir.join(format!("{}.desc.json", display_name));
-        let content = format!(
-            "{{\n    \"Source\": \"{}\"\n}}\n",
-            escape_json_string(&source.to_string_lossy())
-        );
-        fs::write(&desc_path, content)
-            .map_err(|err| format!("写入模块引用失败 {}：{}", desc_path.display(), err))?;
-        refs.push(desc_path.to_string_lossy().to_string());
-    }
-
-    Ok(refs)
-}
-
 fn normalize_e_code_for_template(code: &str) -> String {
-    let trimmed = code.trim();
+    let trimmed = code.trim_start_matches('\u{feff}').trim();
     if trimmed.contains(".版本") && trimmed.contains(".程序集") {
         return trimmed.to_string();
     }
@@ -425,7 +388,11 @@ fn create_unique_parse_output_dir(root: &Path) -> Result<PathBuf, String> {
     let runs = root.join("parse-runs");
     fs::create_dir_all(&runs).map_err(|err| format!("创建解析输出目录失败：{}", err))?;
     for _ in 0..8 {
-        let path = runs.join(format!("{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        let path = runs.join(format!(
+            "{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -437,38 +404,67 @@ fn create_unique_parse_output_dir(root: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 fn is_mz_pe_image(bytes: &[u8]) -> bool {
-    if bytes.len() < 64 || &bytes[..2] != b"MZ" { return false; }
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+        return false;
+    }
     let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
     bytes.get(offset..offset.saturating_add(4)) == Some(b"PE\0\0")
 }
 
-fn should_publish_compile(status_ok: bool, source_unchanged: bool, output_is_valid_pe: bool) -> bool {
+fn should_publish_compile(
+    status_ok: bool,
+    source_unchanged: bool,
+    output_is_valid_pe: bool,
+) -> bool {
     status_ok && source_unchanged && output_is_valid_pe
 }
 
 fn hash_nonempty_pe_file(path: &Path) -> Result<String, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(path).map_err(|err| format!("读取构建产物失败 {}：{}", path.display(), err))?;
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("读取构建产物失败 {}：{}", path.display(), err))?;
     let length = file.metadata().map_err(|err| err.to_string())?.len();
-    if length < 64 { return Err(format!("构建产物不是有效PE文件（长度不足）：{}", path.display())); }
+    if length < 64 {
+        return Err(format!(
+            "构建产物不是有效PE文件（长度不足）：{}",
+            path.display()
+        ));
+    }
     let mut header = [0u8; 64];
-    file.read_exact(&mut header).map_err(|err| err.to_string())?;
-    if &header[..2] != b"MZ" { return Err(format!("构建产物缺少MZ签名：{}", path.display())); }
-    let offset = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
-    if offset.saturating_add(4) > length { return Err(format!("构建产物PE头偏移越界：{}", path.display())); }
-    file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+    file.read_exact(&mut header)
+        .map_err(|err| err.to_string())?;
+    if &header[..2] != b"MZ" {
+        return Err(format!("构建产物缺少MZ签名：{}", path.display()));
+    }
+    let offset =
+        u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
+    if offset.saturating_add(4) > length {
+        return Err(format!("构建产物PE头偏移越界：{}", path.display()));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| err.to_string())?;
     let mut signature = [0u8; 4];
-    file.read_exact(&mut signature).map_err(|err| err.to_string())?;
-    if &signature != b"PE\0\0" { return Err(format!("构建产物缺少PE签名：{}", path.display())); }
-    file.seek(SeekFrom::Start(0)).map_err(|err| err.to_string())?;
+    file.read_exact(&mut signature)
+        .map_err(|err| err.to_string())?;
+    if &signature != b"PE\0\0" {
+        return Err(format!("构建产物缺少PE签名：{}", path.display()));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| err.to_string())?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer).map_err(|err| err.to_string())?;
-        if read == 0 { break; }
+        if read == 0 {
+            break;
+        }
         digest.update(&buffer[..read]);
     }
-    Ok(digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn read_verified_parser_output(
@@ -476,14 +472,21 @@ fn read_verified_parser_output(
     input_sha256: &str,
     output_path: &Path,
 ) -> Result<(String, String), String> {
-    let current_input = fs::read(input)
-        .map_err(|error| format!("无法复核解析输入身份：{}", error))?;
+    let current_input =
+        fs::read(input).map_err(|error| format!("无法复核解析输入身份：{}", error))?;
     if sha256_hex(&current_input) != input_sha256 {
         return Err("解析期间输入文件发生变化，已拒绝返回结果".into());
     }
-    let bytes = fs::read(output_path)
-        .map_err(|error| format!("解析器未生成本次输出文件 {}：{}", output_path.display(), error))?;
-    if bytes.is_empty() { return Err("解析器返回成功但本次输出文件为空".into()); }
+    let bytes = fs::read(output_path).map_err(|error| {
+        format!(
+            "解析器未生成本次输出文件 {}：{}",
+            output_path.display(),
+            error
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err("解析器返回成功但本次输出文件为空".into());
+    }
     let output_sha256 = sha256_hex(&bytes);
     let output = decode_tool_output(&bytes);
     if output.trim_start_matches('﻿').trim().is_empty() {
@@ -550,14 +553,11 @@ async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseRes
         return Ok(base_failure(stderr));
     }
 
-    let (output_content, output_sha256) = match read_verified_parser_output(
-        &input,
-        &input_sha256,
-        &output_path,
-    ) {
-        Ok(value) => value,
-        Err(error) => return Ok(base_failure(error)),
-    };
+    let (output_content, output_sha256) =
+        match read_verified_parser_output(&input, &input_sha256, &output_path) {
+            Ok(value) => value,
+            Err(error) => return Ok(base_failure(error)),
+        };
 
     let summary_path = output_dir.join("summary.json");
     let summary: Option<serde_json::Value> = tokio::fs::read(&summary_path)
@@ -735,20 +735,14 @@ pub async fn summarize_ecode_project_for_agent(
     )
 }
 
-fn e2txt_base_args() -> Vec<String> {
-    vec![
-        "-log".to_string(),
-        "-enc".to_string(),
-        "UTF-8".to_string(),
-        "-ns".to_string(),
-        "2".to_string(),
-        "-e".to_string(),
-    ]
-}
-
 fn validate_ecode_project_before_generate(ecode_dir: &Path) -> Result<(), String> {
     let mut findings = Vec::new();
-    validate_ecode_source_declarations(ecode_dir, ecode_dir, &mut findings)?;
+    let source_dir = if crate::epackager::is_project(ecode_dir) {
+        ecode_dir.join("src")
+    } else {
+        ecode_dir.to_path_buf()
+    };
+    validate_ecode_source_declarations(ecode_dir, &source_dir, &mut findings)?;
 
     if findings.is_empty() {
         Ok(())
@@ -758,71 +752,6 @@ fn validate_ecode_project_before_generate(ecode_dir: &Path) -> Result<(), String
             findings.join("\n")
         ))
     }
-}
-
-fn normalize_ecode_project_text_files(ecode_dir: &Path) -> Result<(), String> {
-    normalize_ecode_text_file_line_endings(ecode_dir)?;
-    Ok(())
-}
-
-/// True if the file contains any line ending that is not already CRLF:
-/// a bare LF (not preceded by CR) or a bare CR (not followed by LF).
-fn has_non_crlf_line_ending(bytes: &[u8]) -> bool {
-    for (index, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'\n' => {
-                if index == 0 || bytes[index - 1] != b'\r' {
-                    return true;
-                }
-            }
-            b'\r' => {
-                if index + 1 >= bytes.len() || bytes[index + 1] != b'\n' {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn normalize_ecode_text_file_line_endings(dir: &Path) -> Result<(), String> {
-    for entry in
-        fs::read_dir(dir).map_err(|err| format!("读取目录失败 {}：{}", dir.display(), err))?
-    {
-        let entry = entry.map_err(|err| format!("读取目录项失败：{}", err))?;
-        let path = entry.path();
-        if path.is_dir() {
-            normalize_ecode_text_file_line_endings(&path)?;
-            continue;
-        }
-
-        let Some(file_name) = path.file_name().and_then(|item| item.to_str()) else {
-            continue;
-        };
-        if !(file_name.ends_with(".e.txt")
-            || file_name.ends_with(".config.json")
-            || file_name.ends_with(".desc.json")
-            || file_name.ends_with(".list.txt"))
-        {
-            continue;
-        }
-
-        let bytes =
-            fs::read(&path).map_err(|err| format!("读取文件失败 {}：{}", path.display(), err))?;
-        if !has_non_crlf_line_ending(&bytes) {
-            // Already pure CRLF (or no line breaks) — skip the decode/rewrite.
-            continue;
-        }
-        let text = decode_tool_output(&bytes);
-        let normalized = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', "\r\n");
-        fs::write(&path, normalized.as_bytes())
-            .map_err(|err| format!("写入规范化文本失败 {}：{}", path.display(), err))?;
-    }
-    Ok(())
 }
 
 fn validate_ecode_source_declarations(
@@ -843,7 +772,7 @@ fn validate_ecode_source_declarations(
         let Some(file_name) = path.file_name().and_then(|item| item.to_str()) else {
             continue;
         };
-        if !file_name.ends_with(".e.txt") {
+        if !file_name.ends_with(".txt") {
             continue;
         }
 
@@ -905,52 +834,6 @@ fn declaration_line_has_initializer(line: &str) -> bool {
     false
 }
 
-fn e2txt_succeeded(exit_ok: bool, stdout: &str, stderr: &str) -> bool {
-    // e2txt can report SUCC and emit a .e after dropping invalid event code.
-    // Its parser error records must invalidate that output, even on exit 0.
-    let has_parser_error = stdout.lines().chain(stderr.lines()).any(|line| {
-        let lower = line.trim().to_ascii_lowercase();
-        let tagged_error = lower
-            .split_once('[')
-            .map(|(_, level)| {
-                level.starts_with("错误]")
-                    || level.starts_with("error]")
-                    || level.starts_with("fatal]")
-            })
-            .unwrap_or(false);
-        tagged_error
-            || lower.starts_with("err:")
-            || lower.starts_with("error:")
-            || lower.starts_with("fatal:")
-    });
-    exit_ok && (stdout.contains("SUCC:") || stderr.contains("SUCC:")) && !has_parser_error
-}
-
-async fn run_e2txt(
-    e2txt: &str,
-    e_root: &Path,
-    args: Vec<String>,
-    current_dir: Option<&Path>,
-) -> Result<(bool, String, String), String> {
-    let cache = e_root.parent().ok_or("随包运行目录无效")?.join("e2txt-bound");
-    let bound = crate::e2txt_environment::prepare(Path::new(e2txt), &cache)?;
-    let mut cmd = tokio::process::Command::new(bound);
-    cmd.env("EAICODING_E_ROOT", e_root);
-    cmd.args(&args);
-    if let Some(current_dir) = current_dir {
-        cmd.current_dir(current_dir);
-    }
-
-    let output = hide_window(&mut cmd)
-        .output()
-        .await
-        .map_err(|err| format!("启动 e2txt 失败：{}", err))?;
-    let stdout = decode_tool_output(&output.stdout);
-    let stderr = decode_tool_output(&output.stderr);
-    let success = e2txt_succeeded(output.status.success(), &stdout, &stderr);
-    Ok((success, stdout, stderr))
-}
-
 #[tauri::command]
 pub async fn export_efile_to_ecode(
     app: AppHandle,
@@ -972,10 +855,10 @@ async fn export_efile_to_ecode_inner(
 ) -> Result<ECodeProjectResult, String> {
     let _environment = crate::env_sync::environment_guard().await;
     let detected = detect_eagent_tools(app.clone());
-    let e2txt = detected
-        .e2txt_exe
+    let packager = detected
+        .epackager_exe
         .path
-        .ok_or_else(|| "内置 e2txt.exe 缺失，请重新安装应用".to_string())?;
+        .ok_or_else(|| "内置 e-packager.exe 缺失，请重新安装应用".to_string())?;
 
     let source = PathBuf::from(&source_path);
     if !source.exists() {
@@ -986,25 +869,42 @@ async fn export_efile_to_ecode_inner(
         Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
         _ => default_exported_ecode_dir(&app, &source)?,
     };
-    fs::create_dir_all(&ecode_dir)
-        .map_err(|err| format!("创建文本工程目录失败 {}：{}", ecode_dir.display(), err))?;
-
-    let mut args = e2txt_base_args();
-    args.extend([
-        "-src".to_string(),
-        source.to_string_lossy().to_string(),
-        "-dst".to_string(),
-        ecode_dir.to_string_lossy().to_string(),
-        "-mode".to_string(),
-        "e2t".to_string(),
-    ]);
-
-    let current_dir = PathBuf::from(&e2txt)
-        .parent()
-        .map(|path| path.to_path_buf());
+    ensure_parent_dir(&ecode_dir)?;
+    if ecode_dir.exists()
+        && fs::read_dir(&ecode_dir)
+            .map_err(|error| error.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err("导出目录已有内容，请选择新的目录，避免覆盖现有工程".into());
+    }
+    let pending_dir = PendingDirectory::new(&ecode_dir)?;
+    let input_sha256 = module_file_sha256(&source)?;
+    let args = vec![
+        "unpack".into(),
+        source.to_string_lossy().into_owned(),
+        pending_dir.0.to_string_lossy().into_owned(),
+        "--no-tool-output".into(),
+    ];
     let e_root = detected.e_root.path.ok_or("随包易语言环境缺失")?;
     crate::support_library::prepare_efile_libraries(&app, &source, Path::new(&e_root))?;
-    let (success, stdout, stderr) = run_e2txt(&e2txt, Path::new(&e_root), args, current_dir.as_deref()).await?;
+    let (success, stdout, stderr) = crate::epackager::run(
+        Path::new(&packager),
+        Path::new(&e_root),
+        &args,
+        &pending_dir.0,
+    )
+    .await?;
+    let success = success
+        && crate::epackager::is_project(&pending_dir.0)
+        && input_sha256 == module_file_sha256(&source)?;
+    if success {
+        if ecode_dir.exists() {
+            fs::remove_dir(&ecode_dir).map_err(|error| error.to_string())?;
+        }
+        fs::rename(&pending_dir.0, &ecode_dir)
+            .map_err(|error| format!("保存解包工程失败：{error}"))?;
+    }
 
     Ok(ECodeProjectResult {
         success,
@@ -1038,27 +938,19 @@ async fn generate_efile_from_ecode_inner(
 ) -> Result<ECodeProjectResult, String> {
     let _environment = crate::env_sync::environment_guard().await;
     let detected = detect_eagent_tools(app.clone());
-    let e2txt = detected
-        .e2txt_exe
+    let packager = detected
+        .epackager_exe
         .path
-        .ok_or_else(|| "内置 e2txt.exe 缺失，请重新安装应用".to_string())?;
+        .ok_or_else(|| "内置 e-packager.exe 缺失，请重新安装应用".to_string())?;
 
     let ecode_dir = PathBuf::from(&ecode_dir);
     if !ecode_dir.exists() {
         return Err(format!("文本工程目录不存在：{}", ecode_dir.display()));
     }
-    if let Err(err) = validate_ecode_project_before_generate(&ecode_dir) {
-        return Ok(ECodeProjectResult {
-            success: false,
-            stdout: String::new(),
-            stderr: err,
-            source_path: None,
-            ecode_dir: Some(ecode_dir.to_string_lossy().to_string()),
-            output_path: None,
-            files: list_files(&ecode_dir, 200),
-        });
+    if !crate::epackager::is_project(&ecode_dir) {
+        return Err("这是旧版文本工程；请用 export_efile_to_ecode 从原始 .e 重新导出为 e-packager 工程后编辑回包，以保留控件ID与子夹归属。".into());
     }
-    if let Err(err) = normalize_ecode_project_text_files(&ecode_dir) {
+    if let Err(err) = validate_ecode_project_before_generate(&ecode_dir) {
         return Ok(ECodeProjectResult {
             success: false,
             stdout: String::new(),
@@ -1082,22 +974,15 @@ async fn generate_efile_from_ecode_inner(
     ensure_parent_dir(&output)?;
 
     let pending = PendingArtifact::new(&output);
-    let mut args = e2txt_base_args();
-    args.extend([
-        "-src".to_string(),
-        ecode_dir.to_string_lossy().to_string(),
-        "-dst".to_string(),
-        pending.0.to_string_lossy().to_string(),
-        "-mode".to_string(),
-        "t2e".to_string(),
-    ]);
-
-    let current_dir = PathBuf::from(&e2txt)
-        .parent()
-        .map(|path| path.to_path_buf());
+    let args = vec![
+        "pack".into(),
+        ecode_dir.to_string_lossy().into_owned(),
+        pending.0.to_string_lossy().into_owned(),
+    ];
     let e_root = detected.e_root.path.ok_or("随包易语言环境缺失")?;
-    crate::support_library::prepare_project_libraries(&app, &ecode_dir, Path::new(&e_root))?;
-    let (success, stdout, stderr) = run_e2txt(&e2txt, Path::new(&e_root), args, current_dir.as_deref()).await?;
+    crate::support_library::prepare_packager_libraries(&app, &ecode_dir, Path::new(&e_root))?;
+    let (success, stdout, stderr) =
+        crate::epackager::run(Path::new(&packager), Path::new(&e_root), &args, &ecode_dir).await?;
     let output_ready = wait_for_path_async(
         &pending.0,
         Duration::from_secs(10),
@@ -1109,11 +994,11 @@ async fn generate_efile_from_ecode_inner(
     }
     let stderr = if success && !output_ready {
         if stderr.trim().is_empty() {
-            "e2txt 已返回成功，但目标 .e 文件在等待 10 秒后仍未出现。".to_string()
+            "e-packager 已返回成功，但目标 .e 文件在等待 10 秒后仍未出现。".to_string()
         } else {
             format!(
                 "{}\n{}",
-                stderr, "e2txt 已返回成功，但目标 .e 文件在等待 10 秒后仍未出现。"
+                stderr, "e-packager 已返回成功，但目标 .e 文件在等待 10 秒后仍未出现。"
             )
         }
     } else {
@@ -1153,10 +1038,6 @@ async fn generate_efile_from_code_inner(
     module_paths: Option<Vec<String>>,
 ) -> Result<ECodeProjectResult, String> {
     let detected = detect_eagent_tools(app.clone());
-    let template_dir = detected
-        .ecode_template_dir
-        .path
-        .ok_or_else(|| "内置文本工程模板缺失，请重新安装应用".to_string())?;
 
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1169,13 +1050,32 @@ async fn generate_efile_from_code_inner(
         .join("generated-ecode")
         .join(format!("project-{}", timestamp));
 
-    copy_dir_all(Path::new(&template_dir), &work_dir)?;
-    let module_refs = write_ecode_module_refs(&work_dir, module_paths.as_deref().unwrap_or(&[]))?;
-    crate::support_library::write_project_library_refs(&app, &work_dir, module_paths.as_deref().unwrap_or(&[])).await?;
-
-    let code_file = work_dir.join("代码").join("程序集1.static.e.txt");
-    fs::write(&code_file, normalize_e_code_for_template(&code))
-        .map_err(|err| format!("写入文本源码失败 {}：{}", code_file.display(), err))?;
+    crate::epackager::create_project(&work_dir, "控制台程序", false)?;
+    let code = normalize_e_code_for_template(&code);
+    let assembly = code
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix(".程序集 ")
+                .map(|text| text.split(',').next().unwrap_or(text).trim())
+        })
+        .ok_or("缺少程序集声明")?;
+    crate::epackager::add_source(&work_dir, assembly, &code)?;
+    let packager = detected
+        .epackager_exe
+        .path
+        .ok_or("内置 e-packager.exe 缺失")?;
+    let e_root = detected.e_root.path.ok_or("随包易语言环境缺失")?;
+    {
+        let _environment = crate::env_sync::environment_guard().await;
+        crate::epackager::update_dependencies(
+            Path::new(&packager),
+            Path::new(&e_root),
+            &work_dir,
+            module_paths.as_deref().unwrap_or(&[]),
+        )
+        .await?;
+    }
 
     let output_path = if output_path.trim().is_empty() {
         default_generated_efile_path(&app, timestamp)?
@@ -1188,7 +1088,7 @@ async fn generate_efile_from_code_inner(
     let mut result =
         generate_efile_from_ecode_inner(app, work_dir.to_string_lossy().to_string(), output_path)
             .await?;
-    if !module_refs.is_empty() {
+    if let Some(module_refs) = module_paths.filter(|paths| !paths.is_empty()) {
         result.stdout = format!(
             "已写入模块引用：\n{}\n\n{}",
             module_refs.join("\n"),
@@ -1222,10 +1122,6 @@ pub async fn generate_gui_project(
     crate::task_cancel::cancellable(request_id, async {
         project.validate()?;
         let tools = detect_eagent_tools(app.clone());
-        let template = tools
-            .ecode_template_dir
-            .path
-            .ok_or("内置文本工程模板缺失")?;
         let id = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
         let work_dir = app
             .path()
@@ -1233,16 +1129,35 @@ pub async fn generate_gui_project(
             .map_err(|e| e.to_string())?
             .join("generated-ecode")
             .join(format!("gui-{}", id));
-        copy_dir_all(Path::new(&template), &work_dir)?;
         let layout_path = crate::gui_project::write_gui_project(&work_dir, &project)?;
         let library_binding = if project.backend == "exui" {
-            let root = tools.e_root.path.as_deref().ok_or("内置易语言运行环境缺失，无法绑定EXUI库")?;
+            let root = tools
+                .e_root
+                .path
+                .as_deref()
+                .ok_or("内置易语言运行环境缺失，无法绑定EXUI库")?;
             let _environment = crate::env_sync::environment_guard().await;
             crate::eagent_tools::ensure_exui_runtime(&app, Path::new(root))?;
             Some(crate::support_library::prepare_exui_binding(&work_dir, Path::new(root)).await?)
-        } else { None };
-        write_ecode_module_refs(&work_dir, module_paths.as_deref().unwrap_or(&[]))?;
-        crate::support_library::write_project_library_refs(&app, &work_dir, module_paths.as_deref().unwrap_or(&[])).await?;
+        } else {
+            None
+        };
+        {
+            let _environment = crate::env_sync::environment_guard().await;
+            let packager = tools
+                .epackager_exe
+                .path
+                .as_deref()
+                .ok_or("内置 e-packager.exe 缺失")?;
+            let e_root = tools.e_root.path.as_deref().ok_or("随包易语言环境缺失")?;
+            crate::epackager::update_dependencies(
+                Path::new(packager),
+                Path::new(e_root),
+                &work_dir,
+                module_paths.as_deref().unwrap_or(&[]),
+            )
+            .await?;
+        }
         let output = output_path
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| work_dir.join("窗口程序.e").to_string_lossy().to_string());
@@ -1271,13 +1186,7 @@ pub async fn compile_efile(
 ) -> Result<CompileResult, String> {
     crate::task_cancel::cancellable(
         request_id,
-        compile_efile_inner(
-            app,
-            source_path,
-            output_path,
-            static_link,
-            module_paths,
-        ),
+        compile_efile_inner(app, source_path, output_path, static_link, module_paths),
     )
     .await
 }
@@ -1295,9 +1204,13 @@ async fn compile_efile_inner(
         .ecl_exe
         .path
         .ok_or_else(|| "内置 ecl.exe 缺失，无法执行命令行编译检查".to_string())?;
-    let e_root = detected.e_root.path
+    let e_root = detected
+        .e_root
+        .path
         .ok_or_else(|| "内置易语言运行环境缺失或解压失败，请重新安装应用".to_string())?;
-    let e_exe = detected.e_exe.path
+    let e_exe = detected
+        .e_exe
+        .path
         .ok_or_else(|| "内置易语言运行环境缺失或解压失败，请重新安装应用".to_string())?;
 
     let source = PathBuf::from(&source_path);
@@ -1314,10 +1227,8 @@ async fn compile_efile_inner(
     ensure_parent_dir(&output)?;
     let pending = PendingArtifact::new(&output);
 
-    let staged_modules = stage_module_dependencies(
-        Path::new(&e_root),
-        module_paths.as_deref().unwrap_or(&[]),
-    )?;
+    let staged_modules =
+        stage_module_dependencies(Path::new(&e_root), module_paths.as_deref().unwrap_or(&[]))?;
 
     let mut args = vec![
         "make".to_string(),
@@ -1396,10 +1307,7 @@ async fn compile_efile_inner(
 
     if status_ok && !output_exists {
         if stderr.trim().is_empty() {
-            stderr = format!(
-                "ecl.exe 未生成有效PE目标 EXE：{}。",
-                pending.0.display()
-            );
+            stderr = format!("ecl.exe 未生成有效PE目标 EXE：{}。", pending.0.display());
         }
         let detail = [stderr.trim(), stdout.trim()]
             .into_iter()
@@ -1437,48 +1345,24 @@ async fn compile_efile_inner(
 mod tests {
     #[test]
     fn fne_dependencies_are_not_written_as_ec_module_descriptions() {
-        let root = std::env::temp_dir().join(format!("eaicoding-fne-dependency-{:016x}", rand::random::<u64>()));
-        std::fs::create_dir_all(&root).unwrap(); let fne = root.join("demo.fne"); std::fs::write(&fne, b"fne").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "eaicoding-fne-dependency-{:016x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fne = root.join("demo.fne");
+        std::fs::write(&fne, b"fne").unwrap();
         let paths = vec![fne.to_string_lossy().into_owned()];
-        assert!(super::write_ecode_module_refs(&root, &paths).unwrap().is_empty());
-        assert!(super::stage_module_dependencies(&root, &paths).unwrap().is_empty());
-        assert!(!root.join("模块/demo.desc.json").exists()); assert!(!root.join("ecom/demo.fne").exists());
+        assert!(super::stage_module_dependencies(&root, &paths)
+            .unwrap()
+            .is_empty());
+        assert!(!root.join("模块/demo.desc.json").exists());
+        assert!(!root.join("ecom/demo.fne").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
-    #[test]
-    fn e2txt_rejects_parser_errors_even_when_it_outputs_succ() {
-        let errors = [
-            "2026-10-16 [错误] [ TxtSourceLoader::ParseCodeRange ] 未知的方法类型: 被激活",
-            "2026-10-16 [错误] 未知的对象属性: 字体加粗",
-            "[ERROR] unknown function",
-            "ERR: cannot parse method",
-        ];
-        for error in errors {
-            assert!(!super::e2txt_succeeded(true, "SUCC: generated.e", error));
-            assert!(!super::e2txt_succeeded(
-                true,
-                &format!("{}\nSUCC: generated.e", error),
-                ""
-            ));
-        }
-        assert!(super::e2txt_succeeded(
-            true,
-            "SUCC: generated.e",
-            "[警告] optional setting"
-        ));
-        assert!(super::e2txt_succeeded(
-            true,
-            "SUCC: generated.e",
-            "[信息] [行代码] 调试输出 (“[错误]”）"
-        ));
-        assert!(super::e2txt_succeeded(true, "", "SUCC: generated.e"));
-        assert!(!super::e2txt_succeeded(false, "SUCC: generated.e", ""));
-        assert!(!super::e2txt_succeeded(true, "output exists", ""));
-    }
-
     use super::{
         declaration_line_has_initializer, decode_tool_output_with_preference,
-        normalize_ecode_project_text_files, validate_ecode_project_before_generate, wait_for_path,
+        validate_ecode_project_before_generate, wait_for_path,
     };
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1547,7 +1431,10 @@ mod tests {
         fs::write(&valid_path, &bytes).unwrap();
         fs::write(&invalid_path, b"MZ but no PE header").unwrap();
         assert!(super::is_mz_pe_image(&bytes));
-        assert_eq!(super::hash_nonempty_pe_file(&valid_path).unwrap(), super::sha256_hex(&bytes));
+        assert_eq!(
+            super::hash_nonempty_pe_file(&valid_path).unwrap(),
+            super::sha256_hex(&bytes)
+        );
         assert!(super::hash_nonempty_pe_file(&invalid_path).is_err());
         let _ = fs::remove_dir_all(root);
     }
@@ -1588,8 +1475,10 @@ mod tests {
 
     #[test]
     fn staging_modules_rejects_same_name_with_different_hash() {
-        let root =
-            std::env::temp_dir().join(format!("eaicoding-module-conflict-{:016x}", rand::random::<u64>()));
+        let root = std::env::temp_dir().join(format!(
+            "eaicoding-module-conflict-{:016x}",
+            rand::random::<u64>()
+        ));
         let source_root = root.join("source");
         let install_root = root.join("install");
         fs::create_dir_all(source_root.join("ecom")).unwrap();
@@ -1699,31 +1588,6 @@ mod tests {
         assert!(!err.contains("Matrix"));
         assert!(!err.contains("矩阵"));
         fs::remove_dir_all(&temp_root).expect("remove fixture");
-    }
-
-    #[test]
-    fn normalizes_ecode_text_files_to_crlf() {
-        let temp_root = std::env::temp_dir().join(format!(
-            "ecode-parser-crlf-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        ));
-        fs::create_dir_all(temp_root.join("代码")).expect("create temp dir");
-        let source = temp_root
-            .join("代码")
-            .join("窗口程序集_启动窗口.form.e.txt");
-        fs::write(&source, ".版本 2\n.程序集 窗口程序集_启动窗口\n").expect("write source");
-
-        normalize_ecode_project_text_files(&temp_root).expect("normalize");
-        let bytes = fs::read(&source).expect("read normalized");
-        assert!(bytes.windows(2).any(|item| item == b"\r\n"));
-        assert!(!bytes
-            .windows(2)
-            .any(|item| item[0] != b'\r' && item[1] == b'\n'));
-
-        let _ = fs::remove_dir_all(&temp_root);
     }
 
     #[test]

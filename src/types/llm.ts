@@ -153,7 +153,7 @@ export interface ToolResult {
   toolCallId: string;
   toolName: string;
   /** True when execution succeeded — this does **not** imply the underlying
-   *  ecl/e2txt operation succeeded; that is encoded in the payload. */
+   *  ecl/e-packager operation succeeded; that is encoded in the payload. */
   ok: boolean;
   /** Compact JSON-friendly content shown to the model on the next turn. */
   content: unknown;

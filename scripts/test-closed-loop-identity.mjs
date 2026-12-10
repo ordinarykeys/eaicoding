@@ -34,12 +34,15 @@ const absolute = (root, relative) => root + '/' + relative;
 const statePath = (root = A, id = WF) => absolute(root, '.eagent/closed-loop/' + id + '.state.json');
 const snapshotPath = (root = A, id = WF) => absolute(root, '.eagent/closed-loop/' + id + '.snapshot.json');
 const key = value => path.win32.normalize(value).toLowerCase();
-const sourceRel = '代码/main.e.txt', formRel = '窗口/main.form.json';
+const sourceRel = 'src/窗口程序集_启动窗口.txt', formRel = 'src/_启动窗口.xml';
+const manifestPaths = [sourceRel, formRel, 'project/_meta.json', 'image/logo.bin', 'ecom/支持模块.ec',
+  ...['.native_source.bin', '.native_source_map.json', '.native_symbol_map.json', '.source_identity.json', '.call_bindings.json', '.module.json'].map(name => 'project/' + name)];
+const manifestTotalBytes = 64_000_000 + (manifestPaths.length - 1) * 64;
 const sourceText = ['.版本 2', '.程序集 程序集1', '.子程序 测试', '返回 ()', ''].join(String.fromCharCode(13, 10));
 const testManifest = (root = A, id = WF) => ({
   version: 1, workflow_id: id, project_dir: root, root_hash: digest('root:' + root + ':' + id),
-  file_count: 5, total_bytes: 64_000_256, complete: true,
-  files: [sourceRel, formRel, '配置/system.config.json', '资源/logo.bin', '模块/支持模块.desc.json'].map((relative_path, i) => ({
+  file_count: manifestPaths.length, total_bytes: manifestTotalBytes, complete: true,
+  files: manifestPaths.map((relative_path, i) => ({
     relative_path, absolute_path: absolute(root, relative_path), bytes: i === 3 ? 64_000_000 : 64, hash: digest(relative_path),
   })),
 });
@@ -112,8 +115,8 @@ function changed(relativePath = sourceRel, kind = 'modified') {
   return { path: absolute(A, relativePath), relative_path: relativePath, change_kind: kind,
     before_hash: kind === 'added' ? null : digest('before:' + relativePath), after_hash: kind === 'deleted' ? null : digest('after:' + relativePath),
     before_bytes: kind === 'added' ? 0 : 40, after_bytes: kind === 'deleted' ? 0 : 41,
-    before_text: relativePath.endsWith('.e.txt') && kind !== 'added' ? sourceText : null,
-    after_text: relativePath.endsWith('.e.txt') && kind !== 'deleted' ? sourceText : null };
+    before_text: (relativePath === sourceRel || relativePath.endsWith('.e.txt')) && kind !== 'added' ? sourceText : null,
+    after_text: (relativePath === sourceRel || relativePath.endsWith('.e.txt')) && kind !== 'deleted' ? sourceText : null };
 }
 function assertIdentityRequest(request, root = A, id = WF) {
   assert.equal(key(request.projectDir), key(root)); assert.equal(request.workflowId, id);
@@ -140,6 +143,7 @@ try {
     for (const command of ['snapshot_project', 'read_project_snapshot']) { const call = commandCalls(command)[0]; assert(call); assertIdentityRequest(call.args.request, A, id); assert.match(call.args.requestId, /^[a-f0-9-]{36}$/); }
     assert(commands().indexOf('snapshot_project') < commands().indexOf('read_project_snapshot'));
     assert(commands().indexOf('read_project_snapshot') < commands().indexOf('write_text_file'));
+    assert.deepEqual(snapshots.get(key(result.snapshot_path)).files.map(file => file.relative_path), manifestPaths, 'all native sidecars, modules and resources stay in the snapshot manifest');
     return { workflowId: id, commands: commands(), manifestFileCount: snapshots.get(key(result.snapshot_path)).file_count };
   });
 
@@ -160,7 +164,7 @@ try {
     const saved = JSON.parse(files.get(key(start.workflow_state_path)));
     assert.equal(saved.workflowId, start.workflow_id); assert.equal(key(saved.buildReportPath), key(built.build_report_path));
     assert.equal(calls.filter(call => call.command === 'read_text_file_for_agent' && key(call.args.filePath) === key(start.snapshot_path)).length, 0, 'raw snapshot JSON must not cross the text read ceiling');
-    return { workflowId: start.workflow_id, manifestTotalBytes: 64_000_256, commands: commands() };
+    return { workflowId: start.workflow_id, manifestTotalBytes, commands: commands() };
   });
 
   await test('start rejects changed readback root hash before writing usable state', async () => {
@@ -184,11 +188,11 @@ try {
   });
 
   await test('same-project finish forwards one identity to diff/build/report/state', async () => {
-    changes = [changed(), changed(formRel, 'deleted'), changed('资源/new.bin', 'added')];
+    changes = [changed(), changed(formRel, 'deleted'), changed('image/new.bin', 'added')];
     const signal = new AbortController().signal; const result = await finish({ signal });
     assert.equal(result.success, true); assert.equal(result.workflow_id, WF); assert.equal(key(result.ecode_dir), key(A));
     assert.equal(result.changed_files.length, 3); assert.equal(result.changed_files.find(f => f.relativePath === formRel).afterHash, 'missing');
-    assert.equal(result.changed_files.find(f => f.relativePath === '资源/new.bin').beforeHash, 'missing');
+    assert.equal(result.changed_files.find(f => f.relativePath === 'image/new.bin').beforeHash, 'missing');
     const diff = commandCalls('diff_project_snapshot')[0]; assertIdentityRequest(diff.args.request); assert.match(diff.args.requestId, /^[a-f0-9-]{36}$/);
     assert.equal(key(commandCalls('generate_efile_from_ecode')[0].args.ecodeDir), key(A));
     assert.equal(commandCalls('compile_efile').length, 1); assert.equal(key(result.build_report_path), key(absolute(A, '.eagent/closed-loop/' + WF + '.build-report.json')));
@@ -199,6 +203,31 @@ try {
   await test('Windows separator and case aliases retain same-project finish', async () => {
     const result = await finish({ ecodeDir: A.toUpperCase().replaceAll('/', String.fromCharCode(92)) });
     assert.equal(result.success, true); assert.equal(result.workflow_id, WF); return { commands: commands() };
+  });
+
+  await test('new src text and legacy source both stop on invalid EL before native build', async () => {
+    for (const relativePath of [sourceRel, '代码/legacy.e.txt']) {
+      reset(); const file = changed(relativePath);
+      file.after_text = ['.版本 2', '.程序集 程序集1', '.子程序 测试', '.如果真 (真)', '调试输出 ()'].join(String.fromCharCode(13, 10));
+      changes = [file]; const result = await finish();
+      assert.equal(result.stage, 'preflight'); assert.equal(result.success, false);
+      assert.equal(result.preflight_findings[0].relativePath, relativePath);
+      assert.equal(commandCalls('generate_efile_from_ecode').length, 0); assert.equal(commandCalls('compile_efile').length, 0);
+    } return { sourcePaths: [sourceRel, '代码/legacy.e.txt'], nativeBuilds: 0 };
+  });
+
+  await test('window XML and text resources skip EL preflight while native maps stay opaque', async () => {
+    const xml = changed(formRel), resource = changed('text/readme.txt'), native = changed('project/.native_source_map.json');
+    xml.before_text = '<窗口 />'; xml.after_text = ['<窗口>', '<![CDATA[', '如果真 (真)', ']]>', '</窗口>'].join(String.fromCharCode(10));
+    resource.before_text = ''; resource.after_text = '如果真 (真)';
+    native.before_text = 'PRIVATE_NATIVE_BEFORE'; native.after_text = 'PRIVATE_NATIVE_AFTER';
+    changes = [xml, resource, native]; const result = await finish();
+    assert.equal(result.success, true); assert.equal(commandCalls('generate_efile_from_ecode').length, 1);
+    assert.equal(commandCalls('compile_efile').length, 1); assert.equal(result.changed_files.length, 3);
+    const privateChange = result.changed_files.find(file => file.relativePath === native.relative_path);
+    assert.match(privateChange.preview, /byte-level change/); assert.doesNotMatch(privateChange.preview, /PRIVATE_NATIVE/);
+    assert.equal(privateChange.beforeHash, native.before_hash); assert.equal(privateChange.afterHash, native.after_hash);
+    return { changed: result.changed_files.map(file => file.relativePath), nativePreview: privateChange.preview };
   });
 
   await test('finish rejects project/workflow/snapshot mismatch with explicit state before side effects', async () => {
@@ -244,8 +273,8 @@ try {
   });
 
   await test('same-project restore preserves explicit modified added deleted CAS and authorization', async () => {
-    const expected = [{ relativePath: sourceRel, currentHash: digest('edited source') }, { relativePath: formRel, currentHash: null }, { relativePath: '资源/new.bin', currentHash: digest('added bytes') }];
-    restoreResult = { restored_files: [absolute(A, sourceRel), absolute(A, formRel)], restored_count: 2, deleted_files: [absolute(A, '资源/new.bin')], deleted_count: 1 };
+    const expected = [{ relativePath: sourceRel, currentHash: digest('edited source') }, { relativePath: formRel, currentHash: null }, { relativePath: 'image/new.bin', currentHash: digest('added bytes') }];
+    restoreResult = { restored_files: [absolute(A, sourceRel), absolute(A, formRel)], restored_count: 2, deleted_files: [absolute(A, 'image/new.bin')], deleted_count: 1 };
     const result = await restore({ expectedCurrentHashes: expected, allowCreateDeleted: true, signal: new AbortController().signal });
     assert.equal(result.success, true); assert.equal(result.workflow_id, WF); assert.equal(key(result.ecode_dir), key(A));
     const read = commandCalls('read_project_snapshot')[0], write = commandCalls('restore_project_snapshot')[0];
@@ -259,8 +288,8 @@ try {
   });
 
   await test('restore defaults deletion authorization false and propagates native refusal', async () => {
-    hooks.set('restore_project_snapshot', args => { assert.equal(args.request.allowCreateDeleted, false); throw new Error('deletion_not_authorized:资源/new.bin'); });
-    const error = await rejects(() => restore({ expectedCurrentHashes: [{ relativePath: '资源/new.bin', currentHash: digest('added') }] }), /deletion_not_authorized/);
+    hooks.set('restore_project_snapshot', args => { assert.equal(args.request.allowCreateDeleted, false); throw new Error('deletion_not_authorized:image/new.bin'); });
+    const error = await rejects(() => restore({ expectedCurrentHashes: [{ relativePath: 'image/new.bin', currentHash: digest('added') }] }), /deletion_not_authorized/);
     assert.equal(commandCalls('restore_project_snapshot').length, 1); assert.equal(commandCalls('write_text_file').length, 0); return { error };
   });
 

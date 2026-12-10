@@ -2853,13 +2853,13 @@ try {
       trace = structuredClone(window.fixtureComplexTrace),
       now = Date.now();
     window.fixtureLayoutPath =
-      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/窗口/_启动窗口.form.json";
+      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/src/_启动窗口.xml";
     window.fixtureCodePath =
-      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/代码/窗口程序集_启动窗口.form.e.txt";
-    window.fixtureJsonFirst = '{\n  "title": "登录窗口",\n  "controls": [\n';
+      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/src/窗口程序集_启动窗口.txt";
+    window.fixtureXmlFirst = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<窗口 名称=\"_启动窗口\" 左边=\"100\" 顶边=\"100\" 宽度=\"480\" 高度=\"320\" 标题=\"登录窗口\">\n  <!-- 登录控件 -->\n";
     window.fixtureReadResponse = {
-      content: '    { "type": "按钮", "text": "登录" }\n  ]\n}',
-      start_char: window.fixtureJsonFirst.length,
+      content: "  <按钮 名称=\"按钮1\" 左边=\"20\" 顶边=\"40\" 宽度=\"100\" 高度=\"30\" 标题=\"登录\" />\n</窗口>",
+      start_char: window.fixtureXmlFirst.length,
       start_line: 4,
       truncated: false,
       next_start_char: null,
@@ -2873,7 +2873,9 @@ try {
       content: {
         success: true,
         output_path: "D:/fixture/登录窗口.e",
-        layout_path: window.fixtureLayoutPath,
+        layout_path: window.fixtureLayoutPath.replace('/src/_启动窗口.xml', '/gui-layout.json'),
+        ecode_dir: window.fixtureLayoutPath.split('/src/')[0],
+        files: [window.fixtureLayoutPath, window.fixtureCodePath],
       },
     });
     trace.steps.push({
@@ -2923,12 +2925,12 @@ try {
           durationMs: 19,
           content: {
             path: window.fixtureLayoutPath,
-            content: window.fixtureJsonFirst,
+            content: window.fixtureXmlFirst,
             encoding: "utf-8",
             truncated: true,
             start_line: 1,
             start_char: 0,
-            next_start_char: window.fixtureJsonFirst.length,
+            next_start_char: window.fixtureXmlFirst.length,
             code_hash: "fixture-layout-v1",
           },
         },
@@ -2949,11 +2951,11 @@ try {
   assert.equal(await executionPanel.locator(".agent-tool-row").count(), 5);
   await executionPanel
     .locator(".agent-tool-file")
-    .filter({ hasText: "_启动窗口.form.json" })
+    .filter({ hasText: "_启动窗口.xml" })
     .click();
   const pane = page.getByRole("complementary", { name: "文件预览" });
   await pane.waitFor();
-  assert.match(await pane.locator(".source-language").textContent(), /json/);
+  assert.match(await pane.locator(".source-language").textContent(), /xml/);
   await page.evaluate(() => {
     window.fixtureReadResponse.code_hash = "fixture-layout-v2";
   });
@@ -2963,7 +2965,7 @@ try {
     !(await pane
       .locator(".source-body")
       .textContent()
-      .then((text) => text.includes('"按钮"'))),
+      .then((text) => text.includes("<按钮"))),
     "pages from different file revisions must never be concatenated",
   );
   await page.evaluate(() => {
@@ -2979,7 +2981,7 @@ try {
   );
   assert.equal(
     await page.evaluate(() => window.fixtureReads.at(-1).startChar),
-    await page.evaluate(() => window.fixtureJsonFirst.length),
+    await page.evaluate(() => window.fixtureXmlFirst.length),
   );
   await page.evaluate(() => {
     window.fixtureReadFailure = true;
@@ -2995,7 +2997,7 @@ try {
     window.fixtureReadFailure = false;
     window.fixtureReadResponse = {
       ...window.fixtureReadResponse,
-      content: window.fixtureJsonFirst + window.fixtureReadResponse.content,
+      content: window.fixtureXmlFirst + window.fixtureReadResponse.content,
       start_char: 0,
       start_line: 1,
     };
@@ -3005,7 +3007,7 @@ try {
   await pane.getByRole("alert").waitFor({ state: "detached" });
   await executionPanel
     .locator(".agent-tool-file")
-    .filter({ hasText: "窗口程序集_启动窗口.form.e.txt" })
+    .filter({ hasText: "窗口程序集_启动窗口.txt" })
     .click();
   assert.equal(await pane.getByRole("tab").count(), 2);
   const documentBody = pane.locator(".document-body");
@@ -3020,7 +3022,7 @@ try {
   await settingsDialog.waitFor({ state: "hidden" });
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "窗口程序集_启动窗口.form.e.txt",
+    "窗口程序集_启动窗口.txt",
     "settings must preserve the active document",
   );
   assert(
@@ -3031,14 +3033,14 @@ try {
     "settings must preserve the document reading position",
   );
   await pane
-    .getByRole("tab", { name: "_启动窗口.form.json", exact: true })
+    .getByRole("tab", { name: "_启动窗口.xml", exact: true })
     .click();
   await pane
-    .getByRole("tab", { name: "_启动窗口.form.json", exact: true })
+    .getByRole("tab", { name: "_启动窗口.xml", exact: true })
     .press("ArrowRight");
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "窗口程序集_启动窗口.form.e.txt",
+    "窗口程序集_启动窗口.txt",
   );
   assert.equal(
     await pane
@@ -3049,10 +3051,10 @@ try {
   await pane.getByRole("tab", { selected: true }).press("Home");
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "_启动窗口.form.json",
+    "_启动窗口.xml",
   );
   await pane
-    .getByRole("tab", { name: "窗口程序集_启动窗口.form.e.txt", exact: true })
+    .getByRole("tab", { name: "窗口程序集_启动窗口.txt", exact: true })
     .click();
   assert(
     Math.abs(
@@ -3062,7 +3064,7 @@ try {
     "each tab must restore its reading position",
   );
   await pane
-    .getByRole("tab", { name: "_启动窗口.form.json", exact: true })
+    .getByRole("tab", { name: "_启动窗口.xml", exact: true })
     .click();
   await page.evaluate(() => {
     const state = window.fixtureChat.getState(),
@@ -3102,7 +3104,7 @@ try {
   );
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "_启动窗口.form.json",
+    "_启动窗口.xml",
     "finishing must not switch the selected file",
   );
   await expandProcesses(executionPanel);
@@ -3144,10 +3146,7 @@ try {
       });
       trace.toolCallCount++;
       window.fixtureReadResponse = {
-        content: JSON.stringify({
-          title: "最新窗口版本 " + edit,
-          controls: [],
-        }),
+        content: "<?xml version=\"1.0\" encoding=\"utf-8\"?><窗口 名称=\"_启动窗口\" 标题=\"最新窗口版本 " + edit + "\" />",
         start_char: 0,
         start_line: 1,
         truncated: false,
@@ -3175,7 +3174,7 @@ try {
   assert.equal(
     await executionPanel
       .locator(".agent-tool-file")
-      .filter({ hasText: "_启动窗口.form.json" })
+      .filter({ hasText: "_启动窗口.xml" })
       .count(),
     3,
     "each edit must expose its file alongside reads",

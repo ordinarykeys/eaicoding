@@ -1,4 +1,4 @@
-param([string]$EasyLanguageRoot = 'D:\e')
+param([string]$EasyLanguageRoot = (Join-Path $env:LOCALAPPDATA 'com.eaicoding.desktop\eagent-tools\eroot'))
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $fixtureDir = Join-Path $repoRoot ('.tmp\native-gui-' + [guid]::NewGuid().ToString('N'))
@@ -11,13 +11,13 @@ try {
 $toolsDir = Join-Path $repoRoot 'src-tauri\resources\eagent-tools'
 $sourceFile = $fixtureDir + '.e'
 $exeFile = $fixtureDir + '.exe'
-$conversionLog = @(& (Join-Path $toolsDir 'e2txt\e2txt.exe') -log -enc UTF-8 -ns 2 -e -src $fixtureDir -dst $sourceFile -mode t2e 2>&1)
+$conversionLog = @(& (Join-Path $toolsDir 'e-packager\e-packager.exe') --e-dir $EasyLanguageRoot pack $fixtureDir $sourceFile 2>&1)
 $conversionExit = $LASTEXITCODE
 $conversionText = $conversionLog -join [Environment]::NewLine
-$conversionText | Set-Content -LiteralPath ($fixtureDir + '.e2txt.log') -Encoding UTF8
-if ($conversionExit -ne 0 -or $conversionText -notmatch 'SUCC:' -or $conversionText -match '(?im)\[(错误|ERROR|FATAL)\]|^(ERR|ERROR|FATAL):') { throw ('e2txt failed: ' + $conversionExit + [Environment]::NewLine + $conversionText) }
+$conversionText | Set-Content -LiteralPath ($fixtureDir + '.pack.log') -Encoding UTF8
+if ($conversionExit -ne 0) { throw ('e-packager failed: ' + $conversionExit + [Environment]::NewLine + $conversionText) }
 for ($i=0; $i -lt 50 -and !(Test-Path -LiteralPath $sourceFile); $i++) { Start-Sleep -Milliseconds 100 }
-if (!(Test-Path -LiteralPath $sourceFile) -or (Get-Item -LiteralPath $sourceFile).Length -eq 0) { throw 'e2txt did not create a nonempty .e' }
+if (!(Test-Path -LiteralPath $sourceFile) -or (Get-Item -LiteralPath $sourceFile).Length -eq 0) { throw 'e-packager did not create a nonempty .e' }
 $compileLog = @(& (Join-Path $toolsDir 'ecl\ecl.exe') make $sourceFile $exeFile -epath (Join-Path $EasyLanguageRoot 'e.exe') -nologo -s 2>&1)
 $compileExit = $LASTEXITCODE
 $compileText = $compileLog -join [Environment]::NewLine
@@ -67,3 +67,4 @@ try {
   Write-Output 'PASS native window, Chinese title, five control types and button event'
   Write-Output ('Generated fixture: ' + $sourceFile)
 } finally { if (!$probeProcess.HasExited) { Stop-Process -Id $probeProcess.Id } }
+exit 0

@@ -15,6 +15,7 @@ import { semanticSearchJingyiModule } from "@/services/agent/knowledge/jingyi-ve
 import { searchUserModules } from "@/services/knowledge/module-search";
 import { splitFields as splitECodeFields } from "@/services/knowledge/module-parser";
 import { analyzeECodeProjectContent, buildECodeContextPack } from "./ecode-analysis";
+import { isECodeBackendPath, isECodeModulePath, isECodeTextSourcePath, isECodeWindowPath } from "./ecode-paths";
 import {
   applySearchReplaceToText,
   parseSearchReplaceBlock,
@@ -2283,17 +2284,16 @@ export function extractParsedEFilePublicApis(output: string, userInput: string, 
 }
 
 function rankReadableECodeFiles(file: string): number {
-  const normalized = file.replace(/\\/g, "/");
-  if (normalized === "全局变量.e.txt" || normalized.endsWith("/全局变量.e.txt")) return 0;
-  if (normalized.includes("/代码/") && normalized.endsWith(".e.txt")) return 1;
-  if (normalized.endsWith(".txt") || normalized.endsWith(".json") || normalized.endsWith(".list")) {
-    return 2;
-  }
+  const normalized = file.split(String.fromCharCode(92)).join("/").toLowerCase();
+  if (isECodeBackendPath(normalized)) return 99;
+  if (isECodeTextSourcePath(normalized)) return /(?:^|\/)[.]?全局变量(?:\.e)?\.txt$/.test(normalized) ? 0 : 1;
+  if (isECodeWindowPath(normalized)) return 2;
+  if (normalized.endsWith(".txt") || normalized.endsWith(".json") || normalized.endsWith(".list")) return 3;
   return 99;
 }
 
 function isInsideExportedModule(file: string): boolean {
-  return file.replace(/\\/g, "/").includes("/模块/");
+  return isECodeModulePath(file);
 }
 
 function collectReadableECodeFiles(files: string[], limit = 20): string[] {
@@ -2597,7 +2597,7 @@ const readFile: RegisteredTool = {
     name: "read_file",
     description:
       "读取本地文件内容，自动识别 UTF-8 / GBK 编码（易语言文件通常为 GBK）。" +
-      "适用于 .epl .txt .ini .json .csv .log .md 以及导出的 .e.txt 等文本文件。" +
+      "适用于 .epl .txt .xml .ini .json .csv .log .md，以及 e-packager 的 src/*.txt 源码、src/*.xml 窗口（兼容旧 .e.txt）。" +
       "当用户提到文本文件路径时，先用此工具读取内容再分析；对于 .e / .ec 二进制工程文件，应改用 parse_efile。",
     parameters: {
       type: "object",
@@ -2920,12 +2920,12 @@ const parseEFile: RegisteredTool = {
   },
 };
 
-/** Convert an .e file to e2txt-style folder source. */
+/** Convert an .e file to an e-packager project. */
 const exportECode: RegisteredTool = {
   definition: {
     name: "export_efile_to_ecode",
     description:
-      "把 .e 文件导出为 e2txt 文本工程目录，方便逐行查看子程序源码。",
+      "把 .e 文件导出为 e-packager 文本工程：src/*.txt 为源码，src/*.xml 为原生窗口，project/_meta.json 为工程元数据。隐藏 native bin/maps/identity 由后端保留维护，禁止手改。",
     parameters: {
       type: "object",
       properties: {
@@ -2962,7 +2962,7 @@ const exportECode: RegisteredTool = {
       readable_files: readableFiles,
       recommended_read_order: readableFiles.slice(0, 8),
       note:
-        "下一步优先调用 summarize_ecode_project 生成项目地图；如果要优化/重构，再调用 analyze_ecode_project 找重复逻辑、硬编码和风险点，然后按 recommended_next_reads / recommended_read_order 读取关键 .e.txt 文本源码。导出目录根部的 代码.e 通常仍是二进制工程文件，不适合直接 read_file。",
+        "按任务需要选择后续操作：可直接读取相关 src/*.txt 源码和 src/*.xml 窗口，也可用 summarize_ecode_project 查看地图或 analyze_ecode_project 做质量分析；推荐读取顺序仅供参考。project/_meta.json 与隐藏 native bin/maps/identity 由后端自动维护，不能凭空改 ID，也不要删除。旧文本工程可读取分析，回编前须从原 .e 重新导出为新格式。",
       file_count: result.files.length,
       stderr: trimOutput(result.stderr, 1500),
     };
@@ -2974,7 +2974,7 @@ const summarizeECodeProject: RegisteredTool = {
     name: "summarize_ecode_project",
     description:
       "为 export_efile_to_ecode 导出的易语言文本工程生成项目地图。" +
-      "返回主工程源码文件、窗口/类程序集、子程序入口、支持库、建议读取顺序；默认跳过 模块/ 下的精易模块等大型依赖源码，避免把依赖库当成主项目。",
+      "返回主工程 src/*.txt 源码、src/*.xml 窗口、子程序入口、支持库和建议读取顺序；默认跳过 ecom/ 模块依赖，兼容读取旧 模块/ 目录。",
     parameters: {
       type: "object",
       properties: {
@@ -2984,7 +2984,7 @@ const summarizeECodeProject: RegisteredTool = {
         },
         include_modules: {
           type: "boolean",
-          description: "是否包含 模块/ 下的依赖源码。默认 false；分析主程序时不要开启。",
+          description: "是否包含 ecom/（兼容旧 模块/）下的依赖源码。默认 false；分析主程序时不要开启。",
           nullable: true,
         },
         max_files: {
@@ -3025,7 +3025,7 @@ const analyzeECodeProject: RegisteredTool = {
         },
         include_modules: {
           type: "boolean",
-          description: "是否分析 模块/ 下的依赖源码。默认 false；优化主程序时不要开启。",
+          description: "是否分析 ecom/（兼容旧 模块/）下的依赖源码。默认 false；优化主程序时不要开启。",
           nullable: true,
         },
         max_files: {
@@ -3066,7 +3066,7 @@ const inspectECodeContext: RegisteredTool = {
         },
         include_modules: {
           type: "boolean",
-          description: "是否包含 模块/ 下依赖源码。默认 false；优化主工程时不要开启。",
+          description: "是否包含 ecom/（兼容旧 模块/）下依赖源码。默认 false；优化主工程时不要开启。",
           nullable: true,
         },
         max_files: {
@@ -3094,13 +3094,13 @@ const inspectECodeContext: RegisteredTool = {
   },
 };
 
-/** Rebuild a real .e project from an exported e2txt folder. */
+/** Rebuild a real .e project from an exported e-packager folder. */
 const generateEFileFromECode: RegisteredTool = {
   definition: {
     name: "generate_efile_from_ecode",
     description:
-      "把已经导出的 e2txt 文本工程目录重新打包为 .e 文件。" +
-      "适用于保留原有窗口、模块、资源结构的项目优化场景；当你已经通过 export_efile_to_ecode 拿到 ecode_dir 并修改了其中的 .e.txt 文件后，应优先使用本工具。",
+      "把 e-packager 文本工程目录重新打包为 .e 文件。旧 e2txt 工程只支持读取分析；请从原 .e 文件重新导出后回编。" +
+      "适用于保留原有窗口、模块、资源结构的项目优化场景；通过 export_efile_to_ecode 拿到 ecode_dir 后，修改 src/*.txt 或 src/*.xml，再用本工具回编。隐藏 native 文件必须保留，工程 ID 和绑定由后端维护。",
     parameters: {
       type: "object",
       properties: {
@@ -3139,14 +3139,14 @@ const generateEFileFromECode: RegisteredTool = {
   },
 };
 
-/** Convert raw EPL text into a real .e file via the bundled e2txt + ebuild chain. */
+/** Convert raw EPL text into a real .e file via bundled e-packager. */
 const generateEFileFromCode: RegisteredTool = {
   definition: {
     name: "generate_efile_from_code",
     description:
-      "把单个易语言源码字符串落盘成默认 console 模板文本工程并打包为 .e 文件。" +
+      "把单个易语言源码字符串写入 e-packager 控制台工程的 src/*.txt 并打包为 .e 文件。" +
       "仅适用于从零生成新程序，或用户明确只提供了单文件源码字符串。" +
-      "如果任务是优化已有 .e 项目且已经导出了 ecode_dir，应优先修改导出的 .e.txt 文件并调用 build_ecode_project 或 generate_efile_from_ecode，以保留原窗口/模块结构。",
+      "如果任务是优化已有 .e 项目且已经导出了 ecode_dir，应优先修改 src/*.txt 源码和 src/*.xml 窗口，再调用 build_ecode_project 或 generate_efile_from_ecode，以保留原窗口/模块结构。",
     parameters: {
       type: "object",
       properties: {
@@ -3195,7 +3195,7 @@ const generateEFileFromCode: RegisteredTool = {
       output_path: result.output_path,
       stderr: trimOutput(result.stderr, 2500),
       stdout: trimOutput(result.stdout, 1500),
-      stage: "e2txt_to_efile",
+      stage: "ecode_to_efile",
       module_paths_used: modulePaths,
     };
   },
@@ -3234,7 +3234,7 @@ const inspectSupportLibrary: RegisteredTool = {
 const generateGuiProject: RegisteredTool = {
   definition: {
     name: "generate_gui_project",
-    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时使用，随后必须 compile_efile；禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回配套FNE身份，使用默认静态链接；编译会在EXE旁放置同版本运行核心，发布时需一同携带。已有 GUI 工程请修改其 .form.json/.form.e.txt 并 build_ecode_project。",
+    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时可使用；需要可运行程序或编译验证时再调用 compile_efile。禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回配套FNE身份，使用默认静态链接；编译会在EXE旁放置同版本运行核心，发布时需一同携带。已有 GUI 工程可修改 src/<窗口程序集>.txt 事件代码及 src/<窗口>.xml 原生窗口，再按需 build_ecode_project；project/_meta.json 与隐藏 native 身份映射由后端维护，禁止手改 ID。",
     parameters: { type: "object", properties: {
       project: { type: "object", properties: { backend: { type: "string", enum: ["native", "exui"], default: "native", description: "窗口后端；用户指定 EXUI 时选择 exui，使用经核对的支持库。" }, windows: { type: "array", items: {
         type: "object", properties: {
@@ -3341,8 +3341,8 @@ const buildECodeProject: RegisteredTool = {
   definition: {
     name: "build_ecode_project",
     description:
-      "把已导出的 e2txt 文本工程重新打包为 .e 并立即调用 ecl 编译验证。" +
-      "这是项目级 build 工具，适合 save_text_file 修改 .e.txt 后一步完成 generate_efile_from_ecode + compile_efile，保留原窗口/模块结构并返回两阶段日志。",
+      "把 e-packager 文本工程重新打包为 .e 并立即调用 ecl 编译验证。旧 e2txt 工程请从原 .e 重新导出后构建。" +
+      "这是项目级 build 工具，适合修改 src/*.txt、src/*.xml 或工程资源后一步完成 generate_efile_from_ecode + compile_efile，保留原窗口/模块结构并返回两阶段日志。",
     parameters: {
       type: "object",
       properties: {
@@ -3539,7 +3539,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
         module_paths_used: modulePaths,
         stdout: trimOutput([exported.stdout, generated.stdout].filter(Boolean).join("\n\n"), 2000),
         stderr: trimOutput([exported.stderr, generated.stderr].filter(Boolean).join("\n\n"), 3000),
-        note: "原工程回编失败；先修复 e2txt 回编问题，不应继续修改源码。",
+        note: "原工程回编失败；先检查 e-packager 回编错误。旧文本工程需从原 .e 重新导出，不应盲改源码。",
       };
     }
 
@@ -3589,7 +3589,7 @@ const startProjectClosedLoop: RegisteredTool = {
     name: "start_project_closed_loop",
     description:
       "启动完整的易语言项目闭环工作流：.e 导出/或接管 ecode_dir → 项目地图 → 原始基线回编编译 → 静态分析 → 上下文包 → 回滚快照 → 工作流状态文件。 " +
-      "优化/修复已有 .e 项目时优先用这个工具，不要手动把 parse/export/summarize/analyze/baseline/snapshot 拆散调用。若 baseline 不通过，先让用户补 .ec 模块或修复 ecl 环境，不要盲改源码。",
+      "需要完整工作流时可选择本工具；也可按任务需要单独调用解析、导出、读取、地图、分析、基线和构建工具。若 baseline 不通过，根据工具日志判断缺失依赖或环境问题，不要盲改源码。",
     parameters: {
       type: "object",
       properties: {
@@ -3678,7 +3678,7 @@ const finishProjectClosedLoop: RegisteredTool = {
     name: "finish_project_closed_loop",
     description:
       "完成一次易语言项目闭环：对 start_project_closed_loop 创建的 ecode_dir 计算快照 diff → 回编 .e → ecl 编译 → 写 build report → 返回产物/错误/修复指令。 " +
-      "每次修改 .e.txt 后都必须调用它；失败时按 repair_instruction 和 stderr 继续修复后重试。",
+      "用于验证该工作流中最新的源码、窗口或资源修改；需要构建报告时可调用。失败时根据 repair_instruction 和 stderr 决定修复或说明阻碍。",
     parameters: {
       type: "object",
       properties: {
@@ -3823,14 +3823,14 @@ const restoreProjectSnapshot: RegisteredTool = {
   },
 };
 
-/** Closed-loop generate → e2txt → ecl → repair → ecl … until success or
+/** Closed-loop generate → e-packager → ecl → repair → ecl … until success or
  *  max_attempts. The model can call this when it wants the runtime to drive
  *  the entire repair cycle without further LLM round-trips. */
 const closedLoopBuild: RegisteredTool = {
   definition: {
     name: "closed_loop_build",
     description:
-      "对已有的易语言源码字符串执行『生成 .e → 编译 → 失败时由本工具自身重试 e2txt』的最小闭环。" +
+      "对已有的易语言源码字符串执行『e-packager 生成 .e → 编译 → 工具链失败时重试』的最小闭环。" +
       "本工具不会再调用 LLM，只做工具链层的重试。模型负责给出新代码，复杂修复请用 generate_efile_from_code+compile_efile 两步组合。",
     parameters: {
       type: "object",
@@ -3838,7 +3838,7 @@ const closedLoopBuild: RegisteredTool = {
         code: { type: "string", description: "完整易语言源码。" },
         max_attempts: {
           type: "integer",
-          description: "工具链层最大重试次数（仅做 e2txt+ecl 层重试，不修改源码）。默认 1。",
+          description: "工具链层最大重试次数（仅做 e-packager+ecl 层重试，不修改源码）。默认 1。",
           default: 1,
         },
       },
@@ -3883,7 +3883,7 @@ const closedLoopBuild: RegisteredTool = {
       attempts: maxAttempts,
       generate_stderr: trimOutput(lastGenerated?.stderr ?? "", 1500),
       compile_stderr: trimOutput(lastCompiled?.stderr ?? "", 2500),
-      stage: lastCompiled ? "ecl_compile" : "e2txt_to_efile",
+      stage: lastCompiled ? "ecl_compile" : "ecode_to_efile",
     };
   },
 };

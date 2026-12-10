@@ -1,0 +1,174 @@
+diff --git a/src/FormControlPropertyXml.h b/src/FormControlPropertyXml.h
+index 06db92e83bb6e9ec33060f13eef616fef56f1796..6dff4f38fca1acde80d7637401e3f78fd3189d51 100644
+--- a/src/FormControlPropertyXml.h
++++ b/src/FormControlPropertyXml.h
+@@ -41,7 +41,16 @@ inline std::vector<FormControlPropertyXmlNode> CollectFormControlPropertyXmlNode
+ // 复制控件节点的 XML 属性，供 codec 按属性名匹配。
+ inline std::vector<std::pair<std::string, std::string>> CopyFormControlXmlAttributes(const SimpleXmlNode& node)
+ {
+-	return { node.attributes.begin(), node.attributes.end() };
++	std::vector<std::pair<std::string, std::string>> attributes;
++	attributes.reserve(node.attributes.size());
++	for (const auto& attribute : node.attributes) {
++		// 原生ID 是回包时复用的结构标识，不是控件属性。
++		if (attribute.first == "原生ID") {
++			continue;
++		}
++		attributes.push_back(attribute);
++	}
++	return attributes;
+ }
+ 
+ }  // namespace e2txt
+diff --git a/src/e2txt.cpp b/src/e2txt.cpp
+index 6d50e9f6d8e8dc17f1702afeb0061e4a76e2b6b5..13fdaf3e50764817828ce6e563e8841c9f7a90f0 100644
+--- a/src/e2txt.cpp
++++ b/src/e2txt.cpp
+@@ -6494,6 +6494,11 @@ std::vector<std::pair<std::string, std::string>> BuildFormControlXmlAttributes(
+ 		}
+ 	}
+ 
++	// 原生 ID 是支持库私有数据里交叉引用的键（例如选择夹的子夹归属表），回包必须原样复用。
++	if (item.id != 0) {
++		attributes.emplace_back("原生ID", std::to_string(item.id));
++	}
++
+ 	attributes.emplace_back("左边", std::to_string(item.left));
+ 	attributes.emplace_back("顶边", std::to_string(item.top));
+ 	attributes.emplace_back("宽度", std::to_string(item.width));
+diff --git a/src/e2txt_restore.cpp b/src/e2txt_restore.cpp
+index bbafd0dfa864350ed7bef54531df6fba37d72fae..4644a380cf1b59bfd8c7bbf5481a5ee2968457c7 100644
+--- a/src/e2txt_restore.cpp
++++ b/src/e2txt_restore.cpp
+@@ -8664,7 +8664,13 @@ bool BuildFormControlTree(
+ 	std::string* outError)
+ {
+ 	RestoreFormElement element;
+-	element.id = allocator.Alloc(epl_system_id::kTypeFormControl);
++	const std::int32_t nativeControlId = GetXmlIntAttribute(node, "原生ID", 0);
++	if (nativeControlId != 0) {
++		element.id = nativeControlId;
++	}
++	else {
++		element.id = allocator.Alloc(epl_system_id::kTypeFormControl);
++	}
+ 	element.dataType = ResolveFormElementTypeId(node.name, resolver);
+ 	element.name = GetXmlAttribute(node, "名称");
+ 	element.comment = GetXmlAttribute(node, "备注");
+@@ -8805,6 +8811,38 @@ bool BuildFormMenus(
+ 	return true;
+ }
+ 
++// 校验并预留所有窗体的原生 ID，避免新增控件抢占后续窗体的旧 ID。
++bool ReserveNativeControlIds(
++	const SimpleXmlNode& node,
++	const bool isFormRoot,
++	IdAllocator& allocator,
++	std::unordered_set<std::int32_t>& nativeIds,
++	std::string* outError)
++{
++	if (const auto it = node.attributes.find("原生ID"); it != node.attributes.end()) {
++		std::int32_t nativeId = 0;
++		const auto expectedType = isFormRoot ? epl_system_id::kTypeFormSelf : epl_system_id::kTypeFormControl;
++		if (!TryParseInt32(it->second, nativeId) || epl_system_id::GetType(nativeId) != expectedType ||
++			(nativeId & epl_system_id::kMaskNum) == 0) {
++			if (outError != nullptr) {
++				*outError = "invalid_native_control_id: node=" + node.name + ", value=" + it->second;
++			}
++			return false;
++		}
++		if (!nativeIds.insert(nativeId).second) {
++			if (outError != nullptr) {
++				*outError = "duplicate_native_control_id: " + std::to_string(nativeId);
++			}
++			return false;
++		}
++		allocator.Observe(nativeId);
++	}
++	for (const auto& child : node.children) {
++		if (!ReserveNativeControlIds(child, false, allocator, nativeIds, outError)) return false;
++	}
++	return true;
++}
++
+ bool BuildFormsFromXml(
+ 	const std::vector<ParsedFormDef>& parsedForms,
+ 	const std::unordered_map<std::string, std::int32_t>& formClassIds,
+@@ -8816,6 +8854,31 @@ bool BuildFormsFromXml(
+ 	std::string* outError)
+ {
+ 	outForms.clear();
++	std::vector<SimpleXmlNode> formRoots(parsedForms.size());
++	std::unordered_set<std::int32_t> nativeIds;
++	for (size_t formIndex = 0; formIndex < parsedForms.size(); ++formIndex) {
++		const auto& formDef = parsedForms[formIndex];
++		if (formDef.formXml == nullptr) continue;
++		std::ostringstream stream;
++		for (size_t i = 0; i < formDef.formXml->lines.size(); ++i) {
++			if (i != 0) stream << "\n";
++			stream << formDef.formXml->lines[i];
++		}
++		auto& root = formRoots[formIndex];
++		SimpleXmlParseError parseError;
++		if (!ParseSimpleXmlDocument(stream.str(), root, &parseError)) {
++			if (outError != nullptr) {
++				*outError = FormatFormXmlSyntaxError(*formDef.formXml, parseError.lineIndex, parseError.code);
++			}
++			return false;
++		}
++		if (!ReserveNativeControlIds(root, true, allocator, nativeIds, outError)) {
++			if (outError != nullptr) {
++				*outError = "window_form[" + formDef.name + "], file=" + formDef.formXml->sourcePath + ": " + *outError;
++			}
++			return false;
++		}
++	}
+ 	std::vector<FormControlSupportLibrary> supportLibraries;
+ 	for (const auto& dependency : model.dependencies) {
+ 		if (!dependency.isSupportLibrary) {
+@@ -8827,7 +8890,8 @@ bool BuildFormsFromXml(
+ 		});
+ 	}
+ 	FormControlPropertyCodec propertyCodec(model.sourcePath, supportLibraries);
+-	for (const auto& formDef : parsedForms) {
++	for (size_t formIndex = 0; formIndex < parsedForms.size(); ++formIndex) {
++		const auto& formDef = parsedForms[formIndex];
+ 		RestoreForm form;
+ 		const std::string normalizedFormName = TypeResolver::NormalizeTypeName(formDef.name);
+ 		if (const auto preferredIt = preferredFormIds.find(normalizedFormName);
+@@ -8850,30 +8914,13 @@ bool BuildFormsFromXml(
+ 		selfElement.dataType = 65537;
+ 
+ 		if (formDef.formXml != nullptr) {
+-			const std::string xmlText = [&]() {
+-				std::ostringstream stream;
+-				for (size_t i = 0; i < formDef.formXml->lines.size(); ++i) {
+-					if (i != 0) {
+-						stream << "\n";
+-					}
+-					stream << formDef.formXml->lines[i];
+-				}
+-				return stream.str();
+-			}();
+-
+-			SimpleXmlNode root;
+-			SimpleXmlParseError parseError;
+-			if (!ParseSimpleXmlDocument(xmlText, root, &parseError)) {
+-				if (outError != nullptr) {
+-					*outError = FormatFormXmlSyntaxError(
+-						*formDef.formXml,
+-						parseError.lineIndex,
+-						parseError.code);
+-				}
+-				return false;
+-			}
++			const auto& root = formRoots[formIndex];
+ 			form.name = GetXmlAttribute(root, "名称").empty() ? form.name : GetXmlAttribute(root, "名称");
+ 			form.comment = GetXmlAttribute(root, "备注").empty() ? form.comment : GetXmlAttribute(root, "备注");
++			const std::int32_t nativeSelfId = GetXmlIntAttribute(root, "原生ID", 0);
++			if (nativeSelfId != 0) {
++				selfElement.id = nativeSelfId;
++			}
+ 			selfElement.left = GetXmlIntAttribute(root, "左边", 0);
+ 			selfElement.top = GetXmlIntAttribute(root, "顶边", 0);
+ 			selfElement.width = GetXmlIntAttribute(root, "宽度", 0);

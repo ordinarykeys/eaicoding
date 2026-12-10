@@ -30,22 +30,20 @@ assert.equal(binding.file_sha256, hash(binding.fne_path));
 assert(!binding.key.endsWith('.'), 'library key must not have a trailing dot');
 const converter = fs.readFileSync(path.join(fixture, 'converter-path.txt'), 'utf8');
 const source = fixture + '.e', roundtrip = fixture + '-roundtrip', exe = fixture + '.exe';
-const baseArgs = ['-log', '-enc', 'UTF-8', '-ns', '2', '-e'];
-const badLog = value => /\[(?:错误|ERROR|FATAL)\]|^(?:ERR|ERROR|FATAL):/mi.test(value);
-for (const [mode, input, output] of [['t2e', fixture, source], ['e2t', source, roundtrip]]) {
-  const result = run('exui-production-' + mode, converter, [...baseArgs, '-src', input, '-dst', output, '-mode', mode], path.dirname(converter), { ...process.env, EAICODING_E_ROOT: eRoot });
-  assert(!badLog(result.stdout + result.stderr), 'e2txt parser error; inspect exui-production-' + mode + '.log');
-  assert((result.stdout + result.stderr).includes('SUCC:'), 'e2txt success marker absent');
+for (const [mode, input, output] of [['pack', fixture, source], ['unpack', source, roundtrip]]) {
+  const args = ['--e-dir', eRoot, mode, input, output];
+  if (mode === 'unpack') args.push('--no-tool-output');
+  run('exui-production-' + mode, converter, args, fixture);
 }
-const json = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-const form = json(path.join(roundtrip, '窗口/_启动窗口.form.json'));
-const flatten = values => values.flatMap(value => [value, ...flatten(value.Children || [])]);
-const types = flatten(form.Controls).map(value => value.DataType);
+const form = fs.readFileSync(path.join(roundtrip, 'src/_启动窗口.xml'), 'utf8');
+const types = [...form.matchAll(/<([^\s/.>]+)\s/g)].map(value => value[1]);
 for (const type of ['窗口', '窗口EX', '按钮EX', '编辑框EX']) assert(types.includes(type), 'roundtrip lost ' + type);
 assert(!types.some(type => /未知/.test(type)), 'unknown support library type');
-const code = fs.readFileSync(path.join(roundtrip, '代码/窗口程序集__启动窗口.form.e.txt'), 'utf8');
+assert(form.includes('窗口程序集__启动窗口::_按钮EX1_鼠标左键单击'), 'control event binding lost');
+assert(form.includes('窗口程序集__启动窗口::__启动窗口_创建完毕'), 'window creation binding lost');
+const code = fs.readFileSync(path.join(roundtrip, 'src/窗口程序集__启动窗口.txt'), 'utf8');
 for (const item of ['标题', '内容', '鼠标左键单击, 整数型', '.参数 坐标x, 整数型', '.参数 保留参数2, 整数型', '_启动窗口.标题', '返回 (0)']) assert(code.includes(item), 'roundtrip lost ' + item);
-const entry = fs.readFileSync(path.join(roundtrip, '代码/程序集1.static.e.txt'), 'utf8');
+const entry = fs.readFileSync(path.join(roundtrip, 'src/程序集1.txt'), 'utf8');
 assert(entry.includes('载入 (_启动窗口, , 真)'), 'GUI startup lost');
 run('exui-production-core', 'cargo', ['test', '--offline', '--lib', 'support_library::tests::exui_runtime_artifact', '--', '--ignored', '--exact'], path.join(root, 'src-tauri'), { ...process.env, EAICODING_EXUI_SOURCE: source, EAICODING_EXUI_SMOKE_E_ROOT: eRoot });
 const compiled = run('exui-production-ecl', path.join(root, 'src-tauri/resources/eagent-tools/ecl/ecl.exe'), ['make', source, exe, '-epath', path.join(eRoot, 'e.exe'), '-nologo', '-s'], path.join(root, 'src-tauri/resources/eagent-tools/ecl'), process.env, [0, 1]);

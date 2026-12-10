@@ -106,24 +106,65 @@ fn paths(
     }
     let _ = root;
 }
+fn module_path(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            name == "模块" || name.eq_ignore_ascii_case("ecom")
+        })
+}
+fn project_relative(root: &Path, path: &Path) -> String {
+    let normalized = relative(root, path)
+        .replace(char::from(92), "/")
+        .to_ascii_lowercase();
+    let mut parts: Vec<_> = normalized.split('/').collect();
+    // Each ecom/<name>/ directory is itself an e-packager directory project.
+    while parts.len() >= 3 && parts[0] == "ecom" {
+        parts.drain(..2);
+    }
+    parts.join("/")
+}
 fn file_kind(root: &Path, path: &Path) -> &'static str {
     let name = path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    let rel = relative(root, path).to_ascii_lowercase();
+    let rel = project_relative(root, path);
     if name.ends_with(".e.txt") {
         "source"
     } else if name.ends_with(".form.json") {
         "form"
-    } else if name.ends_with(".config.json") || rel.starts_with("配置\\") {
+    } else if rel.starts_with("src/") && name.ends_with(".txt") {
+        "source"
+    } else if rel.starts_with("src/") && name.ends_with(".xml") {
+        "form"
+    } else if rel == "project/.module.json" || (rel == "info.json" && module_path(root, path)) {
+        "module"
+    } else if rel.starts_with("project/") && name.starts_with('.') {
+        "native_metadata"
+    } else if name.ends_with(".config.json")
+        || rel.starts_with("配置/")
+        || rel.starts_with("project/")
+    {
         "config"
     } else if name.ends_with(".desc.json") {
         "module"
-    } else if rel.starts_with("资源\\")
-        || rel.starts_with("resources\\")
-        || rel.starts_with("resource\\")
+    } else if rel.starts_with("image/") || rel.starts_with("audio/") || rel.starts_with("text/") {
+        if name == "list.json" {
+            "resource_index"
+        } else {
+            "resource"
+        }
+    } else if rel.starts_with("elib/") || rel.starts_with("header/") {
+        "interface"
+    } else if rel.starts_with("tool/") || rel.starts_with("pack/") {
+        "artifact"
+    } else if rel.starts_with("资源/")
+        || rel.starts_with("resources/")
+        || rel.starts_with("resource/")
     {
         "resource"
     } else if name.ends_with(".json") || name.ends_with(".list.txt") {
@@ -134,18 +175,26 @@ fn file_kind(root: &Path, path: &Path) -> &'static str {
 }
 fn source_kind(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let special = name
+        .trim_start_matches('.')
+        .trim_end_matches(".txt")
+        .trim_end_matches(".e");
     if name.ends_with(".form.e.txt") {
         "窗口程序集"
     } else if name.ends_with(".class.e.txt") {
         "类模块"
     } else if name.ends_with(".static.e.txt") {
         "程序集"
-    } else if name == "全局变量.e.txt" {
+    } else if special == "全局变量" {
         "全局变量"
-    } else if name == "常量.e.txt" {
+    } else if special == "常量" {
         "常量"
-    } else if name == "自定义类型.e.txt" {
+    } else if matches!(special, "自定义类型" | "数据类型") {
         "自定义类型"
+    } else if special == "DLL声明" {
+        "DLL声明"
+    } else if name.starts_with("窗口程序集") {
+        "窗口程序集"
     } else {
         "源码"
     }
@@ -216,6 +265,16 @@ fn source(root: &Path, path: &Path, content: &str) -> ECodeSourceFileSummary {
                 }
                 if kind == "程序集" {
                     summary.assembly = Some(name.clone());
+                    if summary.kind == "源码" {
+                        summary.kind = if name.starts_with("窗口程序集") {
+                            "窗口程序集"
+                        } else if fields.get(1).is_some_and(|base| !base.is_empty()) {
+                            "类模块"
+                        } else {
+                            "程序集"
+                        }
+                        .into();
+                    }
                     type_scope = None;
                     external_scope = None;
                 }
@@ -383,14 +442,11 @@ fn summarize_with_limit(
             status: "listed".into(),
             error: None,
         };
-        let module_source = kind == "source"
-            && path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .components()
-                .any(|part| part.as_os_str() == "模块");
-        if module_source && !include_modules {
-            coverage.skipped_module_file_count += 1;
+        let in_module = module_path(&root, &path);
+        if in_module && !include_modules && !matches!(kind, "module" | "config" | "metadata") {
+            if kind == "source" {
+                coverage.skipped_module_file_count += 1;
+            }
             file.status = "excluded_module".into();
             result.project_files.push(file);
             continue;
@@ -398,7 +454,9 @@ fn summarize_with_limit(
         if kind == "source" {
             result.source_file_count += 1;
         }
-        if kind != "resource" {
+        if matches!(kind, "native_metadata" | "interface" | "artifact") {
+            file.status = "metadata_only".into();
+        } else if kind != "resource" {
             if bytes > FILE_BYTES_LIMIT || text_bytes.saturating_add(bytes) > TOTAL_TEXT_BYTES_LIMIT
             {
                 file.status = "truncated".into();
@@ -454,10 +512,55 @@ fn summarize_with_limit(
                         }
                         file.status = "indexed".into();
                     }
+                    Ok(content)
+                        if kind == "form"
+                            && path
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) =>
+                    {
+                        match crate::ecode_xml::summarize(&content) {
+                            Ok(content) => {
+                                result.windows.push(ECodeProjectObject {
+                                    path: file.path.clone(),
+                                    relative_path: file.relative_path.clone(),
+                                    kind: kind.into(),
+                                    content,
+                                });
+                                file.status = "parsed".into();
+                            }
+                            Err(error) => {
+                                file.status = "failed".into();
+                                file.error = Some(error.clone());
+                                issue(&mut coverage, &path, "parse_xml", error);
+                            }
+                        }
+                    }
                     Ok(content) => {
                         let json = serde_json::from_str::<serde_json::Value>(&content);
                         match json {
                             Ok(content) => {
+                                if kind == "module" {
+                                    if let Some(dependencies) = content
+                                        .get("dependencies")
+                                        .and_then(serde_json::Value::as_array)
+                                    {
+                                        for dependency in dependencies {
+                                            if dependency
+                                                .get("kind")
+                                                .and_then(serde_json::Value::as_str)
+                                                == Some("elib")
+                                            {
+                                                if let Some(name) = dependency
+                                                    .get("fileName")
+                                                    .and_then(serde_json::Value::as_str)
+                                                {
+                                                    libraries.insert(name.into());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let object = ECodeProjectObject {
                                     path: file.path.clone(),
                                     relative_path: file.relative_path.clone(),
@@ -531,6 +634,189 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         path
     }
+    fn epackager_fixture() -> PathBuf {
+        let root = fixture();
+        for directory in [
+            "src",
+            "project",
+            "ecom/lib/src",
+            "ecom/lib/project",
+            "ecom/lib/ecom/leaf/src",
+            "image",
+            "audio",
+            "text",
+            "elib",
+            "tool",
+        ] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let bom = char::from_u32(0xfeff).unwrap();
+        for (name, content) in [
+            ("info.json", "{\"sourceFileKind\":\"e\"}"),
+            ("project/_meta.json", "{\"formatVersion\":8,\"windowBindings\":[{\"className\":\"窗口程序集W\",\"formName\":\"W\"}]}"),
+            ("project/.module.json", "{\"dependencies\":[{\"kind\":\"elib\",\"fileName\":\"krnln\"},{\"kind\":\"ecom\",\"localWorkspace\":\"ecom/lib\"}]}"),
+            ("src/窗口程序集W.txt", ".版本 2\n.支持库 spec\n.程序集 窗口程序集W\n.子程序 _W_创建完毕\nSave()\n"),
+            ("src/.常量.txt", ".版本 2\n.常量 标题, \"你好\"\n"),
+            ("src/.全局变量.txt", ".版本 2\n.全局变量 G, 整数型\n"),
+            ("src/.数据类型.txt", ".版本 2\n.数据类型 T\n.成员 X, 整数型\n"),
+            ("src/.DLL声明.txt", ".版本 2\n.DLL命令 Api, 整数型, \"x.dll\"\n.参数 Arg, 整数型\n"),
+            ("src/W.xml", "<窗口 名称=\"W\" 宽度=\"640\"><按钮 名称=\"保存\" 左边=\"4\" 顶边=\"8\"><按钮.事件 名称=\"被单击\" 处理器=\"窗口程序集W::Save\"/></按钮></窗口>"),
+            ("ecom/lib/info.json", "{\"sourceFileKind\":\"ec\",\"sourceFileName\":\"lib.ec\"}"),
+            ("ecom/lib/project/_meta.json", "{\"formatVersion\":8}"),
+            ("ecom/lib/src/M.txt", ".程序集 M\n.子程序 ModuleCall\n"),
+            ("ecom/lib/src/M.xml", "<窗口 名称=\"ModuleWindow\"/>"),
+            ("ecom/lib/ecom/leaf/info.json", "{\"sourceFileKind\":\"ec\"}"),
+            ("ecom/lib/ecom/leaf/src/L.txt", ".程序集 L\n.子程序 LeafCall\n"),
+            ("image/list.json", "{\"items\":[{\"logicalName\":\"图标\",\"relativePath\":\"image/icon.bin\"}]}"),
+            ("audio/list.json", "{\"items\":[]}"),
+            ("text/list.json", "{\"constants\":[{\"name\":\"长文本\",\"relativePath\":\"text/constant.txt\"}]}"),
+        ] {
+            fs::write(root.join(name), format!("{bom}{content}")).unwrap();
+        }
+        for name in [
+            "image/icon.bin",
+            "audio/clip.bin",
+            "tool/e-packager.exe",
+            "project/.native_source.bin",
+        ] {
+            fs::write(root.join(name), [0, 255, 1]).unwrap();
+        }
+        fs::write(
+            root.join("text/constant.txt"),
+            ".子程序 ResourceIsNotSource",
+        )
+        .unwrap();
+        fs::write(root.join("elib/接口.txt"), ".子程序 InterfaceIsNotSource").unwrap();
+        // Native caches are intentionally listed without JSON parsing or text-budget charges.
+        fs::write(
+            root.join("project/.native_source_map.json"),
+            vec![b'!'; FILE_BYTES_LIMIT as usize + 1],
+        )
+        .unwrap();
+        fs::write(root.join("project/.source_identity.json"), "{invalid-cache").unwrap();
+        root
+    }
+
+    #[test]
+    fn epackager_bom_sources_xml_modules_and_resources_keep_complete_coverage() {
+        let root = epackager_fixture();
+        let limited = summarize(&root, false, Some(1)).unwrap();
+        assert_eq!(limited.source_index.len(), 5);
+        assert_eq!(limited.source_files.len(), 1);
+        assert_eq!(limited.source_file_count, 5);
+        assert_eq!(limited.skipped_module_file_count, 2);
+        assert_eq!(limited.windows.len(), 1);
+        assert_eq!(limited.windows[0].content["name"], "W");
+        assert_eq!(
+            limited.windows[0].content["controls"][1]["bounds"]["top"],
+            8
+        );
+        assert_eq!(limited.windows[0].content["controls"][1]["parent"], "W");
+        assert_eq!(limited.resources.len(), 3);
+        assert_eq!(limited.module_references.len(), 3);
+        assert_eq!(limited.support_libraries, vec!["krnln", "spec"]);
+        let resource_index = limited
+            .configurations
+            .iter()
+            .find(|item| item.relative_path.ends_with("image\\list.json"))
+            .unwrap();
+        assert_eq!(resource_index.kind, "resource_index");
+        assert_eq!(resource_index.content["items"][0]["logicalName"], "图标");
+        assert_eq!(
+            limited.coverage.as_ref().unwrap().omitted_source_file_count,
+            4
+        );
+        for cache in limited
+            .project_files
+            .iter()
+            .filter(|file| file.kind == "native_metadata")
+        {
+            assert_eq!(cache.status, "metadata_only");
+            assert!(cache.error.is_none());
+        }
+        assert!(limited
+            .project_files
+            .iter()
+            .any(|file| file.relative_path.ends_with("lib\\src\\M.xml")
+                && file.status == "excluded_module"));
+        let full = summarize(&root, false, Some(0)).unwrap();
+        assert!(full.coverage.unwrap().complete);
+        assert!(full.source_files.iter().any(|file| file.kind == "DLL声明"
+            && file.declarations.iter().any(|decl| decl.name == "Api")));
+        assert!(full
+            .source_files
+            .iter()
+            .any(|file| file.kind == "自定义类型"
+                && file
+                    .declarations
+                    .iter()
+                    .any(|decl| decl.scope.as_deref() == Some("T"))));
+        let modules = summarize(&root, true, Some(0)).unwrap();
+        assert_eq!(modules.source_index.len(), 7);
+        assert_eq!(modules.windows.len(), 2);
+        assert_eq!(modules.skipped_module_file_count, 0);
+        assert!(modules.coverage.unwrap().complete);
+        assert!(modules
+            .source_index
+            .iter()
+            .any(|file| file.assembly.as_deref() == Some("L")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn broken_xml_marks_coverage_partial_without_losing_source_index() {
+        let root = epackager_fixture();
+        fs::write(
+            root.join("src/W.xml"),
+            "<窗口 名称=\"W\"><按钮 名称=\"B\"></窗口>",
+        )
+        .unwrap();
+        let result = summarize(&root, false, Some(0)).unwrap();
+        assert_eq!(result.source_index.len(), 5);
+        assert!(result.windows.is_empty());
+        let coverage = result.coverage.unwrap();
+        assert!(!coverage.complete);
+        assert_eq!(coverage.failed_paths.len(), 1);
+        assert_eq!(coverage.failed_paths[0]["operation"], "parse_xml");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires EAGENT_EPACKAGER_SAMPLE pointing to an unpacked e-packager sample"]
+    fn scans_real_epackager_sample() {
+        let root = PathBuf::from(
+            std::env::var("EAGENT_EPACKAGER_SAMPLE").expect("set EAGENT_EPACKAGER_SAMPLE"),
+        );
+        let main = summarize(&root, false, Some(0)).unwrap();
+        assert!(
+            main.coverage.as_ref().unwrap().complete,
+            "{:#?}",
+            main.coverage
+        );
+        assert_eq!(main.source_index.len(), 17);
+        assert_eq!(main.skipped_module_file_count, 6);
+        assert_eq!(main.windows.len(), 3);
+        let window = main
+            .windows
+            .iter()
+            .find(|window| window.content["name"] == "_启动窗口")
+            .unwrap();
+        assert_eq!(window.content["node_count"], 607);
+        assert_eq!(window.content["control_count"], 600);
+        assert_eq!(window.content["menu_count"], 7);
+        assert!(window.content["event_count"].as_u64().unwrap() > 150);
+        assert!(window.content.to_string().len() < 1_000_000);
+        assert!(main
+            .project_files
+            .iter()
+            .any(|file| file.kind == "native_metadata"
+                && file.bytes > 7_000_000
+                && file.status == "metadata_only"));
+        let modules = summarize(&root, true, Some(0)).unwrap();
+        assert!(modules.coverage.as_ref().unwrap().complete);
+        assert_eq!(modules.source_index.len(), 23);
+    }
+
     #[test]
     fn scans_full_source_set_and_sidecars_independently_of_return_budget() {
         let root = fixture();

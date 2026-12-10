@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import { isECodeTextSourcePath } from "@/services/agent/ecode-paths";
 
 export interface PreviewDocument {
   id: string;
@@ -24,7 +25,7 @@ export function fileName(path: string): string {
 }
 
 export function documentLanguage(path: string, code = ""): string {
-  if (/\.(epl|e\.txt)$/i.test(path) || /^\s*\.版本\s/m.test(code)) return "epl";
+  if (isECodeTextSourcePath(path) || /\.epl$/i.test(path) || /^\s*\.版本\s/m.test(code)) return "epl";
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   return ({ js: "javascript", ts: "typescript", py: "python", rs: "rust", md: "markdown", yml: "yaml" } as Record<string, string>)[ext] ?? ext;
 }

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { useSettingsStore } from "@/stores/settings";
+import { isECodeBackendPath, isECodeTextSourcePath } from "./ecode-paths";
 import {
   findEplSourceDiagnostics,
   type EplSyntaxDiagnostic,
@@ -705,7 +706,7 @@ function makeStartInstruction(result: {
     result.snapshotComplete
       ? "A complete rollback snapshot has been captured."
       : "Snapshot is partial because the project has more files than the current map returned; only edit files included in recommended reads/snapshot.",
-    "Next: read the relevant .e.txt files, edit with apply_search_replace/save_text_file, then call finish_project_closed_loop.",
+    "Next: read the relevant src/*.txt source and src/*.xml windows, edit with apply_search_replace/save_text_file, then call finish_project_closed_loop. Preserve project/_meta.json and all hidden native files; IDs and bindings are maintained by the backend.",
     reads ? `Recommended reads:\n${reads}` : "",
   ].filter(Boolean).join("\n");
 }
@@ -720,21 +721,21 @@ function makeRepairInstruction(build: ECodeProjectBuildResult, changedFiles: Clo
   }
   if (build.stage === "ecode_to_efile") {
     return [
-      "Regenerating .e from ecode failed. Read stderr and fix the modified .e.txt source.",
+      "Regenerating .e with e-packager failed. Read stderr and fix the relevant src/*.txt source or src/*.xml window. Legacy e2txt projects must be re-exported from the original .e before building.",
       "Priority checks: variable declaration lines must not contain default values; EasyLanguage control blocks must use real paired syntax; do not rewrite GUI structure into a single file.",
       changed ? `Changed files:\n${changed}` : "No changed file was detected against the snapshot.",
       build.stderr ? `stderr:\n${trimOutput(build.stderr, 1_800)}` : "",
     ].filter(Boolean).join("\n");
   }
   return [
-    "ecl compile failed. Use stderr to locate missing modules/support libraries or syntax errors, then read and patch the corresponding .e.txt file and call finish_project_closed_loop again.",
+    "ecl compile failed. Use stderr to locate missing modules/support libraries or syntax errors, then read and patch the corresponding src/*.txt source or src/*.xml window and call finish_project_closed_loop again.",
     changed ? `Changed files:\n${changed}` : "No changed file was detected against the snapshot.",
     build.stderr ? `stderr:\n${trimOutput(build.stderr, 2_200)}` : "",
   ].filter(Boolean).join("\n");
 }
 
 // ---------------------------------------------------------------------------
-// EL pre-flight: cheap control-structure pairing check on edited .e.txt files,
+// EL pre-flight: cheap control-structure pairing check on edited src/*.txt (or legacy .e.txt) files,
 // run before the expensive regenerate + ecl compile. ecl would reject these
 // too, but at the cost of a binary round-trip; catching them here is instant
 // and gives line-precise Chinese-keyword diagnostics instead of raw stderr.
@@ -746,6 +747,7 @@ function preflightChangedFiles(
 ): ClosedLoopPreflightFinding[] {
   const findings: ClosedLoopPreflightFinding[] = [];
   for (const file of changedFiles) {
+    if (!isECodeTextSourcePath(file.relativePath || file.path)) continue;
     const content = currentContentByPath.get(file.path);
     if (content === undefined) continue;
     for (const diag of findEplSourceDiagnostics(content)) {
@@ -770,7 +772,7 @@ function makePreflightRepairInstruction(findings: ClosedLoopPreflightFinding[]):
     .map((f) => `- ${f.relativePath || f.path} 第 ${f.line} 行：${f.message}${f.source ? `\n  源码：${f.source}` : ""}`)
     .join("\n");
   return [
-    "跳过回编/编译：修改后的 .e.txt 存在易语言控制结构配对错误，ecl 必然会拒绝。",
+    "跳过回编/编译：修改后的易语言文本源码存在控制结构配对错误，ecl 必然会拒绝。",
     "请先修复下列配对问题（如果/如果结束、计次循环首/计次循环尾 等必须成对且类型匹配），再调用 finish_project_closed_loop。",
     lines,
     "提醒：不要把控制结构开始语句拼成结束语句；结束语句必须来自真实配对表。",
@@ -782,8 +784,9 @@ async function computeChangedFiles(snapshotPath: string, workflowId: string, eco
   const snapshot = snapshotFromNative(raw.snapshot, workflowId, ecodeDir);
   const currentContentByPath = new Map<string, string>();
   const changedFiles = raw.changes.map(file => {
-    if (file.after_text !== null) currentContentByPath.set(file.path, file.after_text);
-    const diff = file.before_text !== null || file.after_text !== null
+    const backendOnly = isECodeBackendPath(file.relative_path);
+    if (!backendOnly && file.after_text !== null) currentContentByPath.set(file.path, file.after_text);
+    const diff = !backendOnly && (file.before_text !== null || file.after_text !== null)
       ? makeDiffPreview(file.before_text ?? "", file.after_text ?? "")
       : {addedLines: 0, removedLines: 0, preview: `${file.change_kind}: byte-level change (${file.before_bytes} -> ${file.after_bytes})`};
     return {path: file.path, relativePath: file.relative_path, beforeHash: file.before_hash ?? "missing", afterHash: file.after_hash ?? "missing",
@@ -840,7 +843,7 @@ export async function startProjectClosedLoopWorkflow(
           parse,
           baseline: null,
           recommended_reads: [],
-          next_instruction: `Export failed. Fix e2txt/toolchain first.\n${trimOutput(exported.stderr || exported.stdout, 1_800)}`,
+          next_instruction: `Export failed. Fix e-packager/toolchain first.\n${trimOutput(exported.stderr || exported.stdout, 1_800)}`,
         };
       }
       ecodeDir = exported.ecode_dir;
@@ -1033,7 +1036,7 @@ export async function finishProjectClosedLoopWorkflow(
       preflight_findings: preflightFindings,
       repair_instruction: repairInstruction,
       next_instruction:
-        "EL 预检发现控制结构配对错误，已跳过回编/编译。请按 repair_instruction 修复对应 .e.txt 的配对问题后再次调用 finish_project_closed_loop。",
+        "EL 预检发现控制结构配对错误，已跳过回编/编译。请按 repair_instruction 修复对应 src/*.txt 源码的配对问题后再次调用 finish_project_closed_loop。",
     };
   }
 

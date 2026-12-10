@@ -3,8 +3,10 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TextDecoder } from "node:util";
+import { createHash } from "node:crypto";
 
 import { startAgentRun } from "@/services/agent/runner";
+import { isECodeBackendPath, isECodeModulePath, isECodeTextSourcePath } from "@/services/agent/ecode-paths";
 import type { AgentTrace, LLMConfig } from "@/types/llm";
 
 interface SmokeOptions {
@@ -117,25 +119,50 @@ async function stageModuleDependencies(erootDir: string, modulePaths: string[]):
   return staged;
 }
 
-async function writeEcodeModuleRefs(ecodeDir: string, modulePaths: string[]): Promise<string[]> {
-  if (modulePaths.length === 0) return [];
-  const moduleDir = path.join(ecodeDir, "模块");
-  await fs.mkdir(moduleDir, { recursive: true });
-  const refs: string[] = [];
+async function updateEpackagerDependencies(repoRoot: string, ecodeDir: string, modulePaths: string[]): Promise<string[]> {
+  if (!modulePaths.length) return [];
+  const tools = makeToolchain(repoRoot);
+  const args = ["--e-dir", tools.erootDir, "update", ecodeDir];
+  for (const modulePath of modulePaths) args.push(path.extname(modulePath).toLowerCase() === '.fne' ? '--add-elib' : '--add-ecom', modulePath);
+  const result = await runProcess(tools.epackagerExe, args, ecodeDir, 300_000);
+  if (result.exitCode !== 0) throw new Error(["更新工程依赖失败", result.stdout, result.stderr].join(String.fromCharCode(10)));
+  return modulePaths;
+}
 
-  for (const modulePath of modulePaths) {
-    const stem = path.basename(modulePath, path.extname(modulePath));
-    const displayName = stem.includes("精易") ? "精易模块" : stem;
-    const descPath = path.join(moduleDir, `${displayName}.desc.json`);
-    await fs.writeFile(
-      descPath,
-      `${JSON.stringify({ Source: modulePath }, null, 4)}\n`,
-      "utf8",
-    );
-    refs.push(descPath);
-  }
+async function writePackagerText(filePath: string, text: string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, '\uFEFF' + text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n'), 'utf8');
+}
 
-  return refs;
+async function isEpackagerProject(root: string): Promise<boolean> {
+  return await pathExists(path.join(root, 'info.json')) && await pathExists(path.join(root, 'project/_meta.json')) &&
+    (await fs.stat(path.join(root, 'src')).catch(() => null))?.isDirectory() === true;
+}
+
+// Keep the native format contract aligned with epackager.rs create_project/add_source.
+// The existing build-identity fixture verifies required sidecars and readable source paths.
+async function createEpackagerConsoleProject(root: string, code: string): Promise<string> {
+  if (await pathExists(path.join(root, 'info.json'))) throw new Error('拒绝覆盖已有文本工程');
+  const normalized = normalizeCodeForTemplate(code);
+  const assembly = /^\s*\.程序集\s+([^,，\r\n]+)/m.exec(normalized)?.[1]?.trim();
+  if (!assembly || /[/\\:\u0000]/.test(assembly)) throw new Error('程序集名不能用于文件路径');
+  for (const directory of ['src', 'project', 'image', 'audio', 'text']) await fs.mkdir(path.join(root, directory), { recursive: true });
+  const sourceRelative = `src/${assembly}.txt`, key = `class:${assembly}`;
+  const json = (relative: string, value: unknown) => writePackagerText(path.join(root, relative), JSON.stringify(value, null, 2));
+  await json('info.json', { version: 1, sourceFileKind: 'e', sourceFileName: '控制台程序.e', sourcePath: '', toolUrl: 'https://github.com/aiqinxuancai/e-packager' });
+  await json('project/_meta.json', {
+    formatVersion: 8, sourceFileKind: 'e', projectSubsystem: 'console', programTextFormat: 'ide-literals-v1',
+    programIdentityFormat: 'native-views-v1', programCallFormat: 'provenance-v1', constantTextFormat: 'ide-long-text-v1',
+    sourceFiles: [{ key, logicalName: assembly, relativePath: sourceRelative, literalFormat: 'ide', callBindings: false, identityBindings: false }],
+    formFiles: [], windowBindings: [], folders: [], rootChildKeys: [key], folderAllocatedKey: 0,
+    systemInfo: { fileType: 1, compileMajor: 5, compileMinor: 6, compileType: 1, unknown1: 1, unknown2: 1, unknown3: 0, unknownType: 458753, reserved: [0, 0, 0, 0, 0, 0, 0, 0], extensionBytes: [] },
+  });
+  await json('project/.module.json', { projectName: '控制台程序', versionText: '1.7', sourcePath: '', dependencies: [{ kind: 'elib', name: '系统核心支持库', fileName: 'krnln', guid: 'd09f2340818511d396f6aaf844c7e325', versionText: '5.7', path: '', resolvedPath: '', reExport: false }] });
+  for (const file of ['.source_identity.json', '.call_bindings.json']) await json('project/' + file, { formatVersion: 1, pages: {} });
+  for (const directory of ['image', 'audio']) await json(directory + '/list.json', { items: [] });
+  await json('text/list.json', { formatVersion: 1, constants: [] });
+  for (const file of ['.全局变量.txt', '.数据类型.txt', '.DLL声明.txt', '.常量.txt']) await writePackagerText(path.join(root, 'src', file), '');
+  const codePath = path.join(root, sourceRelative); await writePackagerText(codePath, normalized); return codePath;
 }
 
 async function listFiles(root: string, limit: number): Promise<string[]> {
@@ -159,19 +186,14 @@ async function listFiles(root: string, limit: number): Promise<string[]> {
   return files;
 }
 
-async function readTextAuto(filePath: string, maxChars = 12_000) {
-  const bytes = await fs.readFile(filePath);
-  const content = decodeBytes(bytes);
-  const truncated = [...content].length > maxChars;
-  return {
-    path: filePath,
-    content: truncated
-      ? `${[...content].slice(0, maxChars).join("")}\n\n... [已截断，原始文件 ${bytes.length} 字节] ...`
-      : content,
-    encoding: content === decodeBytes(bytes) ? "UTF-8/GBK" : "unknown",
-    bytes: bytes.length,
-    truncated,
-  };
+async function readTextAuto(filePath: string, maxChars = 12_000, startChar = 0) {
+  const bytes = await fs.readFile(filePath), chars = [...decodeBytes(bytes)];
+  const start = Math.max(0, startChar), end = Math.min(chars.length, start + maxChars);
+  const content = chars.slice(start, end).join("");
+  return { path: filePath, content, encoding: "UTF-8/GBK", bytes: bytes.length, truncated: end < chars.length,
+    code_hash: createHash("sha256").update(bytes).digest("hex"), start_char: start, returned_chars: end - start, total_chars: chars.length,
+    start_line: chars.slice(0, start).join("").split(/\r?\n/).length, total_lines: chars.join("").split(/\r?\n/).length,
+    next_start_char: end < chars.length ? end : null, is_partial: start > 0 || end < chars.length };
 }
 
 function relativeWinPath(root: string, filePath: string): string {
@@ -179,7 +201,7 @@ function relativeWinPath(root: string, filePath: string): string {
 }
 
 function isEcodeSourceFile(filePath: string): boolean {
-  return path.basename(filePath).endsWith(".e.txt");
+  return isECodeTextSourcePath(filePath);
 }
 
 async function countEcodeSourceFiles(root: string): Promise<number> {
@@ -205,7 +227,8 @@ async function collectEcodeSourceFiles(
   for (const entry of entries) {
     const fullPath = path.join(root, entry.name);
     if (entry.isDirectory()) {
-      if (!includeModules && entry.name === "模块") {
+      if (isECodeBackendPath(fullPath)) continue;
+      if (!includeModules && isECodeModulePath(fullPath)) {
         skipped.count += await countEcodeSourceFiles(fullPath);
         continue;
       }
@@ -217,16 +240,18 @@ async function collectEcodeSourceFiles(
 }
 
 function ecodeReadRank(relativePath: string): number {
-  const normalized = relativePath.replace(/\//g, "\\");
-  if (normalized === "全局变量.e.txt" || normalized.endsWith("\\全局变量.e.txt")) return 0;
-  if (normalized.includes("\\代码\\") && normalized.endsWith(".form.e.txt")) return 1;
-  if (normalized.includes("\\代码\\") && normalized.endsWith(".class.e.txt")) return 2;
-  if (normalized.includes("\\代码\\") && normalized.endsWith(".static.e.txt")) return 3;
-  return 9;
+  const name = path.basename(relativePath.replaceAll(String.fromCharCode(92), "/"));
+  if ([".全局变量.txt", "全局变量.txt", "全局变量.e.txt"].includes(name)) return 0;
+  if (name.startsWith("窗口程序集_") || name.endsWith(".form.e.txt")) return 1;
+  return isECodeTextSourcePath(relativePath) ? 2 : 9;
 }
 
 function ecodeFileKind(filePath: string): string {
   const name = path.basename(filePath);
+  if (name.startsWith("窗口程序集_") && name.endsWith(".txt")) return "窗口程序集";
+  if ([".全局变量.txt", "全局变量.txt"].includes(name)) return "全局变量";
+  if (name === ".常量.txt") return "常量";
+  if (name === ".数据类型.txt") return "自定义类型";
   if (name.endsWith(".form.e.txt")) return "窗口程序集";
   if (name.endsWith(".class.e.txt")) return "类模块";
   if (name.endsWith(".static.e.txt")) return "程序集";
@@ -399,15 +424,13 @@ function makeToolchain(repoRoot: string) {
     "eaicoding-desktop",
     "eagent-tools",
   );
-  const erootDir = path.join(appDataRoot, "eroot");
+  const erootDir = process.env.EAICODING_EROOT || path.join(appDataRoot, "eroot");
   const eExe = path.join(erootDir, "e.exe");
   const eparserExe = path.join(resourceRoot, "eparser32", "eparser32.exe");
   const eparserDll = path.join(resourceRoot, "ecodeparser", "ECodeParser.dll");
-  const e2txtExe = path.join(resourceRoot, "e2txt", "e2txt.exe");
-  const e2txtCwd = path.join(resourceRoot, "e2txt");
+  const epackagerExe = path.join(resourceRoot, "e-packager", "e-packager.exe");
   const eclExe = path.join(resourceRoot, "ecl", "ecl.exe");
   const eclCwd = path.join(resourceRoot, "ecl");
-  const templateDir = path.join(resourceRoot, "templates", "console.ecode");
   const generatedRoot = path.join(
     process.env.LOCALAPPDATA ?? os.tmpdir(),
     "eaicoding-desktop",
@@ -425,11 +448,9 @@ function makeToolchain(repoRoot: string) {
     eExe,
     eparserExe,
     eparserDll,
-    e2txtExe,
-    e2txtCwd,
+    epackagerExe,
     eclExe,
     eclCwd,
-    templateDir,
     generatedRoot,
     autoRunsRoot,
   };
@@ -483,15 +504,19 @@ async function invokeBackend(
     const filePath = String(rawArgs.filePath ?? "");
     const maxChars =
       typeof rawArgs.maxChars === "number" ? rawArgs.maxChars : 12_000;
-    return readTextAuto(filePath, maxChars);
+    return readTextAuto(filePath, maxChars, typeof rawArgs.startChar === "number" ? rawArgs.startChar : 0);
   }
 
   if (command === "write_text_file") {
     const filePath = String(rawArgs.filePath ?? "");
     const content = String(rawArgs.content ?? "");
+    const previous = await fs.readFile(filePath).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+    const previousHash = previous === null ? null : createHash("sha256").update(previous).digest("hex");
+    if (previous !== null && rawArgs.expectedHash !== previousHash) throw new Error("conflict:" + filePath);
+    if (previous === null && rawArgs.expectedHash) throw new Error("conflict:" + filePath);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const bytes = Buffer.from(content, "utf8");
-    await fs.writeFile(filePath, bytes);
+    await fs.writeFile(filePath, bytes, { flag: previous === null ? "wx" : "w" });
     return {
       path: filePath,
       bytes: bytes.length,
@@ -535,30 +560,11 @@ async function invokeBackend(
           "ecode",
           `${path.basename(sourcePath, path.extname(sourcePath))}-${Date.now()}`,
         );
+    if (await pathExists(outputDir) && (await fs.readdir(outputDir)).length) throw new Error("导出目录已有内容，请选择新的目录，避免覆盖现有工程");
     await fs.mkdir(outputDir, { recursive: true });
-    const result = await runProcess(
-      tools.e2txtExe,
-      [
-        "-log",
-        "-enc",
-        "UTF-8",
-        "-ns",
-        "2",
-        "-e",
-        "-src",
-        sourcePath,
-        "-dst",
-        outputDir,
-        "-mode",
-        "e2t",
-      ],
-      tools.e2txtCwd,
-      180_000,
-    );
+    const result = await runProcess(tools.epackagerExe, ["--e-dir", tools.erootDir, "unpack", sourcePath, outputDir, "--no-tool-output"], outputDir, 300_000);
     return {
-      success:
-        result.exitCode === 0 &&
-        (result.stdout.includes("SUCC:") || result.stderr.includes("SUCC:")),
+      success: result.exitCode === 0 && await isEpackagerProject(outputDir),
       stdout: result.stdout,
       stderr: result.stderr,
       source_path: sourcePath,
@@ -571,9 +577,7 @@ async function invokeBackend(
   if (command === "summarize_ecode_project_for_agent") {
     const ecodeDir = String(rawArgs.ecodeDir ?? "");
     const includeModules = rawArgs.includeModules === true;
-    const maxFiles = typeof rawArgs.maxFiles === "number"
-      ? Math.max(1, Math.min(rawArgs.maxFiles, 120))
-      : 40;
+    const maxFiles = typeof rawArgs.maxFiles === "number" && rawArgs.maxFiles > 0 ? Math.min(rawArgs.maxFiles, 120) : Number.MAX_SAFE_INTEGER;
     const skipped = { count: 0 };
     const sourcePaths: string[] = [];
     await collectEcodeSourceFiles(ecodeDir, includeModules, sourcePaths, skipped);
@@ -628,46 +632,26 @@ async function invokeBackend(
   if (command === "generate_efile_from_ecode") {
     const ecodeDir = String(rawArgs.ecodeDir ?? "");
     const explicitOutputPath = String(rawArgs.outputPath ?? "").trim();
+    if (!await isEpackagerProject(ecodeDir)) throw new Error("这是旧版文本工程；请用 export_efile_to_ecode 从原始 .e 重新导出为 e-packager 工程后编辑回包，以保留控件ID与子夹归属。");
     const outputPath =
       explicitOutputPath ||
       path.join(tools.autoRunsRoot, `run-${Date.now()}`, "generated-from-ecode.e");
     await fs.mkdir(path.dirname(outputPath), { recursive: true });
-    const result = await runProcess(
-      tools.e2txtExe,
-      [
-        "-log",
-        "-enc",
-        "UTF-8",
-        "-ns",
-        "2",
-        "-e",
-        "-src",
-        ecodeDir,
-        "-dst",
-        outputPath,
-        "-mode",
-        "t2e",
-      ],
-      tools.e2txtCwd,
-      180_000,
-    );
-    const outputReady = await waitForPath(outputPath, 3_000, 50);
-    const success =
-      result.exitCode === 0 &&
-      (result.stdout.includes("SUCC:") || result.stderr.includes("SUCC:")) &&
-      outputReady;
+    const pendingDir = await fs.mkdtemp(path.join(path.dirname(outputPath), "eaicoding-pack-"));
+    const pendingOutput = path.join(pendingDir, "generated.e");
+    let result: RunProcessResult, success = false;
+    try {
+      result = await runProcess(tools.epackagerExe, ["--e-dir", tools.erootDir, "pack", ecodeDir, pendingOutput], ecodeDir, 300_000);
+      success = result.exitCode === 0 && await waitForPath(pendingOutput, 3_000, 50);
+      if (success) await fs.copyFile(pendingOutput, outputPath);
+    } finally { await fs.rm(pendingDir, { recursive: true, force: true }); }
     return {
       success,
       stdout: result.stdout,
-      stderr:
-        result.exitCode === 0 &&
-          !outputReady &&
-          !(result.stdout.includes("SUCC:") || result.stderr.includes("SUCC:"))
-          ? `${result.stderr}\ne2txt 已退出，但目标 .e 文件未在预期时间内确认。`.trim()
-          : result.stderr,
+      stderr: result.exitCode === 0 && !success ? [result.stderr, "e-packager 已退出，但没有生成本次目标 .e 文件。"].join(String.fromCharCode(10)).trim() : result.stderr,
       source_path: null,
       ecode_dir: ecodeDir,
-      output_path: outputPath,
+      output_path: success ? outputPath : null,
       files: await listFiles(ecodeDir, 200),
     };
   }
@@ -680,10 +664,8 @@ async function invokeBackend(
       : [];
     const timestamp = Date.now();
     const workDir = path.join(tools.generatedRoot, `project-${timestamp}`);
-    await fs.cp(tools.templateDir, workDir, { recursive: true });
-    const moduleRefs = await writeEcodeModuleRefs(workDir, modulePaths);
-    const codePath = path.join(workDir, "代码", "程序集1.static.e.txt");
-    await fs.writeFile(codePath, normalizeCodeForTemplate(code), "utf8");
+    await createEpackagerConsoleProject(workDir, code);
+    const moduleRefs = await updateEpackagerDependencies(repoRoot, workDir, modulePaths);
 
     const outputPath =
       explicitOutputPath.trim() ||
@@ -744,6 +726,7 @@ async function invokeBackend(
           ? `已放置依赖模块：\n${stagedModules.join("\n")}\n\n${result.stdout}`
           : result.stdout,
       stderr,
+      source_path: sourcePath,
       output_path: outputExists ? outputPath : null,
     };
   }
