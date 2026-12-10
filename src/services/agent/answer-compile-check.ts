@@ -104,13 +104,11 @@ export async function checkAnswerCompiles(
 
   let compiled: CompileResult;
   try {
-    const easyLanguageRoot = useSettingsStore.getState().easyLanguageRoot || null;
     compiled = await invokeTask<CompileResult>("compile_efile", {
       sourcePath: generated.output_path,
       outputPath: null,
       staticLink: true,
       modulePaths: dedupedModules.length > 0 ? dedupedModules : null,
-      easyLanguageRoot,
     }, signal);
   } catch (err) {
     throwIfAborted(signal);

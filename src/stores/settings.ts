@@ -9,6 +9,8 @@ import { parseRequestHeaders } from '@/lib/model-headers';
 import { resolveReasoningEffort, supportedReasoningLevels, type ReasoningLevel } from '@/lib/model-reasoning';
 import { migrateCustomModelLimits, resolveModelLimits, validateModelLimits } from '@/lib/model-limits';
 
+let environmentSyncTimer: ReturnType<typeof setTimeout> | undefined;
+
 export interface ProviderProfile {
   id: string;
   authMode?: "account" | "api-key";
@@ -197,7 +199,7 @@ export const useSettingsStore = create<SettingsState>()(
       petEnabled: true,
       petSoundEnabled: false,
       petPosition: null,
-      easyLanguageRoot: "D:\\e",
+      easyLanguageRoot: "",
       easyLanguageGenerateDir: "",
       easyLanguageCompileDir: "",
       approveSourceEdits: false,
@@ -265,7 +267,14 @@ export const useSettingsStore = create<SettingsState>()(
       setPetEnabled: (petEnabled) => set({ petEnabled }),
       setPetSoundEnabled: (petSoundEnabled) => set({ petSoundEnabled }),
       setPetPosition: (petPosition) => set({ petPosition }),
-      setEasyLanguageRoot: (easyLanguageRoot) => set({ easyLanguageRoot }),
+      setEasyLanguageRoot: (easyLanguageRoot) => {
+        set({ easyLanguageRoot });
+        clearTimeout(environmentSyncTimer);
+        environmentSyncTimer = setTimeout(() => {
+          void invoke("sync_easy_language_env", { sourcePath: easyLanguageRoot.trim() })
+            .catch(error => console.warn("易语言环境同步失败", error));
+        }, 1200);
+      },
       setEasyLanguageGenerateDir: (easyLanguageGenerateDir) =>
         set({ easyLanguageGenerateDir }),
       setEasyLanguageCompileDir: (easyLanguageCompileDir) =>
@@ -319,6 +328,12 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: "eaicoding-settings",
       storage: createJSONStorage(() => idbStorage),
+      onRehydrateStorage: () => (state, error) => {
+        if (error || !state) return;
+        // Existing settings also become the sync source on the first upgraded launch.
+        void invoke("sync_easy_language_env", { sourcePath: state.easyLanguageRoot.trim() })
+          .catch(error => console.warn("易语言环境启动同步失败", error));
+      },
       version: 11,
       migrate: (persistedState, fromVersion) => {
         if (!persistedState || typeof persistedState !== "object") {

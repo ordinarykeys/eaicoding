@@ -613,7 +613,6 @@ async function buildECodeProjectForWorkflow(input: {
     outputPath: exeOutputPath,
     staticLink: input.staticLink,
     modulePaths: input.modulePaths.length > 0 ? input.modulePaths : null,
-    easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
   }, input.signal);
 
   return {

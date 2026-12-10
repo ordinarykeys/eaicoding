@@ -23,7 +23,8 @@ export function ModuleDetails({ entry, onBack }: { entry: UserModuleEntry | null
   const [rawHistory, setRawHistory] = useState<number[]>([]);
   const [declarationsLoaded, setDeclarationsLoaded] = useState(false);
   const epoch = useRef(0);
-  const source = entry?.storedPath.replace(/\.ec$/i, ".parse_output.txt");
+  const isEcModule = Boolean(entry?.storedPath && /\.ec$/i.test(entry.storedPath));
+  const source = isEcModule ? entry?.storedPath.replace(/\.ec$/i, ".parse_output.txt") : undefined;
   useEffect(() => {
     let live = true; setBusy(true); setError("");
     const load = entry ? loadStoredIndex(entry.id).then(value => {
@@ -74,7 +75,7 @@ export function ModuleDetails({ entry, onBack }: { entry: UserModuleEntry | null
   return <section className="module-details" aria-label="模块详情">
     <header className="module-detail-header"><button type="button" className="module-back" onClick={onBack}><ArrowLeft size={16} />模块库</button><h2>{entry?.name ?? "内置精易知识库"}</h2><p>{entry ? `${entry.apiCount} 条命令（含内部子程序和 DLL 声明）· ${entry.classCount} 个程序集` : "6779 条文档条目 · 2026-05-01 快照"}</p></header>
     <div className="module-detail-tabs" role="tablist" aria-label="模块内容">
-      {[["commands", "命令接口"], ["classes", entry ? "类与程序集" : "类方法"], ["declarations", "类型与其他声明"], ...(entry ? [["raw", "完整解析文本"]] : [])].map(([value, label]) => <button type="button" role="tab" key={value} aria-selected={tab === value} onClick={() => changeTab(value)}>{label}</button>)}
+      {[["commands", "命令接口"], ["classes", entry ? "类与程序集" : "类方法"], ["declarations", "类型与其他声明"], ...(isEcModule ? [["raw", "完整解析文本"]] : [])].map(([value, label]) => <button type="button" role="tab" key={value} aria-selected={tab === value} onClick={() => changeTab(value)}>{label}</button>)}
     </div>
     {error && <p role="alert" className="module-detail-error">{error}</p>}
     {busy && <p role="status" className="module-detail-loading">正在读取解析内容…</p>}
@@ -91,7 +92,7 @@ export function ModuleDetails({ entry, onBack }: { entry: UserModuleEntry | null
       <footer className="module-detail-pagination"><span>{filtered.length} 项 · 第 {current + 1}/{pages} 页</span><button type="button" disabled={current === 0} onClick={() => setPage(current - 1)}>上一页</button><button type="button" disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>下一页</button></footer>
       {selected && <article className="module-api-detail" aria-label="接口详情"><header><FileText size={16} /><strong>{selected.name}</strong><button type="button" onClick={() => void copyText(selected.signature).then(() => toast.success("签名已复制"))}><CopySimple size={14} />复制签名</button></header><pre>{selected.signature}</pre>{selected.description && <p>{selected.description}</p>}{Boolean(selected.params?.length) && <table><thead><tr><th>参数</th><th>类型</th><th>属性 / 说明</th></tr></thead><tbody>{selected.params!.map((param, i) => <tr key={i}><td>{param.name}</td><td>{param.type}</td><td>{[param.byRef && "传址", param.array && "数组", param.optional && "可空", param.description].filter(Boolean).join(" · ")}</td></tr>)}</tbody></table>}</article>}
     </>}
-    {entry && <p className="module-count-note">显示解析器实际导出的全部文本和声明；未导出的二进制资源不计入此结果。内部子程序仅供查看，AI 检索仅使用公开接口。</p>}
+    {entry && <p className="module-count-note">{isEcModule ? "显示解析器实际导出的全部文本和声明；" : "FNE 支持库显示探测器导出的命令和数据类型；"}未导出的二进制资源不计入此结果。内部子程序仅供查看，AI 检索仅使用公开接口。</p>}
     {entry?.vectorError && <p className="module-count-note">语义索引未生成，关键词检索可用。原因：{entry.vectorError}</p>}
   </section>;
 }

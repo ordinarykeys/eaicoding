@@ -1,10 +1,12 @@
 mod agent_runtime;
 mod agent_context;
+mod env_sync;
 mod crypto;
 mod deepseek_account;
 mod deepseek_web;
 mod desktop_menu;
 mod eagent_tools;
+mod e2txt_environment;
 mod easy_language_sdk;
 mod support_library;
 mod project_snapshot;
@@ -85,6 +87,9 @@ pub fn run() {
                 detect_eagent_tools,
                 scan_easy_language_env,
                 probe_easy_language_env,
+                env_sync::sync_easy_language_env,
+                env_sync::easy_language_sync_status,
+                env_sync::reset_bundled_eroot,
                 collect_workspace_instructions,
                 support_library::inspect_support_library,
                 project_snapshot::snapshot_project,

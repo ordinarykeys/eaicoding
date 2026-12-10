@@ -4,6 +4,7 @@ export { parseRawModuleApis } from "./module-parser";
 import { invoke } from "@tauri-apps/api/core";
 import { get as idbGet, set as idbSet, del as idbDel } from "idb-keyval";
 import { useSettingsStore } from "@/stores/settings";
+import { formatFneInspection, fneCoverageWarning, mapFneInspection, type FneModuleInspection } from "./fne-module-parser";
 
 // ---------------------------------------------------------------------------
 // Types — used by settings store (metadata) + IndexedDB (full payload).
@@ -46,7 +47,7 @@ export interface UserModuleEntry {
   name: string;
   /** User's original .ec path on disk (display only). May become stale if user moves the file. */
   sourcePath: string | null;
-  /** Copy under app_local_data/user-modules/<id>.ec — what we actually parse. */
+  /** Copy under app_local_data/user-modules/<id>.(ec|fne) — what we actually parse. */
   storedPath: string;
   fileBytes: number;
   status: "pending" | "parsing" | "indexing" | "ready" | "error";
@@ -55,6 +56,7 @@ export interface UserModuleEntry {
   phaseDone?: number;
   phaseTotal?: number;
   vectorError?: string | null;
+  scanWarning?: string | null;
   publicApiCount?: number;
   apiCount: number;
   classCount: number;
@@ -91,6 +93,7 @@ export interface StoredModuleIndex {
     builtAt: number;
   } | null;
 }
+
 
 // ---------------------------------------------------------------------------
 // Mirror of Rust ParseResult struct (src-tauri/src/ecode_parser.rs:370)
@@ -221,6 +224,7 @@ export async function rebuildUserModule(moduleId: string): Promise<void> {
     status: "parsing",
     phase: "native_parse",
     lastError: null,
+    scanWarning: null,
     updatedAt: Date.now(),
   });
   await runUploadPipeline(moduleId, entry.storedPath);
@@ -261,14 +265,27 @@ async function runUploadPipeline(moduleId: string, storedPath: string): Promise<
   };
 
   try {
-    const parseResult = await invoke<ParseResult>("parse_efile", { filePath: storedPath });
-    if (!current()) return;
-    if (!parseResult.success) {
-      throw new Error(parseResult.error ?? "parse_efile 返回失败");
+    const isFne = /\.fne$/i.test(storedPath);
+    let apis: UserModuleApi[];
+    let assemblies: UserModuleAssembly[];
+    let declarations: ModuleDeclaration[];
+    let parsedText = "";
+    let scanWarning: string | null = null;
+    if (isFne) {
+      const inspection = await invoke<FneModuleInspection>("inspect_support_library", { fnePath: storedPath, query: null, maxItems: 4096, easyLanguageRoot: null });
+      if (!current()) return;
+      ({ apis, assemblies, declarations } = mapFneInspection(inspection));
+      parsedText = formatFneInspection(inspection);
+      scanWarning = fneCoverageWarning(inspection);
+      updateEntry({ phase: "structure", phaseDone: 1, phaseTotal: 1 });
+    } else {
+      const parseResult = await invoke<ParseResult>("parse_efile", { filePath: storedPath });
+      if (!current()) return;
+      if (!parseResult.success) throw new Error(parseResult.error ?? "parse_efile 返回失败");
+      parsedText = parseResult.output ?? "";
+      updateEntry({ phase: "structure", phaseDone: 0, phaseTotal: 0 });
+      ({ apis, assemblies, declarations } = await moduleWorkerRequest("parse", parsedText, (done, total) => updateEntry({ phaseDone: done, phaseTotal: total })));
     }
-    const parsedText = parseResult.output ?? "";
-    updateEntry({ phase: "structure", phaseDone: 0, phaseTotal: 0 });
-    const { apis, assemblies, declarations } = await moduleWorkerRequest("parse", parsedText, (done, total) => updateEntry({ phaseDone: done, phaseTotal: total }));
     if (!current()) return;
 
     const stored: StoredModuleIndex = {
@@ -290,6 +307,7 @@ async function runUploadPipeline(moduleId: string, storedPath: string): Promise<
       publicApiCount: apis.filter(api => api.isPublic).length,
       phase: "model_loading",
       vectorError: null,
+      scanWarning,
       classCount: assemblies.length,
       indexedCount: 0,
       hasVectorIndex: false,

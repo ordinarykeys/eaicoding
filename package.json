@@ -1,7 +1,7 @@
 {
   "name": "eaicoding-desktop",
   "private": true,
-  "version": "0.1.17",
+  "version": "0.1.19",
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/prepare-ort.mjs",
@@ -41,6 +41,7 @@
     "package:portable": "node scripts/package-portable.mjs",
     "package:release": "node scripts/package-release.mjs",
     "test:module-parser": "node scripts/test-module-parser.mjs",
+    "test:fne-module-parser": "node scripts/test-fne-module-parser.mjs",
     "test:native-workbench": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-native-workbench.ps1",
     "prepare:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-installer.ps1",
     "test:model-providers": "node scripts/test-model-providers.mjs",
@@ -52,6 +53,8 @@
     "test:build-identity": "node scripts/test-build-identity.mjs",
     "test:closed-loop-identity": "node scripts/test-closed-loop-identity.mjs",
     "build:support-library-probe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-support-library-probe.ps1",
+    "build:e2txt-environment": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-e2txt-registry.ps1",
+    "build:exui-adapter": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-exui-adapter.ps1",
     "test:exui-native": "node scripts/test-exui-toolchain.mjs",
     "test:exui-metadata": "node scripts/test-exui-native.mjs"
   },

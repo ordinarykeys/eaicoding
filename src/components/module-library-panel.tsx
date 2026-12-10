@@ -45,8 +45,8 @@ function UserModuleLibraryCard({ modules }: { modules: UserModuleEntry[] }) {
     const picked = await openDialog({
       multiple: true,
       directory: false,
-      title: "选择 .ec 模块文件",
-      filters: [{ name: "易语言模块", extensions: ["ec"] }],
+      title: "选择 .ec 或 .fne 模块文件",
+      filters: [{ name: "易语言模块", extensions: ["ec", "fne"] }],
     });
     const rawPaths = Array.isArray(picked)
       ? picked.filter((item): item is string => typeof item === "string")
@@ -55,13 +55,12 @@ function UserModuleLibraryCard({ modules }: { modules: UserModuleEntry[] }) {
         : [];
     if (rawPaths.length === 0) return;
 
-    // Defensive: dialog filters can be bypassed (user switches to "All files").
-    // The module library only accepts .ec — reject anything else with a clear toast.
-    const paths = rawPaths.filter((p) => /\.ec$/i.test(p));
+    // Defensive: dialog filters can be bypassed; accept only supported module formats.
+    const paths = rawPaths.filter((p) => /\.(ec|fne)$/i.test(p));
     const rejected = rawPaths.length - paths.length;
     if (rejected > 0) {
       toast.error(
-        `已忽略 ${rejected} 个非 .ec 文件，模块库只接受易语言模块（.ec）`,
+        `已忽略 ${rejected} 个不支持的文件，模块库只接受 .ec 或 .fne`,
       );
     }
     if (paths.length === 0) return;
@@ -118,7 +117,7 @@ function UserModuleLibraryCard({ modules }: { modules: UserModuleEntry[] }) {
           </CardTitle>
           <Button size="sm" onClick={uploadModules} disabled={isUploading}>
             <UploadSimple className="h-4 w-4" />
-            上传 .ec
+            上传 .ec / .fne
           </Button>
         </div>
         <CardDescription>管理易语言模块，供 AI 检索接口并生成代码。</CardDescription>
@@ -152,7 +151,7 @@ function UserModuleLibraryCard({ modules }: { modules: UserModuleEntry[] }) {
         <div className="module-library-list space-y-2" aria-busy={query.trim().toLocaleLowerCase() !== deferredQuery}>
           {modules.length === 0 ? (
             <div className="rounded-md bg-card px-3 py-8 text-center text-sm text-muted-foreground">
-              暂无用户模块。点击上方「上传 .ec」开始注册——精易、OkHttp、团队封装库等都可以加进来。
+              暂无用户模块。点击上方「上传 .ec / .fne」开始注册——支持源码模块和二进制支持库。
             </div>
           ) : (
             visible.map((entry) => (
@@ -200,7 +199,7 @@ function UserModuleRow({
       case "ready":
         return entry.hasVectorIndex ? "已就绪" : "关键词检索已就绪";
       case "parsing":
-        return entry.phase === "structure" ? `整理接口 ${entry.phaseDone ?? 0}/${entry.phaseTotal || "…"} 行` : "正在解析文件…";
+        return entry.phase === "structure" ? `整理接口 ${entry.phaseDone ?? 0}/${entry.phaseTotal || "…"} 行` : /\.fne$/i.test(entry.storedPath) ? "正在扫描 FNE 支持库…" : "正在解析文件…";
       case "indexing":
         return entry.apiCount > 0
           ? entry.phase === "model_loading" ? "接口可检索 · 正在加载语义模型…" : `接口可检索 · 语义索引 ${entry.indexedCount}/${entry.apiCount} (${indexingPct}%)`
@@ -254,6 +253,7 @@ function UserModuleRow({
             错误：{entry.lastError}
           </pre>
         )}
+        {entry.scanWarning && <p role="status" className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">扫描提示：{entry.scanWarning}</p>}
       </div>
       <Button
         variant="outline"

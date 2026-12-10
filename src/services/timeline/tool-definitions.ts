@@ -3,11 +3,11 @@ import { statuses } from './records'
 const config = { maxTasks: 1000 }
 export const upstreamTimelineTools = [
 {name: 'timeline_tree',description:
-            'Start and select a new task tree, or select an existing tree for the goal. Add or edit tasks with timeline_tasks.',parameters: {
+            'Create a task tree with {"action":"start","title":"Goal"}; OMIT id when creating. The host returns activeTree. To select an existing tree, pass {"action":"select","id":"<returned activeTree>"} without title or description. Add or edit tasks with timeline_tasks.',parameters: {
             action: { type: 'string', required: true, enum: ['start', 'select'] },
             id: {
               type: 'string',
-              description: 'Existing tree ID. Required for select. The host assigns IDs on start.',
+              description: 'For select ONLY: copy an existing tree ID returned by timeline_tree or timeline_read. For start OMIT this field entirely; never invent an ID or use an empty placeholder.',
             },
             title: {
               type: 'string',

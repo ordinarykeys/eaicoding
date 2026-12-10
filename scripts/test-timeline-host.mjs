@@ -21,7 +21,13 @@ globalThis.timelineHostDb = new Map();
 globalThis.fetch = async () => { networkCalls++; throw new Error('Unexpected Timeline host network'); };
 globalThis.setInterval = (callback, ms) => { const id = {}; intervals.set(id, { callback, ms }); return id; };
 globalThis.clearInterval = id => intervals.delete(id);
-mockIPC(command => { backendCalls.push(command); if (command === 'deepseek_account_status') return accountStatus ? accountStatus() : { signedIn }; throw new Error('Unexpected native command: ' + command); }, { shouldMockEvents: true });
+mockIPC((command, args) => {
+  // Settings hydration synchronizes the environment independently of report queries.
+  if (command === 'sync_easy_language_env') { assert.equal(typeof args.sourcePath, 'string'); return null; }
+  backendCalls.push(command);
+  if (command === 'deepseek_account_status') return accountStatus ? accountStatus() : { signedIn };
+  throw new Error('Unexpected native command: ' + command);
+}, { shouldMockEvents: true });
 const clone = value => structuredClone(value), json = value => JSON.stringify(value);
 const summary = label => ({ progress: [label], uncertainties: [], userActions: [] });
 const valid = summary('The inspection confirmed the requested behavior.');

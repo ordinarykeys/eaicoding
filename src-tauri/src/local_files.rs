@@ -453,19 +453,31 @@ mod source_tests {
             std::fs::remove_file(fresh).unwrap();
         });
     }
+    #[test]
+    fn user_module_extension_accepts_ec_and_fne_only() {
+        assert!(supported_user_module_extension("ec"));
+        assert!(supported_user_module_extension("FNE"));
+        assert!(!supported_user_module_extension("exe"));
+        assert!(!supported_user_module_extension(""));
+    }
     fn fs_write(path: &Path, content: &str) {
         std::fs::write(path, content).unwrap();
     }
 }
 
 // ---------------------------------------------------------------------------
-// copy_user_module_to_local — 把用户挑选的 .ec 拷贝到 app_local_data，作为
+// copy_user_module_to_local — 把用户挑选的 .ec/.fne 拷贝到 app_local_data，作为
 // 用户模块库（settings → 知识库）持久化的真实落盘文件。返回最终路径。
 // ---------------------------------------------------------------------------
 
 const USER_MODULE_DIR: &str = "user-modules";
+const MAX_FNE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Copy a user-selected .ec into `app_local_data/user-modules/<module_id>.ec`.
+fn supported_user_module_extension(extension: &str) -> bool {
+    extension.eq_ignore_ascii_case("ec") || extension.eq_ignore_ascii_case("fne")
+}
+
+/// Copy a user-selected .ec/.fne into `app_local_data/user-modules/<module_id>.<ext>`.
 /// The module library uses this stable path for re-parsing later, even if the
 /// user moves or deletes the original.
 #[derive(serde::Serialize)]
@@ -500,15 +512,18 @@ pub async fn copy_user_module_to_local(
         .extension()
         .map(|item| item.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if extension != "ec" {
+    if !supported_user_module_extension(&extension) {
         return Err(format!(
-            "仅支持上传 .ec 模块文件（当前扩展名：{}）",
+            "仅支持上传 .ec 或 .fne 模块文件（当前扩展名：{}）",
             if extension.is_empty() {
                 "无".to_string()
             } else {
                 extension
             }
         ));
+    }
+    if extension == "fne" && source.metadata().map_err(|err| format!("读取 FNE 文件信息失败：{err}"))?.len() > MAX_FNE_BYTES {
+        return Err("FNE 支持库超过 128MB，无法扫描".into());
     }
 
     let app_dir = app
@@ -520,10 +535,10 @@ pub async fn copy_user_module_to_local(
         .await
         .map_err(|err| format!("创建用户模块目录失败：{}", err))?;
 
-    let target = module_dir.join(format!("{}.ec", trimmed_id));
+    let target = module_dir.join(format!("{}.{}", trimmed_id, extension));
     let bytes = tokio::fs::copy(&source, &target)
         .await
-        .map_err(|err| format!("复制 .ec 文件失败：{}", err))?;
+        .map_err(|err| format!("复制模块文件失败：{}", err))?;
 
     Ok(CopiedUserModule {
         stored_path: target.to_string_lossy().to_string(),

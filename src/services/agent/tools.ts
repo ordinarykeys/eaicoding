@@ -2637,26 +2637,12 @@ const scanEasyLanguageEnv: RegisteredTool = {
   definition: {
     name: "scan_easy_language_env",
     description:
-      "扫描本机易语言安装目录，只返回环境与依赖清单（支持库 .fne、模块 .ec、编译相关工具），不建立帮助文档知识库。" +
-      "在分析/优化/编译项目时可先调用它确认本机有哪些支持库和模块，避免推荐不存在的依赖。" +
-      "root_path 留空时使用设置里的安装目录，其次读注册表，最后探测常见路径。",
-    parameters: {
-      type: "object",
-      properties: {
-        root_path: {
-          type: "string",
-          description: "可选易语言安装目录，例如 D:\\e。留空时自动探测常见路径。",
-          nullable: true,
-        },
-      },
-    },
+      "扫描随包易语言环境（内置 eroot，已合并用户本地目录），只返回环境与依赖清单（支持库 .fne、模块 .ec、编译相关工具），不建立帮助文档知识库。" +
+      "在分析/优化/编译项目时可先调用它确认本机有哪些支持库和模块，避免推荐不存在的依赖。",
+    parameters: { type: "object", properties: {} },
   },
-  executor: async (args, ctx) => {
-    const rootPath = readString(args, "root_path")
-      ?? (useSettingsStore.getState().easyLanguageRoot?.trim() || null);
-    const result = await invokeTask<EasyLanguageEnvScanResult>("scan_easy_language_env", {
-      rootPath: rootPath ?? null,
-    }, ctx.signal);
+  executor: async (_args, ctx) => {
+    const result = await invokeTask<EasyLanguageEnvScanResult>("scan_easy_language_env", {}, ctx.signal);
     return {
       root: result.root,
       exists: result.exists,
@@ -3177,7 +3163,7 @@ const generateEFileFromCode: RegisteredTool = {
         module_paths: {
           type: "array",
           description:
-            "可选，生成工程需要引用的 .ec 模块绝对路径列表。使用精易模块命令时应传入精易模块路径；若用户消息中已给出精易模块 .ec，本工具会自动提取。",
+            "可选，生成工程需要引用的 .ec 模块或已上传 .fne 支持库路径列表；分别写入模块导入和支持库声明。使用精易模块命令时应传入精易模块路径；若用户消息中已给出精易模块 .ec，本工具会自动提取。",
           items: { type: "string" },
           nullable: true,
         },
@@ -3241,7 +3227,6 @@ const inspectSupportLibrary: RegisteredTool = {
       fnePath,
       query: readString(args, "query") ?? null,
       maxItems: typeof args.max_items === "number" ? args.max_items : null,
-      easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot?.trim() || null,
     }, ctx.signal);
   },
 };
@@ -3249,7 +3234,7 @@ const inspectSupportLibrary: RegisteredTool = {
 const generateGuiProject: RegisteredTool = {
   definition: {
     name: "generate_gui_project",
-    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时使用，随后必须 compile_efile；禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回真实FNE身份，当前已验证普通链接 static_link=false；运行需要对应FNE和krnln.fnr。已有 GUI 工程请修改其 .form.json/.form.e.txt 并 build_ecode_project。",
+    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时使用，随后必须 compile_efile；禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回配套FNE身份，使用默认静态链接；编译会在EXE旁放置同版本运行核心，发布时需一同携带。已有 GUI 工程请修改其 .form.json/.form.e.txt 并 build_ecode_project。",
     parameters: { type: "object", properties: {
       project: { type: "object", properties: { backend: { type: "string", enum: ["native", "exui"], default: "native", description: "窗口后端；用户指定 EXUI 时选择 exui，使用经核对的支持库。" }, windows: { type: "array", items: {
         type: "object", properties: {
@@ -3266,7 +3251,7 @@ const generateGuiProject: RegisteredTool = {
         }, required: ["name", "title", "width", "height", "controls"],
       } } }, required: ["windows"] },
       output_path: { type: "string", description: "可选 .e 输出路径。" },
-      module_paths: { type: "array", items: { type: "string" } },
+      module_paths: { type: "array", items: { type: "string" }, description: "可选 .ec 模块或已上传 .fne 支持库路径，生成时自动写入项目依赖。" },
     }, required: ["project"] },
   },
   executor: async (args, ctx) => {
@@ -3332,13 +3317,11 @@ const compileEFile: RegisteredTool = {
       ...(ctx.modulePaths ?? []),
       ...extractLocalPathsByExtension(ctx.userInput, "ec"),
     ].filter((item, index, list) => list.indexOf(item) === index);
-    const easyLanguageRoot = useSettingsStore.getState().easyLanguageRoot || null;
     const result = await invokeTask<CompileResult>("compile_efile", {
       sourcePath: targetPath,
       outputPath: outputPath ?? null,
       staticLink,
       modulePaths: modulePaths.length > 0 ? modulePaths : null,
-      easyLanguageRoot,
     }, ctx.signal);
     return {
       success: result.success,
@@ -3436,7 +3419,6 @@ const buildECodeProject: RegisteredTool = {
       outputPath: exeOutputPath ?? makeConfiguredExePath(generated.output_path),
       staticLink,
       modulePaths: modulePaths.length > 0 ? modulePaths : null,
-      easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
     }, ctx.signal);
 
     return {
@@ -3566,7 +3548,6 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       outputPath: makeConfiguredExePath(generated.output_path),
       staticLink,
       modulePaths: modulePaths.length > 0 ? modulePaths : null,
-      easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
     }, ctx.signal);
 
     return {
@@ -3887,7 +3868,6 @@ const closedLoopBuild: RegisteredTool = {
         sourcePath: lastGenerated.output_path,
         outputPath: makeConfiguredExePath(lastGenerated.output_path),
         staticLink: true,
-        easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
       }, ctx.signal);
       if (lastCompiled.success) {
         return {

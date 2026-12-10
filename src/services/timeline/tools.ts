@@ -51,7 +51,30 @@ export function renderTimelinePrompt(sessionId: string): string {
   ].filter(Boolean).join(String.fromCharCode(10, 10))
 }
 
-const treeArguments = z.object({ action: z.enum(['start', 'select']), id: treeId.optional(), title: z.string().trim().min(1).max(120).optional(), description: z.string().max(320).optional() }).strict()
+const treeArguments = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('start'), title: z.string().trim().min(1).max(120), description: z.string().max(320).optional() }).strict(),
+  z.object({ action: z.literal('select'), id: treeId }).strict(),
+])
+const startTreeExample = '正确示例：{"action":"start","title":"任务名称"}。新树 ID 由宿主生成，请使用返回的 activeTree。'
+
+function parseTreeArguments(args: Record<string, unknown>) {
+  const input = { ...args }
+  // Providers may fill optional fields with empty placeholders; they are not IDs.
+  const empty = (value: unknown) => value == null || (typeof value === 'string' && value.trim() === '')
+  if (input.action === 'start') {
+    if (!empty(input.id)) throw new Error('创建任务树时请删除 id 字段，不要填写自定义 ID。' + startTreeExample)
+    delete input.id
+    if (empty(input.title)) throw new Error('创建任务树需要非空 title。' + startTreeExample)
+    if (input.description == null) delete input.description
+  } else if (input.action === 'select') {
+    if (empty(input.id)) throw new Error('选择任务树需要已有任务树的 id，请使用 timeline_tree 或 timeline_read 返回的真实 ID。创建新树应省略 id：' + startTreeExample)
+    for (const field of ['title', 'description']) {
+      if (!empty(input[field])) throw new Error('选择任务树只接受 action 和已有树的 id，请删除 title 和 description；创建新树使用 action=start。')
+      delete input[field]
+    }
+  }
+  return treeArguments.parse(input)
+}
 const publicPatch = patchSchema.omit({ timeShare: true, remaining: true, mode: true }).extend({ weight: z.number().positive().optional() }).strict()
 const tasksArguments = z.object({ tree: treeId.optional(), tasks: z.array(publicPatch).min(1).max(1000) }).strict()
 const pullArguments = z.object({ tree: treeId.optional(), limit: z.number().int().min(1).max(1000).default(12) }).strict()
@@ -62,14 +85,10 @@ const replyArguments = z.object({ id: annotationId, text: annotationText }).stri
 export async function executeTimelineTool(name: string, args: Record<string, unknown>, sessionId: string, callId?: string): Promise<unknown> {
   if (callId !== undefined) z.string().min(1).max(256).parse(callId)
   if (name === 'timeline_tree') {
-    const input = treeArguments.parse(args)
+    const input = parseTreeArguments(args)
     if (input.action === 'start') {
-      if (input.id !== undefined) throw new Error('The host assigns new tree IDs')
-      if (!input.title) throw new Error('Start requires a title')
       createTimelineTree(sessionId, { title: input.title, description: input.description, idempotencyKey: callId })
     } else {
-      if (input.title !== undefined || input.description !== undefined) throw new Error('Select accepts only an ID')
-      if (!input.id) throw new Error('Select requires an ID')
       selectTimelineTree(sessionId, input.id)
     }
     await flushTimeline(sessionId)

@@ -21,7 +21,8 @@ const fixtures = {
 };
 
 mockIPC((cmd, args) => {
-  fixtures.calls.push(cmd);
+  fixtures.calls.push({ cmd, args });
+  if (cmd === 'sync_easy_language_env' || cmd === 'reset_bundled_eroot') return null;
   if (cmd === 'collect_workspace_instructions') return fixtures.instructions;
   if (cmd === 'read_text_file_for_agent') {
     const content = fixtures.files.get(args.filePath);
@@ -51,23 +52,26 @@ function setFileContent(displayPath, content) {
 }
 
 const probe = (overrides = {}) => ({
-  root: 'D:/Program Files (x86)/e',
-  root_source: 'registry',
+  root: 'D:/fixture/eagent-tools/eroot',
+  root_source: 'bundled',
   exists: true,
   is_compile_ready: true,
   tools: [
-    { name: 'e.exe', path: 'D:/Program Files (x86)/e/e.exe', exists: true },
-    { name: 'el.exe', path: 'D:/Program Files (x86)/e/el.exe', exists: true },
-    { name: 'elib.exe', path: 'D:/Program Files (x86)/e/tools/elib.exe', exists: true },
-    { name: 'link.dll', path: 'D:/Program Files (x86)/e/tools/link.dll', exists: true },
-    { name: 'VC98 link.exe', path: 'D:/Program Files (x86)/e/VC98linker/bin/link.exe', exists: false },
+    { name: 'e.exe', path: 'D:/fixture/eagent-tools/eroot/e.exe', exists: true },
+    { name: 'el.exe', path: 'D:/fixture/eagent-tools/eroot/el.exe', exists: true },
+    { name: 'elib.exe', path: 'D:/fixture/eagent-tools/eroot/tools/elib.exe', exists: true },
+    { name: 'link.dll', path: 'D:/fixture/eagent-tools/eroot/tools/link.dll', exists: true },
+    { name: 'VC98 link.exe', path: 'D:/fixture/eagent-tools/eroot/VC98linker/bin/link.exe', exists: false },
   ],
-  lib_dir: 'D:/Program Files (x86)/e/lib',
-  ecom_dir: 'D:/Program Files (x86)/e/ecom',
-  static_lib_dir: 'D:/Program Files (x86)/e/static_lib',
+  lib_dir: 'D:/fixture/eagent-tools/eroot/lib',
+  ecom_dir: 'D:/fixture/eagent-tools/eroot/ecom',
+  static_lib_dir: 'D:/fixture/eagent-tools/eroot/static_lib',
   support_library_files: 37,
   module_files: 12,
   warnings: [],
+  sync_source: null,
+  sync_finished_at_ms: null,
+  sync_copied_files: null,
   ...overrides,
 });
 
@@ -75,12 +79,22 @@ const tests = [];
 const test = (name, run) => tests.push({ name, run });
 let api;
 
+test('clearing the local sync source stays distinct from reusing the saved source', async () => {
+  await api.syncEasyLanguageEnv('   ');
+  assert.equal(fixtures.calls.at(-1).args.sourcePath, '');
+  await api.syncEasyLanguageEnv();
+  assert.equal(fixtures.calls.at(-1).args.sourcePath, null);
+  await api.resetBundledEroot('  ');
+  assert.equal(fixtures.calls.at(-1).args.sourcePath, '', 'reset uses the current cleared source');
+});
+
 test('injects workspace instructions and environment facts in one framed message', async () => {
   resetInstructions([instructionFile('AGENTS.md', '根规则：先读后改'), instructionFile('app/AGENTS.md', '子目录规则：使用中文命名')]);
   setFileContent('AGENTS.md', '根规则：先读后改');
   setFileContent('app/AGENTS.md', '子目录规则：使用中文命名');
   fixtures.probe = probe();
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project/app', easyLanguageRoot: 'D:/e' });
+  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project/app' });
+  assert.equal(fixtures.calls.findLast(call => call.cmd === 'probe_easy_language_env').args.rootPath, null);
   assert.equal(message.id, 'agent_context');
   assert.equal(message.role, 'system');
   assert.match(message.content, /^【本机易语言环境】/);
@@ -88,11 +102,21 @@ test('injects workspace instructions and environment facts in one framed message
   assert.match(message.content, /Instructions from: AGENTS\.md/);
   assert.match(message.content, /Instructions from: app\/AGENTS\.md/);
   assert.ok(message.content.indexOf('AGENTS.md') < message.content.indexOf('app/AGENTS.md'), 'broadest instruction must render first');
-  assert.match(message.content, /安装目录：D:\/Program Files \(x86\)\/e（来源：注册表）/);
+  assert.match(message.content, /安装目录：D:\/fixture\/eagent-tools\/eroot（来源：随包环境）/);
   assert.match(message.content, /支持库：lib 目录 37 个 \.fne；模块：ecom 目录 12 个 \.ec/);
+  assert.match(message.content, /本地目录：未设置/);
   assert.match(message.content, /缺失：VC98 link\.exe/);
   assert.match(message.content, /源码生成目录：默认/);
   return { bytes: api.byteLength(message.content) };
+});
+
+test('reports the merged local installation next to the bundled environment', async () => {
+  resetInstructions([]);
+  fixtures.probe = probe({ sync_source: 'D:/Program Files (x86)/e', sync_finished_at_ms: Date.UTC(2026, 11, 10, 5, 30), sync_copied_files: 3 });
+  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
+  assert.match(message.content, /本地目录：D:\/Program Files \(x86\)\/e（已合并到随包环境，最近同步 2026-12-10 05:30）/);
+  assert.match(message.content, /来源：随包环境/);
+  return { syncLine: true };
 });
 
 test('folds a duplicate CLAUDE.md copy and keeps the candidate group intact', async () => {
@@ -136,7 +160,7 @@ test('reports a missing installation instead of silently dropping the environmen
   resetInstructions([]);
   fixtures.probe = probe({ root: 'D:/e', root_source: 'missing', exists: false, is_compile_ready: false, tools: [], support_library_files: 0, module_files: 0 });
   const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
-  assert.match(message.content, /未检测到易语言安装目录/);
+  assert.match(message.content, /随包易语言环境尚未就绪/);
   assert.match(message.content, /scan_easy_language_env/);
   assert.doesNotMatch(message.content, /<system-reminder>/, 'no instructions means no frame');
   return { environmentOnly: true };
@@ -166,7 +190,7 @@ test('counts UTF-8 bytes so the budget matches what the model receives', async (
 let failed = 0;
 try {
   await build({
-    stdin: { contents: "export * from './agent/context-injection';", resolveDir: path.join(root, 'src/services'), loader: 'ts' },
+    stdin: { contents: "export * from './agent/context-injection'; export { syncEasyLanguageEnv, resetBundledEroot } from './easy-language-env';", resolveDir: path.join(root, 'src/services'), loader: 'ts' },
     absWorkingDir: root, outfile: path.join(temp, 'runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
     external: ['@tauri-apps/api/*'],
   });
