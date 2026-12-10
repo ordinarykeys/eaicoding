@@ -18,6 +18,7 @@ import {
 } from "./openai-shared";
 import { streamJsonViaTauri } from "./tauri-proxy";
 import { prepareImageData } from './image-content';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 
 export class OpenAIChatCompletionsProvider extends BaseLLMProvider {
   async stream(
@@ -281,19 +282,7 @@ function toOpenAIFunctionTool(definition: ToolDefinition) {
     function: {
       name: definition.name,
       description: definition.description,
-      parameters: sanitizeToolSchema(definition.parameters),
+      parameters: toolJsonSchema(definition.parameters, true),
     },
   };
-}
-
-function sanitizeToolSchema(value: unknown): unknown {
-  if (!value || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(sanitizeToolSchema);
-  const source = value as Record<string, unknown>;
-  const target: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(source)) {
-    if (key === "nullable") continue;
-    target[key] = sanitizeToolSchema(child);
-  }
-  return target;
 }

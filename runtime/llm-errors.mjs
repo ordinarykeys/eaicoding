@@ -24,9 +24,41 @@
  */
 
 export const DEFAULT_RETRY_POLICY = Object.freeze({
+  mode: 'normal',
   maxRetries: 5, initialDelayMs: 500, maxDelayMs: 10_000, jitterRatio: 0.1,
   retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']),
 });
+
+/** Match DSH's provider-owned normal/always policy; omission preserves existing behavior. */
+export function resolveRetryPolicy(config) {
+  if (config === undefined) return DEFAULT_RETRY_POLICY;
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('retryPolicy 必须是对象');
+  const { mode, backoff } = config;
+  if (mode !== 'normal' && mode !== 'always') throw new Error('retryPolicy.mode 必须为 normal 或 always');
+  for (const key of Object.keys(config)) {
+    if (!['mode', 'maxRetries', 'retryableCodes', 'backoff'].includes(key)) throw new Error('retryPolicy 包含未知字段：' + key);
+  }
+  if (backoff !== undefined && (!backoff || typeof backoff !== 'object' || Array.isArray(backoff))) throw new Error('retryPolicy.backoff 必须是对象');
+  for (const key of Object.keys(backoff ?? {})) {
+    if (!['initialDelayMs', 'maxDelayMs', 'jitterRatio'].includes(key)) throw new Error('retryPolicy.backoff 包含未知字段：' + key);
+  }
+  const initialDelayMs = backoff?.initialDelayMs ?? DEFAULT_RETRY_POLICY.initialDelayMs;
+  const maxDelayMs = backoff?.maxDelayMs ?? DEFAULT_RETRY_POLICY.maxDelayMs;
+  const jitterRatio = backoff?.jitterRatio ?? DEFAULT_RETRY_POLICY.jitterRatio;
+  if (![initialDelayMs, maxDelayMs].every(value => Number.isFinite(value) && value > 0 && value <= 2_147_483_647) || initialDelayMs > maxDelayMs) {
+    throw new Error('重试等待必须为不超过 2147483647 毫秒的正数，且初始等待不能超过最大等待');
+  }
+  if (!Number.isFinite(jitterRatio) || jitterRatio < 0 || jitterRatio > 1) throw new Error('重试抖动比例必须为 0 到 1');
+  const resolved = { mode, initialDelayMs, maxDelayMs, jitterRatio };
+  if (mode === 'always') return Object.freeze(resolved);
+  const maxRetries = config.maxRetries ?? DEFAULT_RETRY_POLICY.maxRetries;
+  const retryableCodes = config.retryableCodes ?? DEFAULT_RETRY_POLICY.retryableCodes;
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) throw new Error('最大重试次数必须为安全非负整数');
+  if (!Array.isArray(retryableCodes) || !retryableCodes.length || retryableCodes.some(code => typeof code !== 'string' || !code.length) || new Set(retryableCodes).size !== retryableCodes.length) {
+    throw new Error('临时错误代码必须为非空、无重复的字符串列表');
+  }
+  return Object.freeze({ ...resolved, maxRetries, retryableCodes: Object.freeze([...retryableCodes]) });
+}
 
 const LEADING_HTTP_STATUS = /^(?:HTTP\s+)?([45]\d\d)\b/i;
 const HTML_PAGE = /<!doctype\s+html|<\/?(?:html|head|body|script|style|title|div|span)\b/i;
@@ -157,13 +189,16 @@ export function httpLlmError(status, text, headers) {
   return new LLMError(message, status, { ...responseFacts({ status, headers }), code });
 }
 
-/** DSH's bounded exponential backoff, jitter and provider-delay ceiling. */
-export function llmRetryDelay(error, retry, random = Math.random) {
+/** DSH's provider policy, exponential backoff, jitter and provider-delay ceiling. */
+export function llmRetryDelay(error, retry, random = Math.random, policy = DEFAULT_RETRY_POLICY) {
   const failure = toLlmError(error);
-  const policy = DEFAULT_RETRY_POLICY;
-  if (!failure.retryable || retry > policy.maxRetries) return undefined;
+  if (!Number.isSafeInteger(retry) || retry < 1) return undefined;
+  if (policy.mode === 'normal' && (!policy.retryableCodes.includes(failure.code) || retry > policy.maxRetries)) return undefined;
   const delay = failure.providerRetryAfterMs;
-  if (Number.isFinite(delay) && delay > 0) return delay > policy.maxDelayMs ? undefined : delay;
+  if (Number.isFinite(delay) && delay > 0) {
+    if (delay <= policy.maxDelayMs) return delay;
+    if (policy.mode === 'normal') return undefined;
+  }
   const exponential = Math.min(policy.initialDelayMs * 2 ** Math.min(retry - 1, 1024), policy.maxDelayMs);
   const jitter = 1 - policy.jitterRatio + 2 * policy.jitterRatio * random();
   return Math.min(exponential * jitter, policy.maxDelayMs);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import Ajv from 'ajv';
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -50,6 +51,30 @@ try {
     model: "fixture-coder",
     maxTokens: 1024,
     temperature: 0.2,
+  };
+  const tools = [{
+    name: 'read_file', description: 'Read',
+    parameters: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string' },
+        parent: { type: 'string', nullable: true, minLength: 1, maxLength: 80 },
+        limit: { type: 'integer', nullable: true, minimum: 1, maximum: 50 },
+        done: { type: 'array', minItems: 2, maxItems: 2, items: [{ type: 'number', minimum: 0 }, { type: 'number', exclusiveMinimum: 0 }], additionalItems: false },
+      },
+      required: ['file_path'],
+    },
+  }];
+  const schemaValidator = new Ajv({ strict: false, validateFormats: false });
+  const assertToolSchema = schema => {
+    const validate = schemaValidator.compile(schema);
+    assert(validate({ file_path: 'fixture.txt', parent: null, limit: null, done: [0, 1] }));
+    assert(validate({ file_path: 'fixture.txt', parent: 'root', limit: 50 }));
+    assert(!validate({ file_path: 'fixture.txt', parent: '' }), 'empty parent IDs stay invalid on the wire');
+    assert(!validate({ file_path: 'fixture.txt', limit: 0 }), 'numeric bounds reach the model');
+    assert(!validate({ file_path: 'fixture.txt', done: [0] }), 'tuple lengths reach the model');
+    assert(!Array.isArray(schema.properties.done.items), 'model schemas use homogeneous array items');
+    assert(!JSON.stringify(schema).includes('nullable'), 'legacy nullable is converted to a standard union');
   };
   let latest,
     mode = "text",
@@ -359,19 +384,7 @@ try {
         },
         onError: (e) => (error = e),
       },
-      {
-        tools: [
-          {
-            name: "read_file",
-            description: "Read",
-            parameters: {
-              type: "object",
-              properties: { file_path: { type: "string" } },
-              required: ["file_path"],
-            },
-          },
-        ],
-      },
+      { tools },
     );
     return { text, calls, metadata, error, complete };
   }
@@ -389,6 +402,9 @@ try {
     assert.equal(result.text, "已完成。");
     assert(result.complete);
     assert.equal(result.calls.length, 0);
+    assertToolSchema(protocol === 'google-generative-ai' ? latest.body.tools[0].functionDeclarations[0].parametersJsonSchema
+      : protocol === 'bedrock-converse' ? latest.body.toolConfig.tools[0].toolSpec.inputSchema.json
+      : latest.body.tools[0].function?.parameters ?? latest.body.tools[0].parameters ?? latest.body.tools[0].input_schema);
     mode = "tool";
     const tool = await run(protocol);
     assert.ifError(tool.error);
@@ -423,6 +439,7 @@ try {
     assert.equal(truncated.calls.length, 0);
     assert(!truncated.complete);
   }
+  console.log('PASS nullable IDs, numeric bounds and bounded tuple schemas survive all six provider wire formats');
   mode = "text";
   config.modelMetadata = { reasoning: true, thinkingLevelMap: { off: 'none', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, ultra: 'ultra' } };
   for (const effort of ['low', 'ultra', 'off']) {
@@ -595,19 +612,21 @@ try {
       return { status: 200, statusText: 'OK', text };
     }, { shouldMockEvents: true });
     let error, done;
-    await new Provider({ ...config, provider: 'deepseek', profileId: undefined, inputModalities: ['text', 'image'] }).stream(imageHistory, { onToken() {}, onComplete: () => { done = true; }, onError: value => { error = value; } });
+    await new Provider({ ...config, provider: 'deepseek', profileId: undefined, inputModalities: ['text', 'image'] }).stream(imageHistory, { onToken() {}, onComplete: () => { done = true; }, onError: value => { error = value; } }, { tools });
+    if (Provider === api.OpenAIChatCompletionsProvider) assertToolSchema(wire.tools[0].function.parameters);
     assert.ifError(error); assert(done); assert(JSON.stringify(wire).includes(expectedImage), Provider.name); clearMocks();
   }
   console.log('PASS legacy Chat Completions, Responses and Messages adapters send actual image bytes');
   mockIPC(async (cmd, args) => {
     if (cmd !== 'model_runtime_run') return null;
-    const imagePart = args.input.context.messages[0].content.find(part => part.type === 'image');
+    const imagePart = args.input.context.messages.find(message => message.role === 'user').content.find(part => part.type === 'image');
     assert.equal(imagePart.data, expectedImage); assert.equal(imagePart.mimeType, 'image/png');
+    assertToolSchema(args.input.context.messages.find(message => message.toolsAdded)?.toolsAdded[0].parameters);
     await emit('model-runtime-event', { requestId: args.requestId, event: { type: 'done', message: { role: 'assistant', stopReason: 'stop', content: [] } } });
     return { completed: true };
   }, { shouldMockEvents: true });
   let nativeImageError;
-  await api.createLLMProvider({ ...config, protocol: 'pi-ai', inputModalities: ['text', 'image'] }).stream(imageHistory, { onToken() {}, onComplete() {}, onError: error => { nativeImageError = error; } });
+  await api.createLLMProvider({ ...config, protocol: 'pi-ai', inputModalities: ['text', 'image'] }).stream(imageHistory, { onToken() {}, onComplete() {}, onError: error => { nativeImageError = error; } }, { tools });
   assert.ifError(nativeImageError); clearMocks();
   console.log('PASS durable image references become pi-ai image content at the native process boundary');
 

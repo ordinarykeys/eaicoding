@@ -2608,26 +2608,47 @@ const readFile: RegisteredTool = {
         },
         max_chars: {
           type: "integer",
-          description: "每页最多字符数，默认及上限 6000；继续读取时传返回的 next_start_char。",
+          description: "每页最多字符数，必须为安全正整数；省略或 null 默认 6000，超过 6000 按 6000 读取；续页传 next_start_char。",
+          minimum: 1,
+          maximum: Number.MAX_SAFE_INTEGER,
+          default: 6000,
           nullable: true,
         },
-        start_char: { type: "integer", description: "续页的字符偏移，原样传上一页 next_start_char。", nullable: true },
-        start_line: { type: "integer", description: "从第几行开始，1 起；与 start_char 二选一。", nullable: true },
-        max_lines: { type: "integer", description: "最多读取多少行，仍受每页字符上限约束。", nullable: true },
+        start_char: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "字符偏移，必须为安全非负整数；首次读取可省略、传 null 或 0；续页原样传 next_start_char。与 start_line 不能同时为非 null。", nullable: true },
+        start_line: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "从第几行开始，必须为安全正整数（1 起）；与 start_char 不能同时为非 null。", nullable: true },
+        max_lines: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "最多读取多少行，必须为安全正整数，仍受每页字符上限约束。", nullable: true },
       },
       required: ["file_path"],
+      anyOf: [
+        { type: "object", properties: { start_char: { type: "null" } } },
+        { type: "object", properties: { start_line: { type: "null" } } },
+      ],
     },
   },
   executor: async (args, ctx) => {
     const filePath = readString(args, "file_path");
     if (!filePath) throw new Error("缺少必填参数 file_path");
-    const maxChars = Math.max(1, Math.min(typeof args.max_chars === "number" ? args.max_chars : 6000, 6000));
+    const readOptionalInteger = (key: string, minimum: number): number | null => {
+      const value = args[key];
+      if (value === undefined || value === null) return null;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
+        throw new Error(`read_file 参数 ${key} 必须是 ${minimum} 到 ${Number.MAX_SAFE_INTEGER} 之间的安全整数，或省略/传 null`);
+      }
+      return value;
+    };
+    const maxChars = Math.min(readOptionalInteger("max_chars", 1) ?? 6000, 6000);
+    const startChar = readOptionalInteger("start_char", 0);
+    const startLine = readOptionalInteger("start_line", 1);
+    const maxLines = readOptionalInteger("max_lines", 1);
+    if (startChar !== null && startLine !== null) {
+      throw new Error("read_file 参数 start_char 与 start_line 不能同时为非 null；请选择字符偏移或行号");
+    }
     const result = await invokeTask<ReadFileResult>("read_text_file_for_agent", {
       filePath,
       maxChars,
-      startChar: typeof args.start_char === "number" ? args.start_char : null,
-      startLine: typeof args.start_line === "number" ? args.start_line : null,
-      maxLines: typeof args.max_lines === "number" ? args.max_lines : null,
+      startChar,
+      startLine,
+      maxLines,
     }, ctx.signal);
     return result;
   },

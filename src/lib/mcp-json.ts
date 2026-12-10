@@ -5,6 +5,7 @@ export interface McpImportResult {
   added: number;
   updated: number;
   skipped: string[];
+  importedIds: string[];
 }
 
 // agent_runtime_settings masks every env/header value before it reaches the UI.
@@ -85,7 +86,7 @@ export function importMcpServers(source: string, current: McpServerConfig[]): Mc
   if (!found.length) throw new Error('没有识别到 MCP 服务器：支持 {"mcpServers": {...}}、{"servers": {...}} 或单个服务器对象。');
   const servers = [...current];
   const used = new Set(servers.map(server => server.id));
-  const result: McpImportResult = { servers, added: 0, updated: 0, skipped: [] };
+  const result: McpImportResult = { servers, added: 0, updated: 0, skipped: [], importedIds: [] };
   for (const [name, raw] of found) {
     const server = toServer(name, raw, used);
     if (!server) {
@@ -96,10 +97,12 @@ export function importMcpServers(source: string, current: McpServerConfig[]): Mc
     if (at < 0) {
       servers.push(server);
       result.added++;
+      result.importedIds.push(server.id);
       continue;
     }
     servers[at] = { ...server, id: servers[at].id, env: { ...servers[at].env, ...server.env }, headers: { ...servers[at].headers, ...server.headers } };
     result.updated++;
+    result.importedIds.push(servers[at].id);
   }
   if (!result.added && !result.updated) throw new Error('没有可导入的服务器：' + result.skipped.join('、') + ' 缺少 command 或 url。');
   return result;

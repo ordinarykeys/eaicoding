@@ -16,6 +16,9 @@ import { ProviderAuthorization } from "./provider-authorization";
 import { ModelReasoningSelect, ModelRequestHeaders, ModelTokenLimits, modelDrafts, type ModelDraft } from './model-options';
 import { parseRequestHeaders } from '@/lib/model-headers';
 import { DEFAULT_CUSTOM_MAX_TOKENS, validateModelLimits } from '@/lib/model-limits';
+import { resolveRetryPolicy, type RetryPolicyConfig } from '../../runtime/llm-errors.mjs';
+import { RetryPolicyEditor } from './retry-policy-editor';
+import { DeepSeekProfileCard } from './deepseek-profile-card';
 
 export const PROVIDER_CATALOG = catalogData as unknown as {
   id: string;
@@ -35,7 +38,9 @@ export const PROTOCOLS: [LLMProtocol, string][] = [
 ];
 export function ModelSettings() {
   const profiles = useSettingsStore((s) => s.profiles),
-    remove = useSettingsStore((s) => s.removeProfile);
+    remove = useSettingsStore((s) => s.removeProfile),
+    update = useSettingsStore((s) => s.updateProfile);
+  const account = profiles.find(p => p.authMode !== "api-key");
   const view = useDeepSeekAccount((s) => s.view),
     start = useDeepSeekAccount((s) => s.start);
   const [editing, setEditing] = useState<string | null>(null),
@@ -87,16 +92,43 @@ export function ModelSettings() {
                 {view.signedIn ? "已登录" : "未登录"}
               </span>
             </span>
-            {!view.signedIn && (
-              <button
-                type="button"
-                className={css.secondaryButton}
-                onClick={() => void start()}
-              >
-                登录
-              </button>
-            )}
+            <span className={css.rowActions}>
+              {!view.signedIn && (
+                <button
+                  type="button"
+                  className={css.secondaryButton}
+                  disabled={busy}
+                  onClick={() => void start()}
+                >
+                  登录
+                </button>
+              )}
+              {account && (
+                <button
+                  type="button"
+                  className={css.secondaryButton}
+                  disabled={busy}
+                  aria-label="编辑 DeepSeek 账号"
+                  aria-expanded={editing === account.id}
+                  onClick={() => {
+                    setAdding(false);
+                    setEditing(editing === account.id ? null : account.id);
+                    setNotice("");
+                  }}
+                >
+                  编辑
+                </button>
+              )}
+            </span>
           </div>
+          {account && editing === account.id && (
+            <DeepSeekProfileCard
+              key={account.id}
+              profile={account}
+              onUpdate={patch => update(account.id, patch)}
+              onBusy={setBusy}
+            />
+          )}
         </li>
         {profiles
           .filter((p) => p.authMode === "api-key")
@@ -315,6 +347,7 @@ function ProviderForm({
   const [authMethod, setAuthMethod] = useState(authMethods[0]?.id ?? "api_key");
   const [authorization, setAuthorization] = useState<{ id: string; method: string } | null>(null);
   const savedId = useRef(profile?.id);
+  const [retryPolicy, setRetryPolicy] = useState<RetryPolicyConfig | undefined>(profile?.retryPolicy);
   const [route, setRoute] = useState(profile?.provider ?? ""),
     [name, setName] = useState(profile?.name ?? entry?.name ?? ""),
     [base, setBase] = useState(profile?.baseUrl ?? entry?.baseUrl ?? ""),
@@ -382,6 +415,7 @@ function ProviderForm({
     setError("");
     try {
       validate();
+      resolveRetryPolicy(retryPolicy);
       setBusy(true);
       const normalized = models.map(({ draftKey: _key, headerRows, contextWindowInput, maxTokensInput, ...m }) => ({
         ...m,
@@ -405,6 +439,7 @@ function ProviderForm({
           : normalized[0]?.id ?? "",
         maxTokens: normalized[0]?.maxTokens ?? profile?.maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS,
         temperature: profile?.temperature ?? 0.2,
+        retryPolicy,
         custom,
         envKey: entry?.envKey,
         apiKey: key,
@@ -630,6 +665,7 @@ function ProviderForm({
           </button>
         </div>
       </CustomSettings>
+      <RetryPolicyEditor value={retryPolicy} onChange={value => { setRetryPolicy(value); setError(""); }} disabled={busy} />
       {error && (
         <p className={css.error} role="alert">
           {error}

@@ -12,6 +12,7 @@ import { resolveModelLimits } from '@/lib/model-limits';
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { normalizeUsage } from './usage';
 import { prepareImageData } from './image-content';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 
 // pi-ai google-shared wire mapping (MIT), kept local to avoid its Node auth imports.
 function usesGoogleThinkingLevel(model: { id: string }) {
@@ -117,7 +118,7 @@ export class GeminiProvider extends BaseLLMProvider {
             functionDeclarations: options.tools.map((t) => ({
               name: t.name,
               description: t.description,
-              parameters: t.parameters,
+              parametersJsonSchema: toolJsonSchema(t.parameters, true),
             })),
           },
         ];

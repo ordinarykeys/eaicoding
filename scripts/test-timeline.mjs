@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import Ajv from 'ajv';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tempRoot = path.join(root, '.tmp');
@@ -183,6 +184,117 @@ test('invalid tree actions give a correction and never mutate saved trees', asyn
   assert.notEqual(result.activeTree, selected.id);
   assert.equal(current(id).view.trees.length, 2);
   return { rejected: invalid.length, correctedRetry: true };
+});
+
+test('model-facing Timeline schemas retain exact execution constraints and action branches', () => {
+  const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
+  const definitions = new Map(api.TIMELINE_TOOL_DEFINITIONS.map(tool => [tool.name, tool.parameters]));
+  const validators = new Map([...definitions].map(([name, schema]) => [name, ajv.compile(schema)]));
+  const accepts = (name, value) => validators.get(name)(value);
+  const task = definitions.get('timeline_tasks').properties.tasks;
+  assert.equal(task.minItems, 1); assert.equal(task.maxItems, 1000); assert.equal(task.items.additionalProperties, false);
+  assert.deepEqual(task.items.properties.done.items, [{ type: 'number', minimum: 0 }, { type: 'number', exclusiveMinimum: 0 }]);
+  assert.equal(task.items.properties.done.minItems, 2); assert.equal(task.items.properties.done.maxItems, 2);
+  assert.equal(definitions.get('timeline_pull').properties.limit.default, 12);
+  const valid = [
+    ['timeline_tree', { action: 'start', title: 'Goal' }],
+    ['timeline_tree', { action: 'select', id: 'existing-tree' }],
+    ['timeline_tasks', { tasks: [{ id: '/', title: 'Slash', parent: null, done: [0, 1], weight: 0.5, description: '', note: '', details: '' }] }],
+    ['timeline_tasks', { tasks: [{ id: 'child', parent: '/' }] }],
+    ['timeline_pull', { limit: 1000 }],
+    ['timeline_read', { annotation: noteId(90) }],
+    ['timeline_read', { annotation: '12345678-1234-4234-8234-123456789abc' }],
+    ['timeline_read', { tree: '/', status: 'unfinished', limit: 50 }],
+    ['timeline_reply', { id: noteId(90), text: 'Verified.' }],
+  ];
+  const invalid = [
+    ['timeline_tree', { action: 'start', title: '' }],
+    ['timeline_tree', { action: 'start', title: 'Goal', id: 'forged' }],
+    ['timeline_tree', { action: 'select', id: 'existing-tree', title: 'Forbidden' }],
+    ['timeline_tree', { action: 'select', id: '' }],
+    ['timeline_tree', { action: 'start', title: 'a'.repeat(121) }],
+    ['timeline_tasks', { tasks: [] }],
+    ['timeline_tasks', { tasks: Array.from({ length: 1001 }, () => ({ id: 'a' })) }],
+    ...[{ id: '' }, { id: 'a'.repeat(81) }, { parent: '' }, { parent: 'a'.repeat(81) }, { title: '' }, { title: 'a'.repeat(121) }, { description: 'a'.repeat(321) }, { note: 'a'.repeat(401) }, { details: 'a'.repeat(4001) }, { status: 'unknown' }, { weight: 0 }, { done: [0] }, { done: [0, 0] }, { done: [-1, 1] }, { done: [0, 1, 2] }, { priority: 'P0' }].map(fields => ['timeline_tasks', { tasks: [{ id: 'a', ...fields }] }]),
+    ['timeline_pull', { limit: 0 }],
+    ['timeline_pull', { limit: 1001 }],
+    ['timeline_pull', { limit: 1.5 }],
+    ['timeline_read', { task: '' }],
+    ['timeline_read', { report: '' }],
+    ['timeline_read', { annotation: 'missing' }],
+    ['timeline_read', { annotation: 'note-not-hexadecimal' }],
+    ['timeline_read', { status: 'unknown' }],
+    ['timeline_read', { limit: 51 }],
+    ['timeline_read', { unexpected: true }],
+    ['timeline_reply', { id: 'not-a-discussion', text: 'Verified.' }],
+    ['timeline_reply', { id: noteId(90), text: '' }],
+  ];
+  for (const [name, value] of valid) assert.equal(accepts(name, value), true, name + ': ' + JSON.stringify(validators.get(name).errors));
+  for (const [name, value] of invalid) assert.equal(accepts(name, value), false, name + ' accepted invalid arguments');
+  return { validSchemas: valid.length, rejectedSchemaInputs: invalid.length, exactTuple: true };
+});
+
+test('read filters discard empty placeholders without changing IDs, conflicts or saved state', async () => {
+  const { id, at } = setupReport(), selected = tree(id);
+  patch(id, selected, [{ id: 'a', title: 'A' }, { id: 'b', title: 'B', status: 'done' }]);
+  const notes = [noteId(90), '12345678-1234-4234-8234-123456789abc'].map(note => api.openTimelineDiscussion(id, { id: note, target: { kind: 'task', tree: selected.id, task: 'a' }, text: 'Check the task.' }));
+  api.recordTimelineActivity(id, { running: true, toolCount: 1, at });
+  const [report] = await api.generateTimelineReports(id, modelSummary, { force: true, now: at + 60000 });
+  await api.flushChatStorage();
+  const before = snapshot(id), persisted = globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id), writes = globalThis.__timelineFixtureWrites;
+  const unfiltered = await api.executeTimelineTool('timeline_read', {}, id);
+  for (const placeholder of ['', '  \t\n', null]) {
+    const filters = Object.fromEntries(['tree', 'task', 'report', 'annotation', 'status', 'limit'].map(key => [key, placeholder]));
+    const original = structuredClone(filters);
+    assert.deepEqual(await api.executeTimelineTool('timeline_read', filters, id), unfiltered);
+    assert.deepEqual(filters, original, 'read normalization must not mutate the model call');
+    assert.equal((await api.executeTimelineTool('timeline_read', { ...filters, tree: selected.id, task: 'a' }, id)).task.id, 'a');
+    assert.deepEqual((await api.executeTimelineTool('timeline_read', { ...filters, status: 'unfinished', limit: 1 }, id)).tasks.map(task => task.id), ['a']);
+    assert.equal((await api.executeTimelineTool('timeline_read', { ...filters, report: report.id }, id)).report.id, report.id);
+    for (const note of notes) assert.equal((await api.executeTimelineTool('timeline_read', { ...filters, annotation: note.id }, id)).annotation.id, note.id);
+  }
+  await assert.rejects(api.executeTimelineTool('timeline_read', { annotation: 'not-a-discussion' }, id), /annotation \[invalid_union\].*UUID.*note-/);
+  await assert.rejects(api.executeTimelineTool('timeline_reply', { id: 'not-a-discussion', text: 'Reply' }, id), /id \[invalid_union\].*UUID/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { annotation: notes[0].id, report: report.id }, id), /without other filters/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { task: 'a', status: 'unfinished' }, id), /either task or a status query/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { task: 'missing' }, id), /Unknown task/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { task: '/' }, id), /Unknown task/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { tree: 0 }, id), /tree \[invalid_type\]/);
+  await api.flushChatStorage();
+  assert.equal(snapshot(id), before); assert.equal(globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id), persisted); assert.equal(globalThis.__timelineFixtureWrites, writes);
+  return { placeholderKinds: 3, annotationFormats: notes.length, readOnly: true };
+});
+
+test('parent failures preserve atomic batches and corrected writes keep root and slash-ID semantics', async () => {
+  const id = session(), selected = tree(id);
+  await api.executeTimelineTool('timeline_tasks', { tree: selected.id, tasks: [{ id: 'group', title: 'Group' }, { id: 'child', parent: 'group', title: 'Child', description: 'Scope', note: 'Result', details: 'Evidence' }] }, id);
+  await api.flushChatStorage();
+  const before = snapshot(id), persisted = globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id);
+  const invalid = [
+    [[{ id: 'child', title: 'Must not be saved' }, { id: 'new', title: 'New', parent: '' }], /tasks\[1\]\.parent \[too_small\].*省略 parent.*null/],
+    [[{ id: 'child', parent: '   ', note: 'Invalid placeholder' }], /tasks\[0\]\.parent \[too_small\].*timeline_read/],
+    [[{ id: 'child', parent: 0, note: 'Invalid type' }], /tasks\[0\]\.parent.*null/],
+    [[{ id: 'child', parent: 'missing', note: 'Unknown parent' }], /Unknown parent missing.*timeline_read.*同一批次/],
+    [[{ id: 'child', parent: '/', note: 'Not a root marker' }], /Unknown parent \/.*真实任务 ID/],
+    [[{ id: 'child', parent: 'child', note: 'Self cycle' }], /contains a cycle.*timeline_read.*自身或其后代/],
+    [[{ id: 'group', parent: 'child', note: 'Descendant cycle' }], /contains a cycle.*timeline_read/],
+  ];
+  for (const [tasks, error] of invalid) {
+    const args = { tree: selected.id, tasks }, original = structuredClone(args);
+    await assert.rejects(api.executeTimelineTool('timeline_tasks', args, id, 'parent-repair'), error);
+    assert.deepEqual(args, original); assert.equal(snapshot(id), before);
+  }
+  await api.flushChatStorage(); assert.equal(globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id), persisted);
+  await api.executeTimelineTool('timeline_tasks', { tree: selected.id, tasks: [{ id: 'child', title: 'Renamed', description: '', note: '', details: '' }, { id: '/', title: 'Slash parent' }, { id: 'slash-child', parent: '/', title: 'Slash child' }, { id: 'new-root', title: 'New root' }] }, id, 'parent-repair');
+  let saved = current(id).view.trees[0], child = saved.tasks.find(task => task.id === 'child');
+  assert.equal(child.parent, 'group'); assert.equal(child.description, ''); assert.equal(child.note, ''); assert.equal(child.details, '');
+  assert.equal(saved.tasks.find(task => task.id === 'new-root').parent, null);
+  assert.equal(saved.tasks.find(task => task.id === 'slash-child').parent, '/');
+  assert.equal((await api.executeTimelineTool('timeline_read', { task: '/' }, id)).task.id, '/');
+  await api.executeTimelineTool('timeline_tasks', { tasks: [{ id: 'child', parent: null, note: 'Moved explicitly to root' }, { id: 'slash-child', title: 'Still under slash' }] }, id);
+  saved = current(id).view.trees[0]; assert.equal(saved.tasks.find(task => task.id === 'child').parent, null); assert.equal(saved.tasks.find(task => task.id === 'slash-child').parent, '/');
+  assert.equal(current(id).calls.filter(call => call.id === 'parent-repair').length, 1);
+  return { rejectedAtomicBatches: invalid.length, omissionKeepsParent: true, nullMovesToRoot: true, slashIsLiteralId: true };
 });
 
 test('checkpoint import is detached, pauses active work and is idempotent under concurrent retries', async () => {
@@ -398,7 +510,7 @@ try {
   }
   await api.flushChatStorage();
   assert.equal(networkCalls, 0);
-  console.log(JSON.stringify({ groups: tests.length, failed, networkCalls, serializedStorageWrites: globalThis.__timelineFixtureWrites }));
+  console.log(JSON.stringify({ groups: tests.length, failed, networkCalls, serializedStorageWrites: globalThis.__timelineFixtureWrites, toolDefinitionChars: JSON.stringify(api.TIMELINE_TOOL_DEFINITIONS).length }));
 } finally {
   for (const [key, descriptor] of originalGlobals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key]; }
   for (const [key, value] of Object.entries(savedEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
