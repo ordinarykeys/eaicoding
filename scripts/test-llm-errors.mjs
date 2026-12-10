@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { LLMError, toLlmError, httpLlmError, classifyLlmFailure, llmRetryDelay, DEFAULT_RETRY_POLICY } from '../runtime/llm-errors.mjs';
+import { LLMError, toLlmError, httpLlmError, classifyLlmFailure, llmRetryDelay, DEFAULT_RETRY_POLICY, resolveRetryPolicy } from '../runtime/llm-errors.mjs';
 
 test('Cloudflare pages become bounded authentication errors without HTML or embedded credentials', () => {
   const html = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Bearer fixture-secret sk-fixture-secret<script>challenge</script>' + 'x'.repeat(20000) + '</body></html>';
@@ -67,4 +67,45 @@ test('DSH bounded retry policy honors provider waits, refuses excessive waits an
   assert.equal(llmRetryDelay(httpLlmError(429, '', { 'retry-after': '2' }), 1), 2000);
   assert.equal(llmRetryDelay(httpLlmError(503, '', { 'retry-after': '11' }), 1), undefined);
   assert.equal(llmRetryDelay(failure, 1, () => 0), 450); assert.equal(llmRetryDelay(failure, 1, () => 1), 550);
+});
+
+test('provider policies inherit normal defaults and detach validated configuration', () => {
+  assert.equal(resolveRetryPolicy(), DEFAULT_RETRY_POLICY);
+  assert.deepEqual(resolveRetryPolicy({ mode: 'normal' }), DEFAULT_RETRY_POLICY);
+  const input = { mode: 'normal', maxRetries: 2, retryableCodes: ['AUTH', 'TIMEOUT'], backoff: { initialDelayMs: 100, maxDelayMs: 800, jitterRatio: 0 } };
+  const policy = resolveRetryPolicy(input);
+  input.retryableCodes.push('SERVER'); input.backoff.initialDelayMs = 200;
+  assert(Object.isFrozen(policy)); assert(Object.isFrozen(policy.retryableCodes));
+  assert.deepEqual(policy.retryableCodes, ['AUTH', 'TIMEOUT']); assert.equal(policy.initialDelayMs, 100);
+  assert.equal(llmRetryDelay(httpLlmError(403, ''), 2, () => 0.5, policy), 200);
+  assert.equal(llmRetryDelay(httpLlmError(403, ''), 3, () => 0.5, policy), undefined);
+  assert.equal(llmRetryDelay(httpLlmError(503, ''), 1, () => 0.5, policy), undefined);
+  assert.equal(llmRetryDelay(httpLlmError(503, ''), 1, () => 0.5, resolveRetryPolicy({ mode: 'normal', maxRetries: 0 })), undefined);
+});
+
+test('always mode retries every request failure beyond the normal budget with bounded waits', () => {
+  const policy = resolveRetryPolicy({ mode: 'always', maxRetries: 0, retryableCodes: [] });
+  assert(!('maxRetries' in policy)); assert(!('retryableCodes' in policy));
+  const failures = [400, 401, 402, 403, 413, 418, 429, 500, 502, 503, 504].map(status => httpLlmError(status, ''));
+  failures.push(new Error('unclassified provider error'), new LLMError('unsupported', undefined, { code: 'UNSUPPORTED_CONTENT' }));
+  for (const failure of failures) {
+    assert.equal(llmRetryDelay(failure, 1, () => 0.5, policy), 500);
+    assert.equal(llmRetryDelay(failure, 100, () => 0.5, policy), 10_000);
+  }
+  assert.equal(llmRetryDelay(httpLlmError(503, '', { 'retry-after-ms': '2000' }), 1, () => 0, policy), 2000);
+  const excessiveWait = httpLlmError(503, '', { 'retry-after': '11' });
+  assert.equal(llmRetryDelay(excessiveWait, 1, () => 0.5, policy), 500, 'oversized provider waits fall back to local backoff');
+  assert.equal(llmRetryDelay(excessiveWait, 8, () => 0.5, policy), 10_000);
+  assert.equal(llmRetryDelay(excessiveWait, 1), undefined, 'normal mode still refuses oversized waits');
+  assert.equal(llmRetryDelay(failures[0], 0, () => 0.5, policy), undefined);
+});
+
+test('invalid retry settings fail before a request or wait can start', () => {
+  const invalid = [null, [], {}, { mode: 'unknown' }, { mode: 'normal', maxRetries: -1 }, { mode: 'normal', maxRetries: 1.5 },
+    { mode: 'normal', retryableCodes: [] }, { mode: 'normal', retryableCodes: ['SERVER', 'SERVER'] }, { mode: 'normal', retryableCodes: [''] },
+    { mode: 'always', unknown: true }, { mode: 'normal', backoff: [] }, { mode: 'always', backoff: { initialDelayMs: 0 } },
+    { mode: 'always', backoff: { initialDelayMs: 200, maxDelayMs: 100 } }, { mode: 'always', backoff: { maxDelayMs: Infinity } },
+    { mode: 'always', backoff: { maxDelayMs: 2_147_483_648 } }, { mode: 'normal', backoff: { jitterRatio: -0.1 } },
+    { mode: 'normal', backoff: { jitterRatio: 1.1 } }, { mode: 'normal', backoff: { unknown: 1 } }];
+  for (const input of invalid) assert.throws(() => resolveRetryPolicy(input));
 });

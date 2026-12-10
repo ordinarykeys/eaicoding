@@ -2,7 +2,9 @@ import { realpath, stat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { parse as parseYaml } from 'yaml';
+import { discoverSkills } from './extension-store.mjs';
+import { validateRuntimeSettings } from './extension-settings.mjs';
+export { validateRuntimeSettings } from './extension-settings.mjs';
 import Ajv from 'ajv';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -21,34 +23,6 @@ export async function canonical(file) {
     if (parent === absolute) throw error;
     return path.join(await canonical(parent), path.basename(absolute));
   }
-}
-function stringMap(value, label) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.entries(value).some(([k,v]) => !k || typeof v !== 'string' || k.includes(String.fromCharCode(0)) || v.includes(String.fromCharCode(0)))) throw new Error(label + '必须是字符串键值对象');
-  return value;
-}
-export function validateRuntimeSettings(config) {
-  if (!config || !Array.isArray(config.skillDirectories) || !Array.isArray(config.additionalRoots) || !Array.isArray(config.mcpServers)) throw new Error('Agent 设置格式错误');
-  for (const dirs of [config.skillDirectories, config.additionalRoots]) if (dirs.length > 40 || dirs.some(p => typeof p !== 'string' || !path.isAbsolute(p))) throw new Error('目录必须是绝对路径，最多 40 个');
-  if (!Array.isArray(config.allowedExecutables) || config.allowedExecutables.some(p => typeof p !== 'string' || !p.trim())) throw new Error('命令白名单格式错误');
-  if (config.mcpServers.length > 32) throw new Error('最多配置 32 个 MCP 服务器');
-  const ids = new Set();
-  for (const server of config.mcpServers) {
-    if (!/^[a-zA-Z0-9_-]{1,48}$/.test(server.id) || ids.has(server.id)) throw new Error('MCP 服务器 ID 必须唯一且只含字母、数字、下划线和短横线');
-    ids.add(server.id);
-    if (!server.name?.trim()) throw new Error('请填写 MCP 服务器名称');
-    if (server.transport === 'stdio') {
-      if (!server.command?.trim() || !Array.isArray(server.args) || server.args.some(arg => typeof arg !== 'string')) throw new Error('stdio 需要命令和字符串参数数组');
-      stringMap(server.env ?? {}, '环境变量');
-      if (server.cwd && !path.isAbsolute(server.cwd)) throw new Error('MCP 工作目录必须为绝对路径');
-    } else if (server.transport === 'http') {
-      const url = new URL(server.url);
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash || url.search) throw new Error('MCP 地址必须是无凭据、查询参数的 HTTP(S) 地址；认证请使用请求头');
-      const headers = stringMap(server.headers ?? {}, '请求头');
-      if (Object.entries(headers).some(([k,v]) => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k) || /[\r\n]/.test(v) || ['host','content-length','connection','transfer-encoding'].includes(k.toLowerCase()))) throw new Error('MCP 请求头无效');
-    } else throw new Error('不支持的 MCP 传输协议');
-    for (const list of [server.allowedTools ?? [], server.readOnlyTools ?? []]) if (!Array.isArray(list) || list.some(t => typeof t !== 'string')) throw new Error('MCP 工具列表必须为字符串数组');
-  }
-  return config;
 }
 
 export class AgentRuntime {
@@ -141,36 +115,16 @@ export class AgentRuntime {
   }
   async skills(input, config) {
     const scope = this.scope(input);
-    const directories = [...config.skillDirectories, ...['.agents/skills', '.skills', '.claude/skills'].map(p => path.join(scope.root, p))];
-    const skills = [], errors = [], seen = new Set();
-    for (const directory of [...new Set(directories)]) {
-      let entries;
-      try { entries = await readdir(directory, { withFileTypes: true }); } catch (error) { if (error.code !== 'ENOENT') errors.push({ path: directory, error: error.message }); continue; }
-      // Also accept a directory pointing at one skill directly.
-      const candidates = entries.some(e => e.isFile() && e.name === 'SKILL.md') ? [directory] : entries.filter(e => e.isDirectory()).slice(0, 256).map(e => path.join(directory, e.name));
-      for (const candidate of candidates) {
-        try {
-          const file = await realpath(path.join(candidate, 'SKILL.md'));
-          if (!within(file, await canonical(directory))) throw new Error('技能文件越过配置目录');
-          if ((await stat(file)).size > MAX_TEXT) throw new Error('SKILL.md 超过 120 KB');
-          const source = await readFile(file, 'utf8');
-          const match = source.replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-          if (!match) throw new Error('缺少 YAML frontmatter');
-          const metadata = parseYaml(match[1], { maxAliasCount: 20 });
-          if (typeof metadata?.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(metadata.name) || metadata.name.length > 64 || typeof metadata.description !== 'string' || !metadata.description.trim() || metadata.description.length > 1024) throw new Error('技能需要有效的 name 和 description');
-          if (seen.has(metadata.name)) { errors.push({ path: file, error: '技能名称重复，使用首先发现的版本：' + metadata.name }); continue; }
-          if (config.disabledSkills?.includes(metadata.name)) continue;
-          seen.add(metadata.name);
-          skills.push({ name: metadata.name, description: metadata.description, path: file, directory: path.dirname(file) });
-        } catch (error) { if (error.code !== 'ENOENT') errors.push({ path: candidate, error: error.message }); }
-      }
-    }
+    const discovered = await discoverSkills(config, scope.root);
+    const skills = discovered.skills.filter(skill => skill.enabled);
     scope.skills = new Map(skills.map(skill => [skill.name, skill]));
-    return { skills, errors };
+    return { skills, errors: discovered.errors };
   }
   async loadSkill(input, config) {
     const scope = this.scope(input);
-    if (!scope.skills) await this.skills(input, config);
+    // Reload against the current configuration so a pre-existing scope cannot
+    // keep loading a disabled, renamed or removed skill from an old cache.
+    await this.skills(input, config);
     const skill = scope.skills.get(input.name);
     if (!skill) throw new Error('技能不存在或未启用：' + input.name);
     const candidate = path.resolve(skill.directory, input.resource ?? 'SKILL.md');

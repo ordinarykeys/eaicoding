@@ -76,6 +76,13 @@ mockIPC((cmd, args) => {
   if (cmd === 'model_provider_status') return window.fixtureProviderStatus ?? {};
   if (cmd === 'agent_runtime_settings') return structuredClone(window.fixtureAgentSettings);
   if (cmd === 'agent_runtime_save_settings') { window.fixtureAgentSettings = structuredClone(args.config); return structuredClone(args.config); }
+  if (cmd === 'agent_extensions_manage') {
+    if (args.input.action === 'mcp.import') {
+      window.fixtureAgentSettings.mcpServers = structuredClone(args.input.servers);
+      return { result: { storageDirectory: 'D:/fixture/appdata/extensions', warnings: [] }, config: structuredClone(window.fixtureAgentSettings) };
+    }
+    return { result: { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/appdata/extensions/skills/fixture-skill/SKILL.md', directory: 'D:/fixture/appdata/extensions/skills/fixture-skill', managed: true, enabled: true }], errors: [], storageDirectory: 'D:/fixture/appdata/extensions' }, config: structuredClone(window.fixtureAgentSettings) };
+  }
   if (cmd === 'agent_runtime_request') {
     if (window.fixtureWorkflowRuntime) { const result = window.fixtureWorkflowRuntime(args.input); if (result !== undefined) return result; }
     if (args.input.operation === 'skills.list') return { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/.agents/skills/fixture/SKILL.md', directory: 'D:/fixture/.agents/skills/fixture' }], errors: [] };
@@ -661,8 +668,7 @@ try {
   assert.equal(await page.evaluate(() => window.fixtureAgentSettings.commandsEnabled), true);
   await settingsDialog.getByRole('tab', { name: '扩展', exact: true }).click();
   await settingsDialog.getByRole('tab', { name: 'Skills', exact: true }).click();
-  await settingsDialog.getByRole('button', { name: '保存并扫描技能', exact: true }).click();
-  await settingsDialog.getByText('fixture-skill', { exact: true }).waitFor();
+   await settingsDialog.getByText('fixture-skill', { exact: true }).waitFor();
   await settingsDialog.getByRole('tab', { name: 'MCP', exact: true }).click();
   await page.screenshot({ path: path.join(screenshots, 'settings-extensions.png'), animations: 'disabled' });
   await settingsDialog.getByRole('button', { name: '添加 MCP 服务器', exact: true }).click();
@@ -671,13 +677,13 @@ try {
   await settingsDialog.getByLabel('新增请求头名称', { exact: true }).fill('Authorization');
   await settingsDialog.getByRole('button', { name: '添加', exact: true }).click();
   await settingsDialog.getByLabel('请求头 Authorization', { exact: true }).fill('Bearer fixture-secret');
-  await settingsDialog.getByRole('button', { name: '从 JSON 导入', exact: true }).click();
+  await settingsDialog.getByRole('button', { name: '导入 MCP 配置', exact: true }).click();
   const importDialog = page.getByRole('dialog', { name: '导入 MCP 配置' });
   await importDialog.waitFor();
   await importDialog.getByLabel('MCP 配置 JSON', { exact: true }).fill(JSON.stringify({ mcpServers: { 'fixture-import': { type: 'http', url: 'https://import.fixture.invalid/mcp', headers: { Authorization: 'Bearer imported' } } } }));
-  await importDialog.getByRole('button', { name: '导入', exact: true }).click();
+  await importDialog.getByRole('button', { name: '导入并保存', exact: true }).click();
   await importDialog.waitFor({ state: 'detached' });
-  await settingsDialog.getByText('已导入 1 个、更新 0 个 MCP 服务器，保存设置后生效。').waitFor();
+  await settingsDialog.getByText('已导入 1 个、更新 0 个 MCP 服务器，已保存到软件数据目录。').waitFor();
   assert.deepEqual(await settingsDialog.locator('input[aria-label="MCP 服务器名称"]:visible').evaluateAll(nodes => nodes.map(node => node.value)), ['新 MCP 服务器', 'fixture-import']);
   await settingsDialog.getByRole('button', { name: '保存设置', exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixtureAgentSettings.mcpServers[0].headers.Authorization), 'Bearer fixture-secret');

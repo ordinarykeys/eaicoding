@@ -1,14 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { McpJsonImport } from './mcp-json-import';
-import { extensionRequest, getRuntimeSettings, saveRuntimeSettings, type AgentRuntimeSettings, type McpServerConfig, type SkillInfo } from '@/services/agent/extensions';
-import { useChatStore } from '@/stores/chat';
+import { SkillsManager } from './skills-manager';
+import { extensionRequest, getRuntimeSettings, manageExtensions, saveRuntimeSettings, type AgentRuntimeSettings, type McpServerConfig } from '@/services/agent/extensions';
+import '@/styles/agent-extensions.css';
 
 const lines = (text: string) => text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 type Editor = (patch: Partial<AgentRuntimeSettings>) => void;
@@ -51,27 +51,23 @@ function AgentPanel({ config, edit }: { config: AgentRuntimeSettings; edit: Edit
   </>;
 }
 
-function SkillsPanel({ config, edit, busy, scan, skills, scanErrors }: { config: AgentRuntimeSettings; edit: Editor; busy: boolean; scan: () => void; skills: SkillInfo[]; scanErrors: string[] }) {
-  return <>
-    <p>自动发现当前工作区的 .agents/skills、.skills、.claude/skills。也可添加技能根目录或单个技能目录，使用标准 SKILL.md。</p>
-    <label className="agent-setting-field">技能目录（每行一个绝对路径）<Textarea aria-label="技能目录" value={config.skillDirectories.join('\n')} onChange={event => edit({ skillDirectories: lines(event.target.value) })} /></label>
-    <div className="agent-settings-actions"><Button variant="outline" onClick={() => void addDirectory('skillDirectories', config, edit)}>添加技能目录</Button><Button variant="outline" disabled={busy} onClick={scan}>保存并扫描技能</Button></div>
-    <label className="agent-setting-field">禁用的技能名称（每行一个）<Textarea aria-label="禁用的技能名称" value={config.disabledSkills.join('\n')} onChange={event => edit({ disabledSkills: lines(event.target.value) })} /></label>
-    {skills.map(skill => <article className="agent-server-card" key={skill.path}><strong>{skill.name}</strong><p>{skill.description}</p><code>{skill.path}</code></article>)}
-    {scanErrors.length > 0 && <pre role="alert">{scanErrors.join('\n')}</pre>}
-  </>;
-}
-
-function McpPanel({ config, edit, busy, action, save, testResult, setTestResult }: { config: AgentRuntimeSettings; edit: Editor; busy: boolean; action: Action; save: () => Promise<AgentRuntimeSettings | undefined>; testResult: string; setTestResult: (value: string) => void }) {
+function McpPanel({ config, edit, busy, action, save, testResult, setTestResult, onImportBusy }: { config: AgentRuntimeSettings; edit: Editor; busy: boolean; action: Action; save: () => Promise<AgentRuntimeSettings | undefined>; testResult: string; setTestResult: (value: string) => void; onImportBusy: (value: boolean) => void }) {
   const [notice, setNotice] = useState('');
   return <>
     <p>支持本地 stdio 和远程 Streamable HTTP，可调用工具、资源与提示模板。环境变量和请求头在本机加密保存；掩码值会保留原密钥。</p>
     {config.mcpServers.map((server, index) => <ServerEditor key={index} server={server} onChange={patch => edit({ mcpServers: config.mcpServers.map((item, at) => at === index ? { ...item, ...patch } : item) })} onRemove={() => edit({ mcpServers: config.mcpServers.filter((_, at) => at !== index) })} busy={busy} onTest={() => void action(async () => { await save(); const result = await extensionRequest<{ tools: { name: string }[] }>({ operation: 'mcp.tools', serverId: server.id }); setTestResult(server.name + '：连接成功，' + result.tools.length + ' 个工具\n' + result.tools.map(tool => tool.name).join('\n')); })} />)}
     <div className="agent-settings-actions">
       <Button variant="outline" onClick={() => edit({ mcpServers: [...config.mcpServers, { id: 'server-' + crypto.randomUUID().slice(0, 8), name: '新 MCP 服务器', enabled: true, transport: 'stdio', command: '', args: [], cwd: '', env: {}, url: '', headers: {}, allowedTools: [], readOnlyTools: [] }] })}>添加 MCP 服务器</Button>
-      <McpJsonImport servers={config.mcpServers} onImport={(next, summary) => { edit({ mcpServers: next }); setNotice(summary); }} />
+      <McpJsonImport servers={config.mcpServers} disabled={busy} onImport={async (next, summary, sourcePath, importedIds) => {
+        onImportBusy(true);
+        try {
+          const response = await manageExtensions<{ storageDirectory: string; warnings?: { id: string; name: string; message: string }[] }>({ action: 'mcp.import', servers: next, sourcePath, importedIds });
+          edit({ mcpServers: response.config.mcpServers });
+          setNotice([summary, ...(response.result.warnings ?? []).map(warning => warning.name + '：' + warning.message)].join('\n'));
+        } finally { onImportBusy(false); }
+      }} />
     </div>
-    {notice && <p role="status">{notice}</p>}
+    {notice && <p role="status" className="agent-extension-notice">{notice}</p>}
     {testResult && <pre role="status">{testResult}</pre>}
   </>;
 }
@@ -79,26 +75,27 @@ function McpPanel({ config, edit, busy, action, save, testResult, setTestResult 
 export default function AgentSettings({ section, initialTab = 'skills' }: { section: 'agent' | 'extensions'; initialTab?: 'skills' | 'mcp' }) {
   const [config, setConfig] = useState<AgentRuntimeSettings | null>(null);
   const [busy, setBusy] = useState(false);
+  const [skillsBusy, setSkillsBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
   const [error, setError] = useState('');
-  const [skills, setSkills] = useState<SkillInfo[]>([]);
-  const [scanErrors, setScanErrors] = useState<string[]>([]);
   const [testResult, setTestResult] = useState('');
   const [tab, setTab] = useState<'skills' | 'mcp'>(initialTab);
   useEffect(() => { let active = true; void getRuntimeSettings().then(value => { if (active) setConfig(value); }).catch(error => { if (active) setError(String(error)); }); return () => { active = false; }; }, []);
-  const edit: Editor = patch => setConfig(config => config ? { ...config, ...patch } : null);
-  const save = async () => { if (!config) return; const result = await saveRuntimeSettings(config); setConfig(result); return result; };
+  const edit: Editor = useCallback(patch => setConfig(config => config ? { ...config, ...patch } : null), []);
+  const mergeSkills = useCallback((value: AgentRuntimeSettings) => edit({ skillDirectories: value.skillDirectories, disabledSkills: value.disabledSkills, removedSkills: value.removedSkills ?? [] }), [edit]);
+  const save = async () => {
+    if (!config) return;
+    const draft = config;
+    const latest = await getRuntimeSettings();
+    const patch = section === 'agent'
+      ? { additionalRoots: draft.additionalRoots, commandsEnabled: draft.commandsEnabled, allowedExecutables: draft.allowedExecutables, idleTimeoutSeconds: draft.idleTimeoutSeconds }
+      : { mcpServers: draft.mcpServers };
+    const result = await saveRuntimeSettings({ ...latest, ...patch });
+    // Keep edits made while the request was in flight, including drafts in the other tab.
+    setConfig(current => current ? { ...result, ...Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== draft[key as keyof AgentRuntimeSettings])) } : result);
+    return result;
+  };
   const action: Action = async work => { setBusy(true); setError(''); try { await work(); } catch (error) { setError(error instanceof Error ? error.message : String(error)); } finally { setBusy(false); } };
-  const scan = () => void action(async () => {
-    await save();
-    const store = useChatStore.getState();
-    const root = store.sessions.find(session => session.id === store.activeSessionId)?.workspacePath ?? await invoke<string>('default_workspace');
-    const scopeId = 'settings-' + crypto.randomUUID();
-    try {
-      await extensionRequest({ operation: 'scope.open', scopeId, workspaceRoot: root, readRoots: [], outputRoots: [], readOnly: true });
-      const result = await extensionRequest<{ skills: SkillInfo[]; errors: { path: string; error: string }[] }>({ operation: 'skills.list', scopeId });
-      setSkills(result.skills); setScanErrors(result.errors.map(error => error.path + ': ' + error.error));
-    } finally { await extensionRequest({ operation: 'scope.close', scopeId }).catch(() => {}); }
-  });
   if (!config) return <p role={error ? 'alert' : 'status'}>{error || '正在读取 Agent 设置…'}</p>;
   return <section className="agent-settings" aria-label={section === 'extensions' ? '扩展设置' : 'Agent 设置'}>
     <h2>{section === 'extensions' ? '扩展' : 'Agent 执行'}</h2>
@@ -108,15 +105,15 @@ export default function AgentSettings({ section, initialTab = 'skills' }: { sect
         <TabsTrigger value="skills">Skills</TabsTrigger>
         <TabsTrigger value="mcp">MCP</TabsTrigger>
       </TabsList>
-      <TabsContent value="skills" forceMount hidden={tab !== 'skills'}><SkillsPanel config={config} edit={edit} busy={busy} scan={scan} skills={skills} scanErrors={scanErrors} /></TabsContent>
-      <TabsContent value="mcp" forceMount hidden={tab !== 'mcp'}><McpPanel config={config} edit={edit} busy={busy} action={action} save={save} testResult={testResult} setTestResult={setTestResult} /></TabsContent>
+      <TabsContent value="skills" forceMount hidden={tab !== 'skills'}><SkillsManager active={tab === 'skills'} disabled={busy || importBusy} onConfig={mergeSkills} onBusyChange={setSkillsBusy} /></TabsContent>
+      <TabsContent value="mcp" forceMount hidden={tab !== 'mcp'}><McpPanel config={config} edit={edit} busy={busy || skillsBusy || importBusy} action={action} save={save} testResult={testResult} setTestResult={setTestResult} onImportBusy={setImportBusy} /></TabsContent>
     </Tabs>}
     {error && <p role="alert" className="agent-settings-error">{error}</p>}
-    <div className="agent-settings-actions"><Button disabled={busy} onClick={() => void action(async () => { await save(); toast.success('Agent 设置已保存，下次任务生效'); })}>{busy ? '处理中…' : '保存设置'}</Button></div>
+    {(section === 'agent' || tab === 'mcp') && <div className="agent-settings-actions"><Button disabled={busy || skillsBusy || importBusy} onClick={() => void action(async () => { await save(); toast.success('Agent 设置已保存，下次任务生效'); })}>{busy ? '处理中…' : '保存设置'}</Button></div>}
   </section>;
 }
 
-async function addDirectory(field: 'skillDirectories' | 'additionalRoots', config: AgentRuntimeSettings, edit: Editor) {
+async function addDirectory(field: 'additionalRoots', config: AgentRuntimeSettings, edit: Editor) {
   const directory = await open({ directory: true, multiple: false });
   if (typeof directory === 'string') edit({ [field]: [...new Set([...config[field], directory])] });
 }

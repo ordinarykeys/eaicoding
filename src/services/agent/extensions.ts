@@ -11,9 +11,15 @@ export interface McpServerConfig {
 }
 export interface AgentRuntimeSettings {
   skillDirectories: string[]; disabledSkills: string[]; additionalRoots: string[];
+  removedSkills?: string[];
   commandsEnabled: boolean; allowedExecutables: string[]; mcpServers: McpServerConfig[]; idleTimeoutSeconds: number;
 }
 export interface SkillInfo { name: string; description: string; path: string; directory: string }
+export interface ManagedSkillInfo extends SkillInfo { enabled: boolean; managed: boolean }
+export interface ExtensionInventory { skills: ManagedSkillInfo[]; errors: { path: string; error: string }[]; storageDirectory: string }
+export function manageExtensions<T = ExtensionInventory>(input: Record<string, unknown>): Promise<{ result: T; config: AgentRuntimeSettings }> {
+  return invoke('agent_extensions_manage', { input });
+}
 export const defaultRuntimeSettings: AgentRuntimeSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['git', 'npm.cmd', 'pnpm.cmd', 'node', 'cargo', 'python', 'dotnet'], mcpServers: [], idleTimeoutSeconds: 600 };
 export const getRuntimeSettings = () => invoke<AgentRuntimeSettings>('agent_runtime_settings');
 export const saveRuntimeSettings = (config: AgentRuntimeSettings) => invoke<AgentRuntimeSettings>('agent_runtime_save_settings', { config });

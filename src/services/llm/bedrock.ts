@@ -11,6 +11,7 @@ import { resolveModelLimits } from '@/lib/model-limits';
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { normalizeUsage } from './usage';
 import { prepareImageData } from './image-content';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 /** Bedrock's bearer-token Converse API; native AWS profile/SigV4 login is not advertised. */
 export class BedrockProvider extends BaseLLMProvider {
   async stream(
@@ -69,7 +70,7 @@ export class BedrockProvider extends BaseLLMProvider {
             toolSpec: {
               name: t.name,
               description: t.description,
-              inputSchema: { json: t.parameters },
+              inputSchema: { json: toolJsonSchema(t.parameters, true) },
             },
           })),
         };

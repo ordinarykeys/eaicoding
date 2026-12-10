@@ -8,6 +8,7 @@ import type { UserModuleEntry } from "@/services/knowledge/module-library";
 import { parseRequestHeaders } from '@/lib/model-headers';
 import { resolveReasoningEffort, supportedReasoningLevels, type ReasoningLevel } from '@/lib/model-reasoning';
 import { migrateCustomModelLimits, resolveModelLimits, validateModelLimits } from '@/lib/model-limits';
+import { resolveRetryPolicy, type RetryPolicyConfig } from '../../runtime/llm-errors.mjs';
 
 let environmentSyncTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -18,6 +19,7 @@ export interface ProviderProfile {
   envKey?: string;
   credentialConfigured?: boolean;
   reasoningEffort?: string;
+  retryPolicy?: RetryPolicyConfig;
   name: string;
   provider: LLMProvider;
   protocol: LLMProtocol;
@@ -172,6 +174,11 @@ async function protectModelHeaders(models?: ProviderModel[]): Promise<ProviderMo
   }));
 }
 
+function copyRetryPolicy(config?: RetryPolicyConfig): RetryPolicyConfig | undefined {
+  resolveRetryPolicy(config);
+  return config === undefined ? undefined : structuredClone(config);
+}
+
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
@@ -208,6 +215,7 @@ export const useSettingsStore = create<SettingsState>()(
       addProfile: async (input) => {
         const previous = get();
         const { apiKey, ...metadata } = input;
+        metadata.retryPolicy = copyRetryPolicy(metadata.retryPolicy);
         metadata.models = await protectModelHeaders(metadata.models);
         const id = `p_${crypto.randomUUID()}`;
         await invoke("model_provider_save", { input: { id, provider: input.provider, runtime: input.protocol === "pi-ai", models: metadata.models, baseUrl: input.baseUrl, protocol: input.protocol, apiKey, envKey: input.envKey, routes: (metadata.models??[]).filter(m=>m.baseUrl).map(m=>({baseUrl:m.baseUrl,protocol:m.protocol??input.protocol})) } });
@@ -224,6 +232,7 @@ export const useSettingsStore = create<SettingsState>()(
         const profile = previous.profiles.find(p => p.id === id);
         if (!profile) throw new Error("模型提供商已删除");
         const { apiKey, ...rest } = patch;
+        rest.retryPolicy = copyRetryPolicy("retryPolicy" in rest ? rest.retryPolicy : profile.retryPolicy);
         if (rest.models) rest.models = await protectModelHeaders(rest.models);
         const next = { ...profile, ...rest, apiKeyEncrypted: "" };
         if (next.reasoningEffort && !supportedReasoningLevels(next.models?.find(m => m.id === next.model)).includes(next.reasoningEffort as ReasoningLevel)) next.reasoningEffort = undefined;
@@ -301,6 +310,7 @@ export const useSettingsStore = create<SettingsState>()(
         const { profiles, activeProfileId, systemPrompt } = get();
         const profile = profiles.find((item) => item.id === activeProfileId) ?? profiles[0];
         if (!profile) return null;
+        const retryPolicy = copyRetryPolicy(profile.retryPolicy);
         if (profile.authMode !== "api-key") {
           const account = await invoke<{ signedIn: boolean }>("deepseek_account_status");
           if (!account.signedIn) throw new Error("请先登录 DeepSeek 或在模型设置中添加其他提供商。");
@@ -315,6 +325,7 @@ export const useSettingsStore = create<SettingsState>()(
           baseUrl: profile.authMode !== "api-key" ? "https://api.deepseek.com/anthropic" : model?.baseUrl ?? profile.baseUrl,
           model: profile.authMode === "api-key" ? profile.model : normalizeDeepSeekModel(profile.model),
           reasoningEffort: resolveReasoningEffort(model, profile.reasoningEffort),
+          retryPolicy,
           modelMetadata: model as unknown as Record<string, unknown>,
           inputModalities: model?.inputModalities ?? model?.input,
           foldHistoryForTurnLimit: model?.foldHistoryForTurnLimit === true,

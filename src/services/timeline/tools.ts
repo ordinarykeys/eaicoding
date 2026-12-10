@@ -4,32 +4,9 @@ import { createTimelineTree, selectTimelineTree, applyTimelinePatch, replyTimeli
 import { annotationId, annotationText, patchSchema, statuses, taskId, treeId, reportId } from './records'
 import { prioritizedTasks, prioritiesOf, measureAll } from './tasks'
 import { readableTree } from './readable'
-import { upstreamTimelineTools } from './tool-definitions'
+import { timelineToolDescriptions, type ParameterDocumentation } from './tool-definitions'
 import defaults from './defaults'
 import { flushTimeline } from './storage'
-
-function parameter(input: unknown): ToolParameter {
-  const raw = input as Record<string, unknown>
-  const nullableChoice = Array.isArray(raw.oneOf) ? raw.oneOf as Record<string, unknown>[] : undefined
-  const selected = nullableChoice?.find(choice => choice.type !== 'null') ?? raw
-  const result: ToolParameter = { type: selected.type as ToolParameter['type'] }
-  if (typeof raw.description === 'string') result.description = raw.description
-  if (Array.isArray(selected.enum)) result.enum = selected.enum as string[]
-  if (nullableChoice?.some(choice => choice.type === 'null')) result.nullable = true
-  if (selected.items) result.items = parameter(selected.items)
-  if (selected.properties) {
-    const properties = selected.properties as Record<string, Record<string, unknown>>
-    result.properties = Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, parameter(value)]))
-    result.required = Object.entries(properties).filter(([, value]) => value.required === true).map(([key]) => key)
-  }
-  return result
-}
-
-export const TIMELINE_TOOL_DEFINITIONS: ToolDefinition[] = upstreamTimelineTools.map(tool => ({
-  name: tool.name, description: tool.description + (tool.name === 'timeline_tasks' ? ['', '', 'Task writing guidance:', defaults.taskPrompt].join(String.fromCharCode(10)) : ''),
-  parameters: { type: 'object', properties: Object.fromEntries(Object.entries(tool.parameters).map(([key, value]) => [key, parameter(value)])),
-    required: Object.entries(tool.parameters).filter(([, value]) => (value as { required?: boolean }).required === true).map(([key]) => key) },
-}))
 
 /** Planning rules and the short turn-start preview follow upstream guidance.ts. */
 export function renderTimelinePrompt(sessionId: string): string {
@@ -57,29 +34,86 @@ const treeArguments = z.discriminatedUnion('action', [
 ])
 const startTreeExample = '正确示例：{"action":"start","title":"任务名称"}。新树 ID 由宿主生成，请使用返回的 activeTree。'
 
+const emptyPlaceholder = (value: unknown) => value == null || (typeof value === 'string' && value.trim() === '')
+
 function parseTreeArguments(args: Record<string, unknown>) {
   const input = { ...args }
   // Providers may fill optional fields with empty placeholders; they are not IDs.
-  const empty = (value: unknown) => value == null || (typeof value === 'string' && value.trim() === '')
   if (input.action === 'start') {
-    if (!empty(input.id)) throw new Error('创建任务树时请删除 id 字段，不要填写自定义 ID。' + startTreeExample)
+    if (!emptyPlaceholder(input.id)) throw new Error('创建任务树时请删除 id 字段，不要填写自定义 ID。' + startTreeExample)
     delete input.id
-    if (empty(input.title)) throw new Error('创建任务树需要非空 title。' + startTreeExample)
+    if (emptyPlaceholder(input.title)) throw new Error('创建任务树需要非空 title。' + startTreeExample)
     if (input.description == null) delete input.description
   } else if (input.action === 'select') {
-    if (empty(input.id)) throw new Error('选择任务树需要已有任务树的 id，请使用 timeline_tree 或 timeline_read 返回的真实 ID。创建新树应省略 id：' + startTreeExample)
+    if (emptyPlaceholder(input.id)) throw new Error('选择任务树需要已有任务树的 id，请使用 timeline_tree 或 timeline_read 返回的真实 ID。创建新树应省略 id：' + startTreeExample)
     for (const field of ['title', 'description']) {
-      if (!empty(input[field])) throw new Error('选择任务树只接受 action 和已有树的 id，请删除 title 和 description；创建新树使用 action=start。')
+      if (!emptyPlaceholder(input[field])) throw new Error('选择任务树只接受 action 和已有树的 id，请删除 title 和 description；创建新树使用 action=start。')
       delete input[field]
     }
   }
-  return treeArguments.parse(input)
+  return parseArguments(treeArguments, input)
 }
 const publicPatch = patchSchema.omit({ timeShare: true, remaining: true, mode: true }).extend({ weight: z.number().positive().optional() }).strict()
 const tasksArguments = z.object({ tree: treeId.optional(), tasks: z.array(publicPatch).min(1).max(1000) }).strict()
 const pullArguments = z.object({ tree: treeId.optional(), limit: z.number().int().min(1).max(1000).default(12) }).strict()
 const readArguments = z.object({ tree: treeId.optional(), task: taskId.optional(), report: reportId.optional(), annotation: annotationId.optional(), status: z.enum(['unfinished', ...statuses]).optional(), limit: z.number().int().min(1).max(50).optional() }).strict()
 const replyArguments = z.object({ id: annotationId, text: annotationText }).strict()
+
+const argumentSchemas = { timeline_tree: treeArguments, timeline_tasks: tasksArguments, timeline_pull: pullArguments, timeline_read: readArguments, timeline_reply: replyArguments }
+
+function documentParameter(schema: ToolParameter, documentation?: ParameterDocumentation): ToolParameter {
+  if (!documentation) return schema
+  return {
+    ...schema,
+    ...(documentation.description === undefined ? {} : { description: documentation.description }),
+    ...(schema.properties === undefined ? {} : { properties: Object.fromEntries(Object.entries(schema.properties).map(([key, value]) => [key, documentParameter(value, documentation.properties?.[key])])) }),
+    ...(schema.items === undefined ? {} : { items: Array.isArray(schema.items) ? schema.items.map(item => documentParameter(item, documentation.items)) : documentParameter(schema.items, documentation.items) }),
+  }
+}
+
+function argumentSchema(schema: z.ZodType, documentation: ParameterDocumentation): ToolDefinition['parameters'] {
+  const generated = z.toJSONSchema(schema, { target: 'draft-7', io: 'input' })
+  delete generated.$schema
+  const exported = generated as ToolParameter
+  // Keep each strict action branch; expose their fields at the root for tool adapters.
+  const alternatives = exported.oneOf ?? exported.anyOf
+  if (exported.properties === undefined && alternatives) {
+    const names = new Set(alternatives.flatMap(branch => Object.keys(branch.properties ?? {})))
+    exported.properties = Object.fromEntries([...names].map(name => {
+      const choices = alternatives.flatMap(branch => branch.properties?.[name] === undefined ? [] : [branch.properties[name]])
+      return [name, choices.length === 1 ? choices[0] : { anyOf: choices }]
+    }))
+  }
+  const described = documentParameter(exported, documentation)
+  return { ...described, type: 'object', properties: described.properties ?? {} }
+}
+
+export const TIMELINE_TOOL_DEFINITIONS: ToolDefinition[] = timelineToolDescriptions.map(tool => ({
+  name: tool.name,
+  description: tool.description + (tool.name === 'timeline_tasks' ? ['', '', 'Task writing guidance:', defaults.taskPrompt].join(String.fromCharCode(10)) : ''),
+  parameters: argumentSchema(argumentSchemas[tool.name], tool.parameters),
+}))
+
+function parseArguments<Schema extends z.ZodType>(schema: Schema, args: unknown): z.output<Schema> {
+  const parsed = schema.safeParse(args)
+  if (parsed.success) return parsed.data
+  const issues = parsed.error.issues
+  const paths = issues.slice(0, 5).map(issue => {
+    const path = issue.path.reduce<string>((value, part) => typeof part === 'number' ? value + '[' + part + ']' : value + (value ? '.' : '') + String(part), '') || '$'
+    return path + ' [' + issue.code + ']: ' + issue.message
+  })
+  if (issues.length > 5) paths.push('另有 ' + (issues.length - 5) + ' 项错误')
+  if (issues.some(issue => issue.path[0] === 'tasks' && issue.path.at(-1) === 'parent')) paths.push('parent 必须是树内 1–80 字符的任务 ID 或 null；新建根任务或保留已有父级时省略 parent，移到根级时用 null。空字符串和 / 都不是根标记。请先用 timeline_read 核对任务 ID。')
+  if (issues.some(issue => issue.path[0] === 'annotation' || (schema as z.ZodType) === replyArguments && issue.path[0] === 'id')) paths.push('请从 timeline_read 复制完整讨论 ID：UUID 或 note- 后接 16 位小写十六进制字符；未使用的读取过滤字段应省略。')
+  throw new Error('Timeline 参数无效：' + paths.join('; '))
+}
+
+function parseReadArguments(args: Record<string, unknown>) {
+  const input = { ...args }
+  // These filters have no clearing or reparenting meaning. Preserve all write fields.
+  for (const field of Object.keys(readArguments.shape)) if (emptyPlaceholder(input[field])) delete input[field]
+  return parseArguments(readArguments, input)
+}
 
 /** Returns the model-facing JSON payload. The runner supplies callId for durable tree/task retries. */
 export async function executeTimelineTool(name: string, args: Record<string, unknown>, sessionId: string, callId?: string): Promise<unknown> {
@@ -96,20 +130,27 @@ export async function executeTimelineTool(name: string, args: Record<string, unk
     return { activeTree: view.activeTreeId, trees: view.trees.map(({ id, title }) => ({ id, title })) }
   }
   if (name === 'timeline_tasks') {
-    const input = tasksArguments.parse(args)
-    const tree = applyTimelinePatch(sessionId, { ...input, idempotencyKey: callId })
+    const input = parseArguments(tasksArguments, args)
+    let tree
+    try {
+      tree = applyTimelinePatch(sessionId, { ...input, idempotencyKey: callId })
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Unknown parent ')) throw new Error(error.message + '。请先用 timeline_read 核对树结构，引用已有父任务或将父子任务放在同一批次；省略 parent 保留已有父级，使用 null 移到根级。/ 只有作为真实任务 ID 时才能引用。')
+      if (error instanceof Error && error.message === 'Task tree contains a cycle') throw new Error(error.message + '。请先用 timeline_read 核对父子关系；parent 不能是任务自身或其后代。省略 parent 保留已有父级，使用 null 移到根级后再重试。')
+      throw error
+    }
     await flushTimeline(sessionId)
     return { tree: tree.id, progress: readableTree(tree).progress, priorities: prioritizedTasks(getTimeline(sessionId).view.trees) }
   }
   if (name === 'timeline_reply') {
-    const note = replyTimelineDiscussion(sessionId, replyArguments.parse(args))
+    const note = replyTimelineDiscussion(sessionId, parseArguments(replyArguments, args))
     await flushTimeline(sessionId)
     return { annotation: note.id, ...(note.control === undefined ? { resolved: true } : { replied: true, planState: note.control.outcome?.status ?? 'unconfirmed' }) }
   }
   if (name !== 'timeline_pull' && name !== 'timeline_read') throw new Error('Unknown Timeline tool: ' + name)
   const { view } = getTimeline(sessionId)
   if (name === 'timeline_pull') {
-    const input = pullArguments.parse(args)
+    const input = parseArguments(pullArguments, args)
     const tree = view.trees.find(tree => tree.id === (input.tree ?? view.activeTreeId))
     if (input.tree !== undefined && !tree) throw new Error('Unknown task tree')
     const readable = tree ? readableTree(tree) : null
@@ -124,7 +165,7 @@ export async function executeTimelineTool(name: string, args: Record<string, unk
       tasks: candidates.slice(0, input.limit).map(({ id, parent, title, status, done, note, effectivePriority }) => ({ id, parent, title, status, done, note, priority: effectivePriority })),
       total: candidates.length, hasMore: candidates.length > input.limit, ...(view.error === null ? {} : { error: view.error }) }
   }
-  const input = readArguments.parse(args)
+  const input = parseReadArguments(args)
   if (input.annotation !== undefined || input.report !== undefined) {
     if ([input.tree, input.task, input.status, input.limit].some(value => value !== undefined) || (input.annotation !== undefined && input.report !== undefined)) throw new Error('Read one report or annotation without other filters')
     if (input.annotation !== undefined) {

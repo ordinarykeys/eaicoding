@@ -13,6 +13,7 @@ import { piContext } from './pi-provider';
 import { resolveModelLimits } from '@/lib/model-limits';
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { prepareImageData } from './image-content';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 
 type Block = {
   type: string;
@@ -140,7 +141,7 @@ export class DeepSeekMessagesProvider extends BaseLLMProvider {
               tools: options.tools.map((t) => ({
                 name: t.name,
                 description: t.description,
-                input_schema: t.parameters,
+                input_schema: toolJsonSchema(t.parameters, true),
               })),
             }
           : {}),

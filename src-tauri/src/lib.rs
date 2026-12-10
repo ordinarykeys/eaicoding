@@ -123,6 +123,7 @@ pub fn run() {
                 cancel_agent_task,
                 agent_runtime::agent_runtime_settings,
                 agent_runtime::agent_runtime_save_settings,
+                agent_runtime::agent_extensions_manage,
                 agent_runtime::agent_runtime_request,
                 write_text_file,
                 apply_text_patch_for_agent,

@@ -1,6 +1,7 @@
 import type { TimelineState } from "@/services/timeline/types";
 import type { SessionWorkflow } from "@/services/workflow/types";
 import type { PermissionMode } from "@/services/permissions";
+import type { RetryPolicyConfig } from "../../runtime/llm-errors.mjs";
 
 export type LLMProvider = string;
 
@@ -9,6 +10,7 @@ export type LLMProtocol = "openai-chat-completions" | "openai-responses" | "anth
 export interface LLMConfig {
   profileId?: string;
   reasoningEffort?: string;
+  retryPolicy?: RetryPolicyConfig;
   modelMetadata?: Record<string, unknown>;
   provider: LLMProvider;
   protocol: LLMProtocol;
@@ -108,15 +110,34 @@ export interface StreamOptions {
 // Agent / MCP-style tool primitives
 // ---------------------------------------------------------------------------
 
-/** JSON-Schema-lite describing a tool parameter. */
+type ToolParameterType = 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null';
+
+/** JSON Schema shared by tool validation and model adapters. */
 export interface ToolParameter {
-  type: "string" | "number" | "integer" | "boolean" | "object" | "array" | "null";
+  type?: ToolParameterType | ToolParameterType[];
   description?: string;
-  enum?: string[];
+  enum?: unknown[];
+  const?: unknown;
   default?: unknown;
-  items?: ToolParameter;
+  items?: ToolParameter | ToolParameter[];
+  additionalItems?: boolean | ToolParameter;
   properties?: Record<string, ToolParameter>;
   required?: string[];
+  additionalProperties?: boolean | ToolParameter;
+  anyOf?: ToolParameter[];
+  oneOf?: ToolParameter[];
+  allOf?: ToolParameter[];
+  not?: ToolParameter;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  format?: string;
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number;
+  exclusiveMaximum?: number;
+  minItems?: number;
+  maxItems?: number;
   nullable?: boolean;
 }
 
@@ -125,11 +146,10 @@ export interface ToolDefinition {
   name: string;
   /** Short single-line description, shown to the LLM. */
   description: string;
-  /** JSON-Schema-lite for the arguments object. */
-  parameters: {
+  /** JSON Schema for the arguments object. */
+  parameters: ToolParameter & {
     type: "object";
     properties: Record<string, ToolParameter>;
-    required?: string[];
   };
 }
 

@@ -955,6 +955,71 @@ try {
   }
   console.log('PASS legacy and SDK runner gateway errors: terminal 403, recovery, bounded retries, clean final messages and cancellation during backoff');
 
+  const quickBackoff = { initialDelayMs: 1, maxDelayMs: 2, jitterRatio: 0 };
+  for (const route of ['legacy', 'sdk', 'native']) {
+    const routeConfig = route === 'legacy' ? config : { ...config, provider: 'fixture', profileId: 'fixture-route', ...(route === 'native' ? { protocol: 'pi-ai' } : {}) };
+    for (const scenario of ['all-errors', 'normal-budget', 'disabled', 'cancel-always']) {
+      let attempts = 0, handle; const statuses = [], requests = [];
+      const codes = [400, 401, 402, 403, 413, 418, 503];
+      mockIPC(async (cmd, args) => {
+        if (cmd === 'cancel_agent_task') return null;
+        if (cmd !== (route === 'native' ? 'model_runtime_run' : 'llm_proxy_stream')) throw new Error(cmd);
+        attempts++; requests.push(JSON.stringify(route === 'native' ? args.input.context : args.request.body.messages));
+        const status = scenario === 'all-errors' ? codes[attempts - 1] ?? 200 : scenario === 'cancel-always' ? 403 : 503;
+        if (route === 'native') {
+          if (status !== 200) return { failure: { message: 'fixture request rejected', status, providerRetryAfterMs: 1 } };
+          await emit('model-runtime-event', { requestId: args.requestId, event: { type: 'text_delta', delta: 'Configured recovery.' } });
+          await emit('model-runtime-event', { requestId: args.requestId, event: { type: 'done', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Configured recovery.' }] } } });
+          return { completed: true };
+        }
+        await emit('llm-proxy-stream-start', { requestId: args.request.requestId, status, statusText: 'Fixture', headers: { 'retry-after-ms': '1', 'content-type': 'application/json' } });
+        if (status !== 200) return { status, statusText: 'Fixture', text: JSON.stringify({ error: { message: 'fixture request rejected' } }) };
+        const answer = sse([{ choices: [{ delta: { content: 'Configured recovery.' }, finish_reason: 'stop' }] }]);
+        await emit('llm-proxy-stream-chunk', { requestId: args.request.requestId, text: answer.text });
+        return answer;
+      }, { shouldMockEvents: true });
+      const mockInvoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (cmd, args, options) => mockInvoke(cmd, cmd === 'plugin:event|unlisten' ? { ...args, id: args.eventId } : args, options);
+      const retryPolicy = scenario === 'all-errors' || scenario === 'cancel-always' ? { mode: 'always', backoff: quickBackoff } : { mode: 'normal', maxRetries: scenario === 'disabled' ? 0 : 2, backoff: quickBackoff };
+      handle = api.startAgentRun({ config: { ...routeConfig, retryPolicy }, userInput: '你好', history: [], sessionId: null, signal: AbortSignal.timeout(5000), onStatus: status => { statuses.push(status); if (scenario === 'cancel-always' && status.includes('重试中')) queueMicrotask(() => handle.abort()); } });
+      const trace = await handle.promise;
+      assert.equal(attempts, scenario === 'all-errors' ? 8 : scenario === 'normal-budget' ? 3 : 1, route + '/' + scenario);
+      assert.equal(trace.outcome, scenario === 'all-errors' ? 'answer' : scenario === 'cancel-always' ? 'aborted' : 'error', trace.finalAnswer);
+      assert.equal(new Set(requests).size, 1, 'a failed request cannot append an incomplete assistant turn');
+      if (scenario === 'all-errors') { assert.equal(trace.finalAnswer, 'Configured recovery.'); assert(statuses.includes('重试中（7/∞）')); }
+      if (scenario === 'normal-budget') assert(statuses.includes('重试中（2/2）'));
+      if (scenario === 'disabled') assert(!statuses.some(status => status.includes('重试中')));
+      clearMocks();
+    }
+  }
+  console.log('PASS provider normal/always policies cover every HTTP error beyond five retries, configurable limits and cancellation across legacy, SDK and native routes');
+
+  let allLimitAttempts = 0;
+  mockIPC(cmd => {
+    if (cmd !== 'llm_proxy_stream') throw new Error(cmd);
+    return ++allLimitAttempts <= 4 ? { status: 200, statusText: 'OK', text: JSON.stringify(truncatedPayload) } : response('Recovered after repeated output limits.');
+  }, { shouldMockEvents: true });
+  const allLimit = await api.startAgentRun({ config: { ...config, retryPolicy: { mode: 'always', backoff: quickBackoff } }, userInput: '你好', history: [], sessionId: null, signal: AbortSignal.timeout(5000) }).promise;
+  assert.equal(allLimitAttempts, 5); assert.equal(allLimit.outcome, 'answer'); assert.equal(allLimit.toolCallCount, 0);
+  assert.equal(allLimit.finalAnswer, 'Recovered after repeated output limits.'); clearMocks();
+
+  let allToolRequests = 0, allToolReads = 0, allToolWrites = 0;
+  mockIPC((cmd, args) => {
+    if (cmd === 'read_text_file_for_agent') { allToolReads++; return { path: args.filePath, content: 'source', truncated: false }; }
+    if (cmd === 'write_text_file') { allToolWrites++; throw new Error('incomplete tools must not execute'); }
+    if (cmd !== 'llm_proxy_stream') throw new Error(cmd);
+    allToolRequests++;
+    if (allToolRequests === 1) return response(JSON.stringify({ tool_calls: [{ id: 'prior-read', name: 'read_file', arguments: { file_path: 'D:/fixture/source.txt' } }] }));
+    assert.equal(args.request.body.messages.filter(message => message.role === 'tool').length, 1);
+    assert(!JSON.stringify(args.request.body.messages).includes('FAILED_ATTEMPT_PREFIX'));
+    if (allToolRequests === 2) return { status: 200, statusText: 'OK', text: 'data: ' + JSON.stringify({ choices: [{ delta: { content: 'FAILED_ATTEMPT_PREFIX', tool_calls: [{ index: 0, id: 'unsafe-write', function: { name: 'save_text_file', arguments: JSON.stringify({ path: 'D:/fixture/no.txt', content: 'bad' }) } }] }, finish_reason: null }] }) + String.fromCharCode(10, 10) };
+    return response('Recovered without replay.');
+  }, { shouldMockEvents: true });
+  const allTools = await api.startAgentRun({ config: { ...config, retryPolicy: { mode: 'always', backoff: quickBackoff } }, userInput: '读取源码并分析', history: [], sessionId: null, signal: AbortSignal.timeout(5000) }).promise;
+  assert.equal(allTools.outcome, 'answer', allTools.finalAnswer); assert.equal(allToolRequests, 3); assert.equal(allToolReads, 1); assert.equal(allToolWrites, 0);
+  assert.equal(allTools.toolCallCount, 1); clearMocks();
+  console.log('PASS always policy falls back after output recovery, discards partial streamed tools and preserves already completed work');
+
   const imageData = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
   const image = await api.saveNormalizedImage({ bytes: imageData, width: 1, height: 1, name: 'fixture.png' });
   const imageConfig = { ...config, inputModalities: ['text', 'image'] };

@@ -26,7 +26,7 @@ import type {
   ToolResult,
 } from "@/types/llm";
 import { createLLMProvider, type BaseLLMProvider, LLMOutputLimitError } from "@/services/llm";
-import { toLlmError, llmRetryDelay, DEFAULT_RETRY_POLICY } from '../../../runtime/llm-errors.mjs';
+import { toLlmError, llmRetryDelay, resolveRetryPolicy } from '../../../runtime/llm-errors.mjs';
 import { DEEPSEEK_DEFAULT_MAX_TOKENS } from "@/lib/deepseek-models";
 import {
   TOOL_DEFINITIONS,
@@ -1038,6 +1038,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
       toolCallCount: 0,
     };
   const promise = (async (): Promise<AgentTrace> => {
+    const retryPolicy = resolveRetryPolicy(options.config.retryPolicy);
     let socialTurn = !options.resumeSnapshot && !options.userImages?.length && isSocialTurn(options.userInput);
     // Native tool turns have no arbitrary desktop-wide step ceiling. An
     // integration can still request a strict limit without changing that UI.
@@ -1275,18 +1276,21 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         if (aborted) break;
         if (streamError instanceof LLMOutputLimitError) {
           if (outputRecoveries >= LLM_OUTPUT_RECOVERY_ATTEMPTS) {
-            streamError.message += `已自动尝试拆小本轮输出 ${outputRecoveries} 次仍被截断，任务尚未完成。请在「设置 → 模型 → 编辑提供商」核对该模型的最大输出 Token、上下文窗口与思考等级后继续。`;
-            break;
+            if (retryPolicy.mode === 'normal') {
+              streamError.message += `已自动尝试拆小本轮输出 ${outputRecoveries} 次仍被截断，任务尚未完成。请在「设置 → 模型 → 编辑提供商」核对该模型的最大输出 Token、上下文窗口与思考等级后继续。`;
+              break;
+            }
+          } else {
+            outputRecoveries++;
+            options.onStatus?.(`输出达到上限，正在自动拆小操作并重试（${outputRecoveries}/${LLM_OUTPUT_RECOVERY_ATTEMPTS}）`);
+            continue;
           }
-          outputRecoveries++;
-          options.onStatus?.(`输出达到上限，正在自动拆小操作并重试（${outputRecoveries}/${LLM_OUTPUT_RECOVERY_ATTEMPTS}）`);
-          continue;
         }
         streamError = toLlmError(streamError);
-        const retryDelay = llmRetryDelay(streamError, networkRetries + 1);
+        const retryDelay = llmRetryDelay(streamError, networkRetries + 1, Math.random, retryPolicy);
         if (retryDelay === undefined) break;
         networkRetries++;
-        options.onStatus?.(`重试中（${networkRetries}/${DEFAULT_RETRY_POLICY.maxRetries}）`);
+        options.onStatus?.(`重试中（${networkRetries}/${retryPolicy.mode === 'always' ? '∞' : retryPolicy.maxRetries}）`);
         await abortableDelay(retryDelay, signal);
         // If offline, wait until back online (up to 30s) before retrying
         if (!navigator.onLine) {

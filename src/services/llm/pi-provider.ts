@@ -14,6 +14,7 @@ import { providerFetch } from "./provider-fetch";
 import { outputBudget } from '../../../runtime/token-budget.mjs';
 import { resolveModelLimits } from '@/lib/model-limits';
 import { normalizeUsage } from './usage';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 import { prepareImageData, userImageContent, modelInputModalities, type ImageData } from './image-content';
 
 const zeroUsage = {
@@ -196,7 +197,7 @@ export function piContext(messages: ChatMessage[], config: LLMConfig, options?: 
         tools: (options?.tools ?? []).map((t) => ({
           name: t.name,
           description: t.description,
-          parameters: t.parameters,
+          parameters: toolJsonSchema(t.parameters, true) as typeof t.parameters,
         })),
       });
 }

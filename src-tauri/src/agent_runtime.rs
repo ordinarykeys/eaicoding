@@ -9,7 +9,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
     sync::{oneshot, Mutex},
 };
@@ -25,7 +25,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static SETTINGS_WRITE: Mutex<()> = Mutex::const_new(());
 
 fn defaults() -> Value {
-    json!({ "skillDirectories": [], "disabledSkills": [], "additionalRoots": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet"], "mcpServers": [], "idleTimeoutSeconds": 600 })
+    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "additionalRoots": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet"], "mcpServers": [], "idleTimeoutSeconds": 600 })
 }
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
@@ -43,11 +43,11 @@ async fn settings(app: &AppHandle) -> Result<Value, String> {
     }
 }
 const MASK: &str = "••••••••";
-fn mask(mut config: Value) -> Value {
-    if let Some(servers) = config["mcpServers"].as_array_mut() {
+fn mask_servers(value: &mut Value) {
+    if let Some(servers) = value.as_array_mut() {
         for server in servers {
             for key in ["env", "headers"] {
-                if let Some(values) = server[key].as_object_mut() {
+                if let Some(values) = server.get_mut(key).and_then(Value::as_object_mut) {
                     for value in values.values_mut() {
                         *value = json!(MASK);
                     }
@@ -55,7 +55,30 @@ fn mask(mut config: Value) -> Value {
             }
         }
     }
+}
+fn mask(mut config: Value) -> Value {
+    if let Some(servers) = config.get_mut("mcpServers") {
+        mask_servers(servers);
+    }
     config
+}
+fn mask_extension_result(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key == "servers" || key == "mcpServers" {
+                    mask_servers(value);
+                }
+                mask_extension_result(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                mask_extension_result(value);
+            }
+        }
+        _ => {}
+    }
 }
 fn merge_secrets(config: &mut Value, previous: &Value) -> Result<(), String> {
     if let Some(servers) = config["mcpServers"].as_array_mut() {
@@ -78,6 +101,89 @@ fn merge_secrets(config: &mut Value, previous: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+fn validate_runtime_operation(input: &Value) -> Result<(), String> {
+    if input["operation"]
+        .as_str()
+        .is_some_and(|operation| operation == "extensions" || operation.starts_with("extensions."))
+    {
+        return Err("扩展管理只能通过设置界面调用".into());
+    }
+    Ok(())
+}
+fn extension_request(
+    root: &std::path::Path,
+    mut input: Value,
+    previous: &Value,
+) -> Result<(Value, Value), String> {
+    let action = input["action"].as_str().ok_or("缺少扩展管理操作")?;
+    if !matches!(
+        action,
+        "skills.list"
+            | "skills.import"
+            | "skills.read"
+            | "skills.save"
+            | "skills.remove"
+            | "skills.toggle"
+            | "mcp.import"
+    ) {
+        return Err("未知扩展管理操作".into());
+    }
+    let mut config = previous.clone();
+    if action == "mcp.import" {
+        config["mcpServers"] = input
+            .get("servers")
+            .filter(|servers| servers.is_array())
+            .cloned()
+            .ok_or("MCP 导入需要完整服务器列表")?;
+        merge_secrets(&mut config, previous)?;
+        input["servers"] = config["mcpServers"].clone();
+    }
+    // Only this native command owns the storage root and full settings.
+    if let Some(fields) = input.as_object_mut() {
+        for key in ["root", "config", "operation", "signal"] {
+            fields.remove(key);
+        }
+    }
+    Ok((
+        json!({ "operation": "extensions.manage", "root": root, "input": input }),
+        config,
+    ))
+}
+const MAX_MCP_SOURCE_BYTES: u64 = 1024 * 1024;
+async fn read_mcp_source(input: &Value) -> Result<Value, String> {
+    let path = input["path"].as_str().ok_or("请选择 MCP JSON 文件")?;
+    let source = std::path::Path::new(path);
+    if path.len() > 32_768
+        || path.contains('\0')
+        || !source.is_absolute()
+        || !source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        return Err("请选择绝对路径的 JSON 文件".into());
+    }
+    let file = tokio::fs::File::open(source)
+        .await
+        .map_err(|error| format!("无法读取 MCP JSON 文件：{error}"))?;
+    let metadata = file.metadata().await.map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_MCP_SOURCE_BYTES {
+        return Err("MCP JSON 必须为不超过 1 MiB 的文件".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MCP_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| format!("无法读取 MCP JSON 文件：{error}"))?;
+    if bytes.len() > MAX_MCP_SOURCE_BYTES as usize {
+        return Err("MCP JSON 文件不能超过 1 MiB".into());
+    }
+    let content = String::from_utf8(bytes).map_err(|_| "MCP JSON 文件必须为 UTF-8 文本")?;
+    if content.contains('\0') {
+        return Err("MCP JSON 文件不能包含 NUL 字符".into());
+    }
+    Ok(json!({ "content": content, "path": path }))
 }
 async fn host(app: &AppHandle) -> Result<Arc<Host>, String> {
     let mut slot = HOST.lock().await;
@@ -206,7 +312,12 @@ pub async fn agent_runtime_save_settings(
     mut config: Value,
 ) -> Result<Value, String> {
     let _lock = SETTINGS_WRITE.lock().await;
-    merge_secrets(&mut config, &settings(&app).await?)?;
+    let previous = settings(&app).await?;
+    merge_secrets(&mut config, &previous)?;
+    persist_settings(&app, &config, &previous).await?;
+    Ok(mask(config))
+}
+async fn persist_settings(app: &AppHandle, config: &Value, previous: &Value) -> Result<(), String> {
     let timeout = config["idleTimeoutSeconds"]
         .as_u64()
         .ok_or("空闲超时必须为整数")?;
@@ -214,13 +325,16 @@ pub async fn agent_runtime_save_settings(
         return Err("空闲超时范围为 60–3600 秒".into());
     }
     request(
-        &app,
+        app,
         json!({ "operation": "configure" }),
         config.clone(),
         None,
     )
     .await?;
-    let path = settings_path(&app)?;
+    if config == previous {
+        return Ok(());
+    }
+    let path = settings_path(app)?;
     tokio::fs::create_dir_all(path.parent().unwrap())
         .await
         .map_err(|e| e.to_string())?;
@@ -231,7 +345,34 @@ pub async fn agent_runtime_save_settings(
     tokio::fs::rename(temporary, path)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(mask(config))
+    Ok(())
+}
+#[tauri::command]
+pub async fn agent_extensions_manage(app: AppHandle, input: Value) -> Result<Value, String> {
+    if serde_json::to_vec(&input).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
+        return Err("扩展管理请求过大".into());
+    }
+    let _lock = SETTINGS_WRITE.lock().await;
+    let previous = settings(&app).await?;
+    if input["action"] == "mcp.readSource" {
+        return Ok(json!({ "result": read_mcp_source(&input).await?, "config": mask(previous) }));
+    }
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("extensions");
+    let (input, config) = extension_request(&root, input, &previous)?;
+    let response = request(&app, input, config, None).await?;
+    let config = response
+        .get("config")
+        .filter(|config| config.is_object())
+        .cloned()
+        .ok_or("扩展管理运行时未返回有效配置")?;
+    persist_settings(&app, &config, &previous).await?;
+    let mut result = response.get("result").cloned().unwrap_or(Value::Null);
+    mask_extension_result(&mut result);
+    Ok(json!({ "result": result, "config": mask(config) }))
 }
 #[tauri::command]
 pub async fn agent_runtime_request(
@@ -239,6 +380,7 @@ pub async fn agent_runtime_request(
     input: Value,
     request_id: Option<String>,
 ) -> Result<Value, String> {
+    validate_runtime_operation(&input)?;
     if serde_json::to_vec(&input).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
         return Err("Agent 请求过大".into());
     }
@@ -255,11 +397,17 @@ pub async fn agent_runtime_request(
     let result = request(&app, input.clone(), config, request_id).await;
     if result.is_err() {
         let cleanup = match input["operation"].as_str() {
-            Some("scope.open") => Some(json!({ "operation": "scope.close", "scopeId": input["scopeId"] })),
-            Some("scope.call.open") => Some(json!({ "operation": "scope.call.close", "scopeId": input["scopeId"], "callId": input["callId"] })),
+            Some("scope.open") => {
+                Some(json!({ "operation": "scope.close", "scopeId": input["scopeId"] }))
+            }
+            Some("scope.call.open") => Some(
+                json!({ "operation": "scope.call.close", "scopeId": input["scopeId"], "callId": input["callId"] }),
+            ),
             _ => None,
         };
-        if let Some(cleanup) = cleanup { let _ = crate::session_permissions::prepare_runtime(&cleanup); }
+        if let Some(cleanup) = cleanup {
+            let _ = crate::session_permissions::prepare_runtime(&cleanup);
+        }
     }
     result
 }
@@ -267,6 +415,156 @@ pub async fn agent_runtime_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn management_operations_cannot_use_agent_runtime_scopes() {
+        for operation in [
+            "extensions",
+            "extensions.manage",
+            "extensions.skills.import",
+            "extensions.mcp.readSource",
+        ] {
+            assert!(validate_runtime_operation(&json!({
+                "operation": operation,
+                "scopeId": "approved-scope",
+                "agentPermission": { "scopeId": "approved-scope", "callId": "approved-call" }
+            }))
+            .is_err());
+        }
+        for operation in [
+            "scope.open",
+            "skills.list",
+            "skills.load",
+            "mcp.tools",
+            "command.run",
+        ] {
+            assert!(validate_runtime_operation(&json!({ "operation": operation })).is_ok());
+        }
+    }
+    #[test]
+    fn extension_root_and_configuration_are_owned_by_native_command() {
+        let root = std::env::temp_dir().join("eaicoding-native-extensions");
+        let previous = defaults();
+        let (request, config) = extension_request(
+            &root,
+            json!({
+                "action": "skills.list",
+                "root": "caller-root",
+                "config": { "commandsEnabled": true, "mcpServers": [] },
+                "operation": "command.run",
+                "signal": "caller-signal",
+                "servers": [{ "id": "caller-server" }]
+            }),
+            &previous,
+        )
+        .unwrap();
+        assert_eq!(request["operation"], "extensions.manage");
+        assert_eq!(request["root"], json!(root));
+        assert_eq!(request["input"]["action"], "skills.list");
+        for key in ["root", "config", "operation", "signal"] {
+            assert!(request["input"].get(key).is_none());
+        }
+        assert_eq!(config, previous);
+        assert!(extension_request(&root, json!({ "action": "command.run" }), &previous).is_err());
+    }
+    #[test]
+    fn mcp_import_preserves_masked_secrets_in_input_and_config() {
+        let root = std::env::temp_dir().join("eaicoding-native-extensions");
+        let mut previous = defaults();
+        previous["mcpServers"] = json!([
+            { "id": "one", "env": { "API_KEY": "existing-key" }, "headers": { "Authorization": "existing-token" } },
+            { "id": "two", "env": { "API_KEY": "second-key" } }
+        ]);
+        let mut servers = mask(previous.clone())["mcpServers"].clone();
+        servers[0]["name"] = json!("Updated server");
+        servers[1]["env"]["NEW_KEY"] = json!("new-key");
+        let (request, config) = extension_request(
+            &root,
+            json!({ "action": "mcp.import", "servers": servers, "importedIds": ["one"], "config": { "idleTimeoutSeconds": 1 } }),
+            &previous,
+        )
+        .unwrap();
+        assert_eq!(config["mcpServers"][0]["env"]["API_KEY"], "existing-key");
+        assert_eq!(
+            config["mcpServers"][0]["headers"]["Authorization"],
+            "existing-token"
+        );
+        assert_eq!(config["mcpServers"][1]["env"]["API_KEY"], "second-key");
+        assert_eq!(config["mcpServers"][1]["env"]["NEW_KEY"], "new-key");
+        assert_eq!(request["input"]["servers"], config["mcpServers"]);
+        assert_eq!(request["input"]["importedIds"], json!(["one"]));
+        assert_eq!(config["idleTimeoutSeconds"], previous["idleTimeoutSeconds"]);
+        assert!(extension_request(
+            &root,
+            json!({ "action": "mcp.import", "servers": [{ "id": "unknown", "env": { "API_KEY": MASK } }] }),
+            &previous,
+        )
+        .is_err());
+    }
+    #[test]
+    fn management_results_mask_nested_server_secrets() {
+        let mut result = json!({
+            "servers": [{ "id": "one", "env": { "API_KEY": "secret-one" }, "headers": { "Authorization": "secret-two" } }, null],
+            "nested": [{ "mcpServers": [{ "id": "two", "headers": { "X-Key": "secret-three" } }] }],
+            "content": "skill documentation"
+        });
+        mask_extension_result(&mut result);
+        assert_eq!(result["servers"][0]["env"]["API_KEY"], MASK);
+        assert_eq!(result["servers"][0]["headers"]["Authorization"], MASK);
+        assert_eq!(
+            result["nested"][0]["mcpServers"][0]["headers"]["X-Key"],
+            MASK
+        );
+        assert_eq!(result["servers"][0]["id"], "one");
+        assert_eq!(result["content"], "skill documentation");
+        assert!(!result.to_string().contains("secret-"));
+    }
+    #[test]
+    fn mcp_source_reads_require_bounded_utf8_json_files() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "eaicoding-mcp-source-{}-{}.json",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let input = json!({ "path": path });
+        std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
+        let result = runtime.block_on(read_mcp_source(&input)).unwrap();
+        assert_eq!(result["content"], r#"{"mcpServers":{}}"#);
+        assert_eq!(result["path"], json!(path));
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(runtime
+            .block_on(read_mcp_source(&input))
+            .unwrap_err()
+            .contains("UTF-8"));
+        std::fs::write(&path, [0]).unwrap();
+        assert!(runtime
+            .block_on(read_mcp_source(&input))
+            .unwrap_err()
+            .contains("NUL"));
+        std::fs::write(&path, vec![b' '; MAX_MCP_SOURCE_BYTES as usize + 1]).unwrap();
+        assert!(runtime
+            .block_on(read_mcp_source(&input))
+            .unwrap_err()
+            .contains("1 MiB"));
+        assert!(runtime
+            .block_on(read_mcp_source(&json!({ "path": "relative.json" })))
+            .is_err());
+        assert!(runtime
+            .block_on(read_mcp_source(
+                &json!({ "path": path.with_extension("txt") })
+            ))
+            .is_err());
+    }
     #[test]
     fn secrets_are_masked_and_merged_by_server_id() {
         let old = json!({"mcpServers":[{"id":"one","env":{"API_KEY":"secret"},"headers":{"Authorization":"Bearer token"}}]});

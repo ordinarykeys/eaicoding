@@ -7,6 +7,7 @@ assert.equal(stdio.servers[0].transport, 'stdio');
 assert.equal(stdio.servers[0].name, 'fs');
 assert.deepEqual(stdio.servers[0].args, ['-y', 'pkg']);
 assert.equal(stdio.servers[0].env.A, '1');
+assert.deepEqual(stdio.importedIds, [stdio.servers[0].id]);
 
 const vscode = importMcpServers(JSON.stringify({ servers: { x: { type: 'stdio', command: 'node' } } }), []);
 assert.equal(vscode.servers[0].transport, 'stdio');
@@ -29,6 +30,10 @@ assert.equal(updated.servers.length, 1);
 assert.equal(updated.servers[0].id, 'fs');
 assert.equal(updated.servers[0].env.A, 'old');
 assert.deepEqual(updated.servers[0].args, ['-y', 'next']);
+assert.deepEqual(updated.importedIds, ['fs']);
+const incremental = importMcpServers(JSON.stringify({ name: 'new', command: 'node', args: ['./server.mjs'] }), existing);
+assert.deepEqual(incremental.importedIds, [incremental.servers[1].id]);
+assert(!incremental.importedIds.includes('fs'), 'untouched servers must not be relocated relative to a new source file');
 
 assert.throws(() => importMcpServers('{oops', []), /JSON 解析失败/);
 assert.throws(() => importMcpServers(JSON.stringify({ mcpServers: { broken: { args: [] } } }), []), /没有可导入的服务器/);
