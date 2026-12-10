@@ -272,7 +272,7 @@ export function findEplAnswerDiagnostics(answer: string): EplSyntaxDiagnostic[] 
 
 /**
  * Validate raw EL source directly (not markdown-fenced). Used for closed-loop
- * pre-flight on edited .e.txt files: runs the same Chinese control-structure
+ * pre-flight on edited src/*.txt (or legacy .e.txt) files: runs the same Chinese control-structure
  * pairing check the answer validator uses, but over a whole source file, so an
  * obviously-broken edit (unclosed 如果/计次循环首, stray 结束) can be rejected
  * before the expensive regenerate+compile round-trip. Unknown keywords are

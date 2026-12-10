@@ -28,8 +28,7 @@ pub struct EAgentTools {
     pub project_root: Option<String>,
     pub bundled_tools_root: Option<String>,
     pub ebuild_exe: ToolCheck,
-    pub e2txt_exe: ToolCheck,
-    pub ecode_template_dir: ToolCheck,
+    pub epackager_exe: ToolCheck,
     pub eparser_exe: ToolCheck,
     pub eparser_dll: ToolCheck,
     pub e_root: ToolCheck,
@@ -149,8 +148,7 @@ fn cached_tools_present(tools: &EAgentTools) -> bool {
     }
     [
         &tools.ebuild_exe,
-        &tools.e2txt_exe,
-        &tools.ecode_template_dir,
+        &tools.epackager_exe,
         &tools.eparser_exe,
         &tools.eparser_dll,
         &tools.e_root,
@@ -502,14 +500,12 @@ fn detect_eagent_tools_uncached(app: &AppHandle) -> EAgentTools {
     let bundled_eparser_exe = bundled_or_local_resource(app, r"eparser32\eparser32.exe");
     let bundled_eparser_dll = bundled_or_local_resource(app, r"ecodeparser\ECodeParser.dll");
     let bundled_ebuild_exe = bundled_or_local_resource(app, r"ebuild\EBuild.exe");
-    let bundled_e2txt_exe = bundled_or_local_resource(app, r"e2txt\e2txt.exe");
-    let bundled_template_dir = bundled_or_local_resource(app, r"templates\console.ecode");
+    let bundled_epackager_exe = bundled_or_local_resource(app, r"e-packager\e-packager.exe");
     let bundled_ecl_exe = bundled_or_local_resource(app, r"ecl\ecl.exe");
     let bundled_e_root = ensure_bundled_eroot(app);
 
     let ebuild_exe = bundled_ebuild_exe;
-    let e2txt_exe = bundled_e2txt_exe;
-    let ecode_template_dir = bundled_template_dir;
+    let epackager_exe = bundled_epackager_exe;
     let eparser_exe = bundled_eparser_exe;
     let eparser_dll = bundled_eparser_dll;
     let ecl_exe = bundled_ecl_exe;
@@ -526,11 +522,7 @@ fn detect_eagent_tools_uncached(app: &AppHandle) -> EAgentTools {
         project_root: root.map(|path| path.to_string_lossy().to_string()),
         bundled_tools_root: bundled_root.map(|path| path.to_string_lossy().to_string()),
         ebuild_exe: tool_check(ebuild_exe, Some("未找到 EBuild.exe".to_string())),
-        e2txt_exe: tool_check(e2txt_exe, Some("未找到 e2txt.exe".to_string())),
-        ecode_template_dir: tool_check(
-            ecode_template_dir,
-            Some("未找到内置文本工程模板".to_string()),
-        ),
+        epackager_exe: tool_check(epackager_exe, Some("未找到 e-packager.exe".to_string())),
         eparser_exe: tool_check(eparser_exe, Some("未找到 eparser32.exe".to_string())),
         eparser_dll: tool_check(
             eparser_dll,

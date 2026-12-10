@@ -1,5 +1,10 @@
 # Third-party notices
 
+## e-packager
+
+Source: https://github.com/aiqinxuancai/e-packager, v1.2.30 (`d42f28fd402a1df48236f468b0ad9c3e6c40c0b1`), MIT license.
+EAiCoding ships a patched Win32 executable that preserves native window/control IDs during editable roundtrips. The upstream license, source patch and build provenance are included in `eagent-tools/e-packager/`; repository copies are in [src-tauri/resources/eagent-tools/e-packager/](src-tauri/resources/eagent-tools/e-packager/). See the [e-packager guide](docs/e-packager.md) for rebuilding.
+
 ## DeepSeek Harness
 
 Source: https://github.com/deepseek-ai/deepseek-harness

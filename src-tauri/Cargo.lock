@@ -4387,12 +4387,13 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "0.1.19"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "encoding_rs",
  "portable-pty",
+ "quick-xml 0.39.4",
  "rand 0.8.6",
  "reqwest 0.12.28",
  "serde",

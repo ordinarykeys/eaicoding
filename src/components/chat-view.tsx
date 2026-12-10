@@ -1308,7 +1308,7 @@ function ToolDiagnostics({ call, result }: { call: ToolCall; result: ToolResult 
 function isLikelyEplContent(content: string, path = ""): boolean {
   const normalized = content.replace(/\r\n/g, "\n").trim();
   if (normalized.length < 10) return false;
-  if (/\.(epl|e\.txt)$/i.test(path) || /\.(form|class)\.e\.txt$/i.test(path)) {
+  if (documentLanguage(path) === "epl") {
     return true;
   }
   return /^\.版本|^\.支持库|^\.程序集|^\.子程序|^\.全局变量/m.test(normalized);

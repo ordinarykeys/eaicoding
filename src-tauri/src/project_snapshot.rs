@@ -698,8 +698,9 @@ fn restore_snapshot_checked(
     })
 }
 fn source_text(relative: &str, bytes: Option<&Vec<u8>>) -> Result<Option<String>, String> {
-    let lower = relative.to_ascii_lowercase();
-    if !(lower.ends_with(".e.txt") || lower.ends_with(".epl")) {
+    let lower = relative.replace('\\', "/").to_ascii_lowercase();
+    let source_txt = lower.ends_with(".txt") && lower.split('/').any(|part| part == "src");
+    if !(source_txt || lower.ends_with(".e.txt") || lower.ends_with(".epl")) {
         return Ok(None);
     }
     let Some(bytes) = bytes else {
@@ -1032,6 +1033,51 @@ mod tests {
     }
 
     #[test]
+    fn native_sources_keep_text_diffs_and_opaque_metadata_restores_byte_for_byte() {
+        let (root, snapshot) = fixture();
+        for dir in ["src", "project", "ecom/module/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let files = [
+            ("src/main.txt", b"old source".as_slice()),
+            ("ecom/module/src/code.txt", b"old module".as_slice()),
+            ("src/window.xml", b"<window />".as_slice()),
+            ("project/.native_source.bin", &[0, 255, 1]),
+            ("project/.native_symbol_map.json", b"{\"id\":1}".as_slice()),
+        ];
+        for (relative, bytes) in files {
+            fs::write(root.join(relative), bytes).unwrap();
+        }
+        make_snapshot(&root, &snapshot);
+        for (relative, _) in files {
+            fs::write(root.join(relative), b"changed").unwrap();
+        }
+        let diff = diff_snapshot(ProjectSnapshotIdentityRequest {
+            project_dir: path_string(&root),
+            snapshot_path: path_string(&snapshot),
+            workflow_id: "wf1".into(),
+        })
+        .unwrap();
+        for change in &diff.changes {
+            let source = change.relative_path.ends_with(".txt");
+            assert_eq!(change.before_text.is_some(), source);
+            assert_eq!(change.after_text.is_some(), source);
+        }
+        restore_snapshot(ProjectRestoreRequest {
+            project_dir: path_string(&root),
+            snapshot_path: path_string(&snapshot),
+            workflow_id: "wf1".into(),
+            expected_current_hashes: current_expected(&root),
+            allow_create_deleted: false,
+        })
+        .unwrap();
+        for (relative, bytes) in files {
+            assert_eq!(fs::read(root.join(relative)).unwrap(), bytes);
+        }
+        cleanup(&root);
+    }
+
+    #[test]
     fn source_diff_rejects_text_larger_than_eight_megabytes() {
         let large = vec![b'a'; MAX_SOURCE_TEXT_BYTES + 1];
         assert!(source_text("代码/main.e.txt", Some(&large)).is_err());
@@ -1040,7 +1086,10 @@ mod tests {
     #[test]
     fn queued_snapshot_cancellation_never_runs_the_worker() {
         tauri::async_runtime::block_on(async {
-            use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
             let guard = crate::local_files::FILE_WRITE_LOCK.lock().await;
             let request = format!("snapshot-queued-{}", rand::random::<u64>());
             let started = Arc::new(AtomicBool::new(false));
@@ -1049,12 +1098,22 @@ mod tests {
             let id = request.clone();
             let task = tokio::spawn(async move {
                 let _ = ready_tx.send(());
-                locked_snapshot_task(Some(id), move |_| { signal.store(true, Ordering::SeqCst); Ok(()) }).await
+                locked_snapshot_task(Some(id), move |_| {
+                    signal.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
             });
             ready_rx.await.unwrap();
             tokio::task::yield_now().await;
             crate::task_cancel::cancel_agent_task(request).unwrap();
-            assert!(tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap().unwrap().is_err());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
             drop(guard);
             tokio::task::yield_now().await;
             assert!(!started.load(Ordering::SeqCst));
@@ -1069,11 +1128,22 @@ mod tests {
         fs::write(&path, &original).unwrap();
         make_snapshot(&root, &snapshot);
         assert!(fs::metadata(&snapshot).unwrap().len() > 8_000_000);
-        let identity = ProjectSnapshotIdentityRequest { project_dir: path_string(&root), snapshot_path: path_string(&snapshot), workflow_id: "wf1".into() };
+        let identity = ProjectSnapshotIdentityRequest {
+            project_dir: path_string(&root),
+            snapshot_path: path_string(&snapshot),
+            workflow_id: "wf1".into(),
+        };
         let (_, manifest, _) = load_snapshot(&identity).unwrap();
         assert!(manifest.total_bytes > 8_000_000);
         fs::write(&path, [1, 2, 3]).unwrap();
-        restore_snapshot(ProjectRestoreRequest { project_dir: path_string(&root), snapshot_path: path_string(&snapshot), workflow_id: "wf1".into(), expected_current_hashes: current_expected(&root), allow_create_deleted: false }).unwrap();
+        restore_snapshot(ProjectRestoreRequest {
+            project_dir: path_string(&root),
+            snapshot_path: path_string(&snapshot),
+            workflow_id: "wf1".into(),
+            expected_current_hashes: current_expected(&root),
+            allow_create_deleted: false,
+        })
+        .unwrap();
         assert_eq!(fs::read(path).unwrap(), original);
         cleanup(&root);
     }

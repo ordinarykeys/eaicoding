@@ -481,6 +481,10 @@ function EasyLanguageEnvironmentCard({
           />
         </div>
 
+        <p className="text-xs text-muted-foreground">
+          导出与回编使用 e-packager：代码位于 src/*.txt，窗口位于 src/*.xml，工程元数据位于 project/_meta.json。旧文本工程可读取分析；构建前请从原 .e 文件重新导出。
+        </p>
+
         {scan && (
           <>
             <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
