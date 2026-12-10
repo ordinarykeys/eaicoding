@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tauri::AppHandle;
 
 static ENV_SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -76,101 +77,51 @@ pub struct EasyLanguageEnvProbe {
     pub support_library_files: usize,
     pub module_files: usize,
     pub warnings: Vec<String>,
+    /// Last merge from the user installation, so the prompt can state what the
+    /// bundled tree actually contains beyond the shipped archive.
+    pub sync_source: Option<String>,
+    pub sync_finished_at_ms: Option<u64>,
+    pub sync_copied_files: Option<usize>,
 }
 
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
-/// Resolve the installation root without trusting a stale setting: an existing configured
-/// path wins, then the registry install path, then the common install locations, and only
-/// then the configured value so the UI can report what the user actually typed.
-fn resolve_root(configured: Option<String>, registry: Option<PathBuf>) -> (PathBuf, &'static str) {
-    let configured = configured
+/// The bundled tree is the only environment the app compiles against; a user
+/// installation is merged into it by `env_sync`. `override_path` exists for
+/// diagnostics (tests, manual probing) and is never fed from settings.
+fn resolve_root(override_path: Option<String>, bundled: Option<PathBuf>) -> (PathBuf, &'static str) {
+    if let Some(path) = override_path
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    if let Some(path) = configured.as_ref() {
-        if path.is_dir() {
-            return (path.clone(), "configured");
-        }
-    }
-    if let Some(path) = registry.filter(|path| path.is_dir()) {
-        return (path, "registry");
-    }
-    for candidate in [
-        r"D:\e",
-        r"C:\e",
-        r"D:\Program Files\e",
-        r"C:\Program Files (x86)\e",
-        r"D:\Program Files (x86)\e",
-        r"C:\Program Files\e",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.join("e.exe").exists() || path.join("lib").exists() {
-            return (path, "probe");
-        }
-    }
-    (
-        configured.unwrap_or_else(|| PathBuf::from(r"D:\e")),
-        "missing",
-    )
-}
-
-/// 易语言 writes its install path to the 32-bit HKCU view; read it so an unset or stale
-/// setting still resolves to the real installation.
-#[cfg(windows)]
-pub(crate) async fn registry_install_root() -> Result<PathBuf, String> {
-    let mut command = tokio::process::Command::new("reg.exe");
-    command
-        .args(["query", r"HKCU\Software\FlySky\E\Install", "/v", "Path", "/reg:32"])
-        .kill_on_drop(true)
-        .creation_flags(0x08000000);
-    let output = tokio::time::timeout(Duration::from_secs(3), command.output())
-        .await
-        .map_err(|_| "读取易语言安装路径超时".to_string())?
-        .map_err(|error| format!("读取易语言安装路径失败：{error}"))?;
-    if !output.status.success() {
-        return Err("未找到易语言 32 位安装路径注册表项".into());
-    }
-    let text = String::from_utf8(output.stdout.clone())
-        .unwrap_or_else(|_| encoding_rs::GBK.decode(&output.stdout).0.into_owned());
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("Path") {
-            continue;
-        }
-        let Some(kind) = fields.next() else { continue };
-        if kind != "REG_SZ" && kind != "REG_EXPAND_SZ" {
-            continue;
-        }
-        let marker = line.find(kind).ok_or("易语言注册表路径格式无效")? + kind.len();
-        let value = line[marker..].trim();
-        if value.is_empty() {
-            return Err("易语言注册表路径为空".into());
-        }
-        return Ok(normalize_install_root(PathBuf::from(value)));
-    }
-    Err("易语言注册表路径缺少 Path 值".into())
-}
-
-/// The registry value is the `lib` directory on some installations (`...\e\lib\`),
-/// so strip that segment before it is used as an installation root.
-fn normalize_install_root(path: PathBuf) -> PathBuf {
-    if path
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("lib"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
     {
-        if let Some(parent) = path.parent() {
-            return parent.to_path_buf();
-        }
+        return (path, "override");
     }
-    path
+    if let Some(path) = bundled {
+        return (path, "bundled");
+    }
+    (PathBuf::new(), "missing")
 }
 
-#[cfg(not(windows))]
-pub(crate) async fn registry_install_root() -> Result<PathBuf, String> {
-    Err("注册表安装路径只支持 Windows".into())
+/// A missing bundle has no path to show; keep prompts and the settings card readable.
+fn root_label(root: &Path) -> String {
+    if root.as_os_str().is_empty() {
+        "（随包易语言环境未就绪）".to_string()
+    } else {
+        path_string(root)
+    }
+}
+
+/// Unpacking may take seconds on first run, so it never blocks the async runtime.
+async fn bundled_root(app: &AppHandle) -> Option<PathBuf> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::eagent_tools::ensure_bundled_eroot(&handle))
+        .await
+        .ok()
+        .flatten()
 }
 
 // Do not follow links/junctions: an installation may link back to its parent.
@@ -353,15 +304,17 @@ fn tool(root: &Path, name: &str, relative: &str) -> EasyLanguageToolInfo {
 
 #[tauri::command]
 pub async fn scan_easy_language_env(
+    app: tauri::AppHandle,
     root_path: Option<String>,
 ) -> Result<EasyLanguageEnvScan, String> {
     let permit = ENV_SCAN
         .try_acquire()
         .map_err(|_| "环境正在扫描，请等待当前扫描完成")?;
-    let registry = registry_install_root().await.ok();
-    let (root, root_source) = resolve_root(root_path, registry);
+    let environment = crate::env_sync::environment_guard().await;
+    let (root, root_source) = resolve_root(root_path, bundled_root(&app).await);
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
+        let _environment = environment;
         scan_environment(root, root_source)
     })
     .await
@@ -376,7 +329,7 @@ fn scan_environment(
 
     if !exists {
         return Ok(EasyLanguageEnvScan {
-            root: path_string(&root),
+            root: root_label(&root),
             root_source: root_source.to_string(),
             exists,
             is_compile_ready: false,
@@ -461,7 +414,7 @@ fn scan_environment(
     }
 
     Ok(EasyLanguageEnvScan {
-        root: path_string(&root),
+        root: root_label(&root),
         root_source: root_source.to_string(),
         exists,
         is_compile_ready,
@@ -498,6 +451,7 @@ fn scan_environment(
 
 /// Non-recursive environment probe used for prompt injection before every request.
 fn probe_environment(root: PathBuf, root_source: &str) -> EasyLanguageEnvProbe {
+    let sync = crate::env_sync::snapshot().filter(|report| report.state == "done");
     let exists = root.is_dir();
     let tools = vec![
         tool(&root, "e.exe", "e.exe"),
@@ -522,7 +476,7 @@ fn probe_environment(root: PathBuf, root_source: &str) -> EasyLanguageEnvProbe {
         && static_lib_dir.exists();
     let mut warnings = Vec::new();
     if !exists {
-        warnings.push(format!("未找到易语言安装目录：{}", path_string(&root)));
+        warnings.push(format!("未找到易语言安装目录：{}", root_label(&root)));
     } else {
         for (path, label) in [
             (&lib_dir, "lib 支持库目录"),
@@ -535,7 +489,7 @@ fn probe_environment(root: PathBuf, root_source: &str) -> EasyLanguageEnvProbe {
         }
     }
     EasyLanguageEnvProbe {
-        root: path_string(&root),
+        root: root_label(&root),
         root_source: root_source.to_string(),
         exists,
         is_compile_ready,
@@ -546,6 +500,9 @@ fn probe_environment(root: PathBuf, root_source: &str) -> EasyLanguageEnvProbe {
         ecom_dir: ecom_dir.exists().then(|| path_string(&ecom_dir)),
         static_lib_dir: static_lib_dir.exists().then(|| path_string(&static_lib_dir)),
         warnings,
+        sync_source: sync.as_ref().and_then(|report| report.source.clone()),
+        sync_finished_at_ms: sync.as_ref().map(|report| report.finished_at_ms),
+        sync_copied_files: sync.as_ref().map(|report| report.copied_files),
     }
 }
 
@@ -568,10 +525,11 @@ fn count_extension(directory: &Path, extension: &str) -> usize {
 
 #[tauri::command]
 pub async fn probe_easy_language_env(
+    app: tauri::AppHandle,
     root_path: Option<String>,
 ) -> Result<EasyLanguageEnvProbe, String> {
-    let registry = registry_install_root().await.ok();
-    let (root, root_source) = resolve_root(root_path, registry);
+    let _environment = crate::env_sync::environment_guard().await;
+    let (root, root_source) = resolve_root(root_path, bundled_root(&app).await);
     tauri::async_runtime::spawn_blocking(move || probe_environment(root, root_source))
         .await
         .map_err(|error| format!("环境探测失败：{error}"))
@@ -582,50 +540,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_library_path_is_normalized_to_the_install_root() {
-        assert_eq!(
-            normalize_install_root(PathBuf::from(r"D:\Program Files (x86)\e\lib\")),
-            PathBuf::from(r"D:\Program Files (x86)\e")
-        );
-        assert_eq!(
-            normalize_install_root(PathBuf::from(r"D:\e")),
-            PathBuf::from(r"D:\e")
-        );
-    }
-
-    #[test]
-    fn configured_root_wins_then_registry_then_common_paths() {
-        let configured = std::env::temp_dir().join(format!(
-            "eaicoding-root-configured-{}",
+    fn bundled_root_wins_unless_a_diagnostic_override_is_explicit() {
+        let bundled = std::env::temp_dir().join(format!(
+            "eaicoding-root-bundled-{}",
             rand::random::<u64>()
         ));
-        let registry = std::env::temp_dir().join(format!(
-            "eaicoding-root-registry-{}",
+        let local = std::env::temp_dir().join(format!(
+            "eaicoding-root-local-{}",
             rand::random::<u64>()
         ));
-        fs::create_dir_all(&configured).unwrap();
-        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&local).unwrap();
 
+        let (root, source) = resolve_root(None, Some(bundled.clone()));
+        assert_eq!(source, "bundled");
+        assert_eq!(root, bundled);
+
+        // An explicit path is a diagnostic override (fixtures, manual probes); the
+        // frontend never passes the settings value here, so the bundled tree stays
+        // the only environment real requests compile against.
         let (root, source) = resolve_root(
-            Some(configured.to_string_lossy().into_owned()),
-            Some(registry.clone()),
+            Some(local.to_string_lossy().into_owned()),
+            Some(bundled.clone()),
         );
-        assert_eq!(source, "configured");
-        assert_eq!(root, configured);
+        assert_eq!(source, "override");
+        assert_eq!(root, local);
 
-        let missing = r"D:\definitely-missing-e-language-root";
-        let (root, source) = resolve_root(Some(missing.into()), Some(registry.clone()));
-        assert_eq!(source, "registry");
-        assert_eq!(root, registry);
+        // Diagnostics may still point the scan at a fixture directory.
+        let (root, source) = resolve_root(
+            Some(local.to_string_lossy().into_owned()),
+            None,
+        );
+        assert_eq!(source, "override");
+        assert_eq!(root, local);
 
-        let (root, source) = resolve_root(Some(missing.into()), None);
-        assert!(matches!(source, "probe" | "missing"), "{source}");
-        if source == "missing" {
-            assert_eq!(root, PathBuf::from(missing));
-        }
+        let (root, source) = resolve_root(None, None);
+        assert_eq!(source, "missing");
+        assert!(root.as_os_str().is_empty());
 
-        fs::remove_dir_all(configured).unwrap();
-        fs::remove_dir_all(registry).unwrap();
+        fs::remove_dir_all(bundled).unwrap();
+        fs::remove_dir_all(local).unwrap();
     }
 
     #[test]

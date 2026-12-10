@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::io;
@@ -13,6 +14,7 @@ use zip::ZipArchive;
 // Cache the first fully-successful detection; incomplete results are not
 // cached so a user can install missing tools and retry without restarting.
 static DETECTED_TOOLS: Mutex<Option<EAgentTools>> = Mutex::new(None);
+static EROOT_GATE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCheck {
@@ -120,7 +122,7 @@ fn resource_tools_root(app: &AppHandle) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
-fn app_tools_root(app: &AppHandle) -> Option<PathBuf> {
+pub(crate) fn app_tools_root(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .app_local_data_dir()
         .ok()
@@ -137,6 +139,14 @@ fn local_resource_tools_root(root: &Path) -> Option<PathBuf> {
 }
 
 fn cached_tools_present(tools: &EAgentTools) -> bool {
+    if tools
+        .e_root
+        .path
+        .as_ref()
+        .is_some_and(|root| incomplete_marker(Path::new(root)).exists())
+    {
+        return false;
+    }
     [
         &tools.ebuild_exe,
         &tools.e2txt_exe,
@@ -175,7 +185,7 @@ fn dev_resource_path(_relative: &str) -> Option<PathBuf> {
     None
 }
 
-fn bundled_or_local_resource(app: &AppHandle, relative: &str) -> Option<PathBuf> {
+pub(crate) fn bundled_or_local_resource(app: &AppHandle, relative: &str) -> Option<PathBuf> {
     resource_tools_root(app)
         .map(|root| root.join(relative))
         .filter(|path| path.exists())
@@ -219,18 +229,242 @@ fn unzip_eroot(zip_path: &Path, target_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_bundled_eroot(app: &AppHandle) -> Option<PathBuf> {
-    let installed_root = app_tools_root(app)?.join("eroot");
-    let installed_exe = installed_root.join("e.exe");
-    if installed_exe.exists() {
-        return Some(installed_root);
-    }
+/// Fingerprint of the shipped archive, so an app upgrade that ships a new
+/// `e.zip` re-extracts instead of keeping a stale tree forever.
+#[derive(Debug, Serialize, Deserialize)]
+struct BundleFingerprint {
+    zip: String,
+    size: u64,
+    modified_ms: u64,
+}
 
-    let zip_path = bundled_or_local_resource(app, r"eroot\e.zip")?;
-    match unzip_eroot(&zip_path, &installed_root) {
-        Ok(()) if installed_exe.exists() => Some(installed_root),
-        _ => None,
+const FINGERPRINT_FILE: &str = "bundle.json";
+pub(crate) const EXUI_VERSION_DIR: &str = ".eaicoding/exui-20240921";
+pub(crate) const EXUI_LIBRARY_KEY: &str = "EAiCoding_ExuiKrnln_20240921";
+pub(crate) const EXUI_SHA256: &str =
+    "c9738e78b5b9f52ec7bef0bc5a03b4f5c3face0715a4701a92688c42dacb31da";
+pub(crate) const EXUI_CORE_SHA256: &str =
+    "8d859e24940ff709f5e46d60072103705148860fbc3a97b1bf42799e34006680";
+const EXUI_STATIC_ADAPTER_SHA256: &str =
+    "e8c585fd38dc48188c5c732e631f7b212408f8cfa0ba97a896d4f2cd61365e66";
+
+fn exui_runtime_valid(e_root: &Path) -> bool {
+    [
+        ("lib", "ExuiKrnln.fne", EXUI_SHA256),
+        ("lib", "ExuiKrnln/ExuiKrnln_Win32.lib", EXUI_CORE_SHA256),
+        (
+            "static_lib",
+            "ExuiKrnln_static.lib",
+            "7ab0d67b961740a88440878d184d84ed9354f34a99592c9bf8143bf0c51e47e5",
+        ),
+    ]
+    .iter()
+    .all(|(directory, file, expected)| {
+        fs::read(e_root.join(directory).join(EXUI_VERSION_DIR).join(file))
+            .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == *expected)
+    }) && [
+        (format!("lib/{EXUI_LIBRARY_KEY}.fne"), EXUI_SHA256),
+        (
+            format!("static_lib/{EXUI_LIBRARY_KEY}_static.lib"),
+            EXUI_STATIC_ADAPTER_SHA256,
+        ),
+        ("ExuiKrnln_Win32_20240921.lib".into(), EXUI_CORE_SHA256),
+    ]
+    .iter()
+    .all(|(file, expected)| {
+        fs::read(e_root.join(file))
+            .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == *expected)
+    })
+}
+
+fn exui_destination(relative: &Path) -> Option<PathBuf> {
+    let name = relative.to_string_lossy().replace('\\', "/");
+    let lower = name.to_ascii_lowercase();
+    if lower == "lib/exuikrnln.fne" || lower.starts_with("lib/exuikrnln/") {
+        Some(
+            Path::new("lib")
+                .join(EXUI_VERSION_DIR)
+                .join(relative.strip_prefix("lib").ok()?),
+        )
+    } else if lower == "static_lib/exuikrnln_static.lib" {
+        Some(
+            Path::new("static_lib")
+                .join(EXUI_VERSION_DIR)
+                .join("ExuiKrnln_static.lib"),
+        )
+    } else {
+        None
     }
+}
+
+// A separate version keeps the GUI serializer compatible while local libraries can upgrade.
+pub(crate) fn ensure_exui_runtime(app: &AppHandle, e_root: &Path) -> Result<PathBuf, String> {
+    let _gate = EROOT_GATE.lock().map_err(|error| error.to_string())?;
+    let zip = bundled_or_local_resource(app, "eroot/e.zip")
+        .ok_or("内置易语言压缩包缺失，无法恢复 EXUI++ 配套版本")?;
+    prepare_exui_runtime(&zip, e_root)
+}
+
+pub(crate) fn prepare_exui_runtime(zip: &Path, e_root: &Path) -> Result<PathBuf, String> {
+    let version_root = e_root.join("lib").join(EXUI_VERSION_DIR);
+    let fne = e_root.join("lib").join(format!("{EXUI_LIBRARY_KEY}.fne"));
+    let adapter = zip
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("内置工具目录无效")?
+        .join("support-library/exui-20240921_static.lib");
+    let ready = version_root.join("complete");
+    if ready.is_file() && exui_runtime_valid(e_root) {
+        return Ok(fne);
+    }
+    let file =
+        fs::File::open(zip).map_err(|error| format!("打开 EXUI++ 配套压缩包失败：{error}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&version_root).map_err(|error| error.to_string())?;
+    if ready.exists() {
+        fs::remove_file(&ready).map_err(|error| error.to_string())?;
+    }
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some(destination) = exui_destination(&relative).map(|path| e_root.join(path)) else {
+            continue;
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut output = fs::File::create(&destination).map_err(|error| {
+            format!(
+                "恢复 EXUI++ 配套文件失败 {}：{error}",
+                destination.display()
+            )
+        })?;
+        io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+    }
+    for (source, destination) in [
+        (version_root.join("ExuiKrnln.fne"), fne.clone()),
+        (
+            adapter,
+            e_root
+                .join("static_lib")
+                .join(format!("{EXUI_LIBRARY_KEY}_static.lib")),
+        ),
+        (
+            version_root.join("ExuiKrnln/ExuiKrnln_Win32.lib"),
+            e_root.join("ExuiKrnln_Win32_20240921.lib"),
+        ),
+    ] {
+        if fs::read(&source).ok() == fs::read(&destination).ok() && destination.is_file() {
+            continue;
+        }
+        if destination.exists() {
+            fs::remove_file(&destination).map_err(|error| error.to_string())?;
+        }
+        // Keep runtime recovery independent from the packaged adapter file.
+        fs::copy(&source, &destination).map_err(|error| error.to_string())?;
+    }
+    if !exui_runtime_valid(e_root) {
+        return Err("内置压缩包的 EXUI++ 与生成器配套版本不符".into());
+    }
+    fs::write(ready, b"20240921").map_err(|error| error.to_string())?;
+    Ok(fne)
+}
+
+// The marker must survive a partially failed removal of the unpacked tree.
+fn incomplete_marker(root: &Path) -> PathBuf {
+    root.with_extension("unpacking")
+}
+
+fn modified_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_fingerprint(root: &Path) -> Option<BundleFingerprint> {
+    let text = fs::read(root.join(FINGERPRINT_FILE)).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+fn write_fingerprint(root: &Path, zip: &Path) -> io::Result<()> {
+    let record = BundleFingerprint {
+        zip: zip.to_string_lossy().into_owned(),
+        size: fs::metadata(zip).map(|meta| meta.len()).unwrap_or(0),
+        modified_ms: modified_ms(zip),
+    };
+    let text = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
+    fs::write(root.join(FINGERPRINT_FILE), text)
+}
+
+/// Keep an existing tree until the shipped archive changes. Adopt legacy trees
+/// without a fingerprint, but never adopt an unfinished extraction or reset.
+pub(crate) fn ensure_bundled_eroot(app: &AppHandle) -> Option<PathBuf> {
+    let _gate = EROOT_GATE.lock().ok()?;
+    let installed_root = app_tools_root(app)?.join("eroot");
+    let Some(zip) = bundled_or_local_resource(app, "eroot/e.zip") else {
+        return (installed_root.join("e.exe").is_file()
+            && !incomplete_marker(&installed_root).exists())
+        .then_some(installed_root);
+    };
+    prepare_eroot(&zip, &installed_root)
+}
+
+fn prepare_eroot(zip: &Path, installed_root: &Path) -> Option<PathBuf> {
+    let installed_exe = installed_root.join("e.exe");
+    if installed_exe.is_file() && !incomplete_marker(&installed_root).exists() {
+        match read_fingerprint(installed_root) {
+            Some(record) => {
+                if record.size == fs::metadata(zip).map(|meta| meta.len()).unwrap_or(0)
+                    && record.modified_ms == modified_ms(zip)
+                {
+                    return Some(installed_root.to_path_buf());
+                }
+            }
+            None => {
+                write_fingerprint(installed_root, zip).ok()?;
+                return Some(installed_root.to_path_buf());
+            }
+        }
+    }
+    if let Ok(mut cache) = DETECTED_TOOLS.lock() {
+        *cache = None;
+    }
+    fs::create_dir_all(installed_root).ok()?;
+    fs::write(incomplete_marker(&installed_root), b"extracting").ok()?;
+    // Overlay shipped files so an upgrade retains user-only libraries.
+    unzip_eroot(zip, installed_root).ok()?;
+    if !installed_exe.is_file() {
+        return None;
+    }
+    write_fingerprint(installed_root, zip).ok()?;
+    fs::remove_file(incomplete_marker(&installed_root)).ok()?;
+    Some(installed_root.to_path_buf())
+}
+
+pub(crate) fn clear_bundled_eroot(app: &AppHandle) -> Result<(), String> {
+    let _gate = EROOT_GATE.lock().map_err(|error| error.to_string())?;
+    let root = app_tools_root(app)
+        .ok_or("无法获取易语言环境数据目录")?
+        .join("eroot");
+    if let Ok(mut cache) = DETECTED_TOOLS.lock() {
+        *cache = None;
+    }
+    if !root.exists() {
+        return Ok(());
+    }
+    fs::write(incomplete_marker(&root), b"resetting")
+        .map_err(|error| format!("标记随包环境重置失败：{error}"))?;
+    fs::remove_dir_all(&root)
+        .map_err(|error| format!("重置随包环境失败 {}：{error}", root.display()))
 }
 
 #[tauri::command]
@@ -318,6 +552,101 @@ fn detect_eagent_tools_uncached(app: &AppHandle) -> EAgentTools {
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+
+    #[test]
+    fn protected_exui_restores_all_required_files_and_preserves_local_version() {
+        let root = std::env::temp_dir().join(format!(
+            "eaicoding-exui-version-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("lib/ExuiKrnln.fne"), b"local-2025").unwrap();
+        let zip = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/eagent-tools/eroot/e.zip");
+        let fne = prepare_exui_runtime(&zip, &root).unwrap();
+        assert!(exui_runtime_valid(&root));
+        assert_eq!(
+            fs::read(root.join("lib/ExuiKrnln.fne")).unwrap(),
+            b"local-2025"
+        );
+        fs::write(&fne, b"incomplete").unwrap();
+        prepare_exui_runtime(&zip, &root).unwrap();
+        assert!(exui_runtime_valid(&root));
+        let adapter = root.join("static_lib").join(format!("{EXUI_LIBRARY_KEY}_static.lib"));
+        fs::write(adapter, b"damaged-runtime-adapter").unwrap();
+        prepare_exui_runtime(&zip, &root).unwrap();
+        assert!(exui_runtime_valid(&root));
+        let source = root.join("program.e");
+        let output = root.join("program.exe");
+        fs::write(&source, b".eaicoding\\exui-20240921\\ExuiKrnln").unwrap();
+        crate::support_library::stage_exui_core(&source, &root, &output).unwrap();
+        let core = output.with_file_name("ExuiKrnln_Win32_20240921.lib");
+        fs::write(&core, b"user-file").unwrap();
+        assert!(crate::support_library::stage_exui_core(&source, &root, &output).is_err());
+        assert_eq!(fs::read(core).unwrap(), b"user-file");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_archive(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, contents) in entries {
+            archive
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(contents).unwrap();
+        }
+        archive.finish().unwrap();
+    }
+
+    #[test]
+    fn failed_extraction_is_retried_instead_of_adopting_a_partial_tree() {
+        let root =
+            std::env::temp_dir().join(format!("eaicoding-unzip-{:016x}", rand::random::<u64>()));
+        let target = root.join("eroot");
+        fs::create_dir_all(&target).unwrap();
+        let archive = root.join("e.zip");
+        write_archive(
+            &archive,
+            &[("e.exe", b"compiler"), ("lib/core.fne", b"core")],
+        );
+        fs::write(target.join("lib"), b"blocks extraction").unwrap();
+        assert!(prepare_eroot(&archive, &target).is_none());
+        assert!(target.join("e.exe").is_file());
+        assert!(incomplete_marker(&target).is_file());
+        assert!(!target.join(FINGERPRINT_FILE).exists());
+        fs::remove_file(target.join("lib")).unwrap();
+        assert_eq!(prepare_eroot(&archive, &target), Some(target.clone()));
+        assert_eq!(fs::read(target.join("lib/core.fne")).unwrap(), b"core");
+        assert!(!incomplete_marker(&target).exists());
+        assert!(read_fingerprint(&target).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_upgrade_refreshes_shipped_files_and_keeps_added_libraries() {
+        let root =
+            std::env::temp_dir().join(format!("eaicoding-upgrade-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("eroot");
+        let archive = root.join("e.zip");
+        write_archive(&archive, &[("e.exe", b"old")]);
+        assert!(prepare_eroot(&archive, &target).is_some());
+        fs::create_dir_all(target.join("lib")).unwrap();
+        fs::write(target.join("lib/user-only.fne"), b"user library").unwrap();
+        write_archive(
+            &archive,
+            &[("e.exe", b"new compiler"), ("lib/core.fne", b"core")],
+        );
+        assert!(prepare_eroot(&archive, &target).is_some());
+        assert_eq!(fs::read(target.join("e.exe")).unwrap(), b"new compiler");
+        assert_eq!(fs::read(target.join("lib/core.fne")).unwrap(), b"core");
+        assert_eq!(
+            fs::read(target.join("lib/user-only.fne")).unwrap(),
+            b"user library"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn current_checkout_resources_and_nonempty_tools_are_detected() {
         let root =

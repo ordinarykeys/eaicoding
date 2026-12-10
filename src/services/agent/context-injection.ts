@@ -37,8 +37,6 @@ interface InstructionSource {
 
 export interface AgentContextInput {
   workspaceRoot?: string;
-  /** Configured 易语言 install root; an empty value falls back to registry discovery. */
-  easyLanguageRoot?: string;
   generateDir?: string;
   compileDir?: string;
   /** Greetings and thanks skip context injection to stay a single cheap turn. */
@@ -133,10 +131,9 @@ export function renderWorkspaceInstructions(
 }
 
 const ROOT_SOURCE_LABELS: Record<string, string> = {
-  configured: "设置",
-  registry: "注册表",
-  probe: "常见路径自动探测",
-  missing: "未找到",
+  bundled: "随包环境",
+  override: "诊断覆盖",
+  missing: "未就绪",
 };
 
 export function renderEasyLanguageEnvironment(
@@ -148,7 +145,7 @@ export function renderEasyLanguageEnvironment(
     `安装目录：${probe.root}（来源：${ROOT_SOURCE_LABELS[probe.root_source] ?? probe.root_source}）`,
   ];
   if (!probe.exists) {
-    lines.push("状态：未检测到易语言安装目录。编译、支持库与模块相关操作前先调用 scan_easy_language_env 确认，或请用户在本应用设置里填写安装目录。");
+    lines.push("状态：随包易语言环境尚未就绪（e.zip 缺失或解压失败）。编译、支持库与模块相关操作前先调用 scan_easy_language_env 确认，并如实说明环境缺失。");
   } else {
     const missing = probe.tools.filter(tool => !tool.exists).map(tool => tool.name);
     lines.push(`编译链：${probe.is_compile_ready ? "可用" : "不完整"}${missing.length ? `（缺失：${missing.join("、")}）` : ""}`);
@@ -156,6 +153,9 @@ export function renderEasyLanguageEnvironment(
     if (probe.warnings.length > 0) lines.push(`警告：${probe.warnings.join("；")}`);
     lines.push("需要完整清单、具体 .fne 绝对路径或例程统计时调用 scan_easy_language_env（默认使用上面的安装目录）。");
   }
+  lines.push(probe.sync_source
+    ? `本地目录：${probe.sync_source}（已合并到随包环境${probe.sync_finished_at_ms ? `，最近同步 ${new Date(probe.sync_finished_at_ms).toISOString().slice(0, 16).replace("T", " ")}` : ""}）`
+    : "本地目录：未设置，当前只有随包环境自带的支持库与模块");
   lines.push(`源码生成目录：${directories.generateDir?.trim() || "默认（应用数据目录下的 ecode / auto-runs）"}`);
   lines.push(`编译输出目录：${directories.compileDir?.trim() || "默认（.e 文件同目录）"}`);
   return lines.join("\n");
@@ -190,7 +190,7 @@ export async function buildAgentContextMessage(input: AgentContextInput): Promis
   if (input.socialTurn) return null;
   const [instructions, probe] = await Promise.all([
     input.workspaceRoot ? collectWorkspaceInstructions(input.workspaceRoot) : Promise.resolve(null),
-    probeEasyLanguageEnv(input.easyLanguageRoot).catch(() => null),
+    probeEasyLanguageEnv().catch(() => null),
   ]);
   const sections = [
     probe ? renderEasyLanguageEnvironment(probe, { generateDir: input.generateDir, compileDir: input.compileDir }) : "",

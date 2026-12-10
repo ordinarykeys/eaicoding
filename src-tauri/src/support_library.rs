@@ -178,50 +178,274 @@ fn relative_library_key(library_dir: &Path, fne_path: &Path) -> Result<String, S
     Ok(parts.join("\\"))
 }
 
-#[cfg(windows)]
-async fn registered_easy_language_library_dir() -> Result<PathBuf, String> {
-    let path = crate::easy_language_sdk::registry_install_root().await?;
-    let library_dir = if path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("lib")) { path } else { path.join("lib") };
-    fs::canonicalize(&library_dir).map_err(|e| format!("易语言库目录不可访问：{}：{e}", library_dir.display()))
+fn same_guid(a: &Value, b: &Value) -> bool {
+    let normalize = |value: &Value| {
+        value
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !matches!(c, '{' | '}' | '-'))
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    normalize(a) == normalize(b)
 }
 
-#[cfg(not(windows))]
-async fn registered_easy_language_library_dir() -> Result<PathBuf, String> {
-    Err("EXUI 库自动绑定目前只支持 Windows 易语言安装环境".into())
+fn uses_protected_exui(source: &Path) -> Result<bool, String> {
+    let bytes = fs::read(source).map_err(|error| error.to_string())?;
+    let key = format!(
+        "{}\\ExuiKrnln",
+        crate::eagent_tools::EXUI_VERSION_DIR.replace('/', "\\")
+    );
+    Ok([key.as_str(), crate::eagent_tools::EXUI_LIBRARY_KEY]
+        .iter()
+        .any(|key| {
+            bytes
+                .windows(key.len())
+                .any(|bytes| bytes.eq_ignore_ascii_case(key.as_bytes()))
+        }))
 }
 
-pub async fn prepare_exui_binding(project_root: &Path, e_root: &Path) -> Result<ExuiLibraryBinding, String> {
-    if !project_root.is_dir() { return Err(format!("文本工程目录不存在：{}", project_root.display())); }
-    let fne_path = fs::canonicalize(e_root.join("lib/ExuiKrnln.fne")).map_err(|e| format!("内置 EXUI++ FNE 缺失：{e}"))?;
+pub(crate) fn prepare_efile_libraries(
+    app: &AppHandle,
+    source: &Path,
+    e_root: &Path,
+) -> Result<(), String> {
+    if uses_protected_exui(source)? {
+        crate::eagent_tools::ensure_exui_runtime(app, e_root)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_exui_core(source: &Path, e_root: &Path, output: &Path) -> Result<(), String> {
+    if !uses_protected_exui(source)? {
+        return Ok(());
+    }
+    let core = e_root
+        .join("lib")
+        .join(crate::eagent_tools::EXUI_VERSION_DIR)
+        .join("ExuiKrnln/ExuiKrnln_Win32.lib");
+    let bytes = fs::read(core).map_err(|error| format!("读取 EXUI++ 配套核心失败：{error}"))?;
+    if format!("{:x}", Sha256::digest(&bytes)) != crate::eagent_tools::EXUI_CORE_SHA256 {
+        return Err("EXUI++ 配套核心身份不符".into());
+    }
+    let target = output.with_file_name("ExuiKrnln_Win32_20240921.lib");
+    if target.exists() {
+        let existing = fs::read(&target).map_err(|error| error.to_string())?;
+        if existing != bytes {
+            return Err(format!(
+                "输出目录已有内容不同的 EXUI++ 配套核心：{}",
+                target.display()
+            ));
+        }
+    } else {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = file.write_all(&bytes) {
+            drop(file);
+            let _ = fs::remove_file(&target);
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn read_project_libraries(project: &Path) -> Result<Value, String> {
+    let bytes = fs::read(project.join("配置/支持库.config.json"))
+        .map_err(|error| format!("读取项目支持库声明失败：{error}"))?;
+    serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn prepare_project_libraries(
+    app: &AppHandle,
+    project: &Path,
+    e_root: &Path,
+) -> Result<(), String> {
+    let mut libraries = read_project_libraries(project)?;
+    let entries = libraries.as_array_mut().ok_or("支持库配置必须是数组")?;
+    if entries.iter().any(|entry| {
+        same_guid(&entry["Guid"], &json!("5014D8FA6DCA40b68FA626D8186666EB"))
+            && entry["Version"]["Major"] == 2024
+            && entry["Version"]["Minor"] == 9
+    }) {
+        let fne = crate::eagent_tools::ensure_exui_runtime(app, e_root)?;
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| same_guid(&entry["Guid"], &json!("5014D8FA6DCA40b68FA626D8186666EB")))
+        {
+            entry["Key"] = json!(relative_library_key(&e_root.join("lib"), &fne)?);
+        }
+    }
+    normalize_library_keys(entries, e_root)?;
+    fs::write(
+        project.join("配置/支持库.config.json"),
+        serde_json::to_vec_pretty(&libraries).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn normalize_library_keys(entries: &mut [Value], e_root: &Path) -> Result<(), String> {
+    let library_dir = fs::canonicalize(e_root.join("lib")).map_err(|error| error.to_string())?;
+    for entry in entries {
+        let key = entry["Key"].as_str().ok_or("支持库条目缺少 Key")?;
+        let path = PathBuf::from(key);
+        if path.is_absolute() {
+            let file = if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fne"))
+            {
+                path
+            } else {
+                path.with_extension("fne")
+            };
+            let file = fs::canonicalize(&file)
+                .map_err(|error| format!("支持库引用不可访问 {}：{error}", file.display()))?;
+            entry["Key"] = json!(relative_library_key(&library_dir, &file)?);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("fne"))
+        {
+            entry["Key"] = json!(path.with_extension("").to_string_lossy());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_project_library_refs(
+    app: &AppHandle,
+    project: &Path,
+    paths: &[String],
+) -> Result<(), String> {
+    let fnes = paths
+        .iter()
+        .map(Path::new)
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fne"))
+        })
+        .collect::<Vec<_>>();
+    if fnes.is_empty() {
+        return Ok(());
+    }
+    let helper = helper_path(app)?;
+    let mut libraries = read_project_libraries(project)?;
+    let entries = libraries.as_array_mut().ok_or("支持库配置必须是数组")?;
+    for fne in fnes {
+        let metadata = inspect_with_helper(
+            &helper,
+            fne,
+            &project.join(".eagent/fne-metadata"),
+            None,
+            Some(1),
+        )
+        .await?;
+        let reference = json!({"Key":metadata.fne_path,"Guid":metadata.metadata["guid"],"Name":metadata.metadata["name"],"CmdCount":metadata.counts["commands"],"MaxRefConstPos":0,"MaxRefObjectPos":0,"Version":{"Major":metadata.metadata["version"]["major"],"Minor":metadata.metadata["version"]["minor"]}});
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|entry| same_guid(&entry["Guid"], &reference["Guid"]))
+        {
+            if existing["Version"] != reference["Version"] {
+                return Err(format!(
+                    "同一工程引用了不同版本的支持库：{}",
+                    reference["Name"]
+                ));
+            }
+            *existing = reference;
+        } else {
+            entries.push(reference);
+        }
+    }
+    fs::write(
+        project.join("配置/支持库.config.json"),
+        serde_json::to_vec_pretty(&libraries).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Bind the serializer to its protected FNE and matching runtime files.
+pub async fn prepare_exui_binding(
+    project_root: &Path,
+    e_root: &Path,
+) -> Result<ExuiLibraryBinding, String> {
+    if !project_root.is_dir() {
+        return Err(format!("文本工程目录不存在：{}", project_root.display()));
+    }
+    let fne_path = fs::canonicalize(
+        e_root
+            .join("lib")
+            .join(format!("{}.fne", crate::eagent_tools::EXUI_LIBRARY_KEY)),
+    )
+    .map_err(|e| format!("内置 EXUI++ 配套版本缺失：{e}"))?;
     let bytes = fs::read(&fne_path).map_err(|e| format!("读取内置 EXUI++ FNE 失败：{e}"))?;
     let file_sha256 = format!("{:x}", Sha256::digest(&bytes));
-    const BUNDLED_SHA256: &str = "c9738e78b5b9f52ec7bef0bc5a03b4f5c3face0715a4701a92688c42dacb31da";
-    if file_sha256 != BUNDLED_SHA256 { return Err(format!("内置 EXUI++ FNE 哈希与已验证版本不符：{file_sha256}")); }
-    let library_dir = registered_easy_language_library_dir().await?;
+    if file_sha256 != crate::eagent_tools::EXUI_SHA256 {
+        return Err(format!(
+            "内置 EXUI++ FNE 哈希与已验证版本不符：{file_sha256}"
+        ));
+    }
+    let library_dir = fs::canonicalize(e_root.join("lib"))
+        .map_err(|e| format!("内置易语言库目录不可访问：{e}"))?;
     let key = relative_library_key(&library_dir, &fne_path)?;
     let config_path = project_root.join("配置/支持库.config.json");
-    let config_bytes = fs::read(&config_path).map_err(|e| format!("读取支持库配置失败：{}：{e}", config_path.display()))?;
-    let config_bytes = config_bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&config_bytes);
-    let mut libraries: Value = serde_json::from_slice(config_bytes).map_err(|e| format!("解析支持库配置失败：{e}"))?;
+    let config_bytes = fs::read(&config_path)
+        .map_err(|e| format!("读取支持库配置失败：{}：{e}", config_path.display()))?;
+    let config_bytes = config_bytes
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(&config_bytes);
+    let mut libraries: Value =
+        serde_json::from_slice(config_bytes).map_err(|e| format!("解析支持库配置失败：{e}"))?;
     let entries = libraries.as_array_mut().ok_or("支持库配置必须是数组")?;
-    let matches: Vec<usize> = entries.iter().enumerate().filter_map(|(i, entry)| {
-        (entry["Guid"].as_str().is_some_and(|guid| guid.trim_matches(['{', '}']).eq_ignore_ascii_case("5014D8FA6DCA40b68FA626D8186666EB"))).then_some(i)
-    }).collect();
-    if matches.len() != 1 { return Err(format!("支持库配置中应有且仅有一条已验证 EXUI++ GUID，实际 {} 条", matches.len())); }
+    let matches: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            (entry["Guid"].as_str().is_some_and(|guid| {
+                guid.trim_matches(['{', '}'])
+                    .eq_ignore_ascii_case("5014D8FA6DCA40b68FA626D8186666EB")
+            }))
+            .then_some(i)
+        })
+        .collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "支持库配置中应有且仅有一条已验证 EXUI++ GUID，实际 {} 条",
+            matches.len()
+        ));
+    }
     let entry = &mut entries[matches[0]];
     entry["Key"] = json!(key);
     entry["CmdCount"] = json!(1024);
     entry["Name"] = json!("EXUI++界面库20240921");
     entry["Version"] = json!({"Major":2024,"Minor":9});
-    fs::write(&config_path, serde_json::to_vec_pretty(&libraries).map_err(|e| e.to_string())?).map_err(|e| format!("写入 EXUI 支持库路径失败：{e}"))?;
-    Ok(ExuiLibraryBinding { fne_path: fne_path.to_string_lossy().into_owned(), file_sha256, guid: "5014D8FA6DCA40b68FA626D8186666EB".into(), name: "EXUI++界面库20240921".into(), version: json!({"major":2024,"minor":9,"build":21}), key })
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&libraries).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("写入 EXUI 支持库路径失败：{e}"))?;
+    Ok(ExuiLibraryBinding {
+        fne_path: fne_path.to_string_lossy().into_owned(),
+        file_sha256,
+        guid: "5014D8FA6DCA40b68FA626D8186666EB".into(),
+        name: "EXUI++界面库20240921".into(),
+        version: json!({"major":2024,"minor":9,"build":21}),
+        key,
+    })
 }
 
 #[tauri::command]
 pub async fn inspect_support_library(app: AppHandle, fne_path: String, query: Option<String>, max_items: Option<usize>, easy_language_root: Option<String>, request_id: Option<String>) -> Result<SupportLibraryInspection,String> {
     crate::task_cancel::cancellable(request_id,async {
         let fne=PathBuf::from(&fne_path);
-        let fne=if fne.is_absolute() {fne} else if let Some(root)=easy_language_root {PathBuf::from(root).join("lib").join(fne)} else {fne};
+        let fne=if fne.is_absolute() {fne} else {
+            let root=easy_language_root.filter(|root| !root.trim().is_empty()).map(PathBuf::from)
+                .or_else(|| crate::eagent_tools::ensure_bundled_eroot(&app));
+            match root { Some(root)=>root.join("lib").join(fne), None=>fne }
+        };
         let helper=helper_path(&app)?;
         let work=app.path().app_local_data_dir().map_err(|e|e.to_string())?.join("support-library");
         inspect_with_helper(&helper,&fne,&work,query,max_items).await
@@ -231,6 +455,22 @@ pub async fn inspect_support_library(app: AppHandle, fne_path: String, query: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absolute_fne_references_become_converter_library_keys() {
+        let root = std::env::temp_dir().join(format!("eaicoding-fne-key-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(root.join("lib")).unwrap(); let file = root.join("lib/exui.fne"); fs::write(&file, b"fne").unwrap();
+        let mut entries = vec![json!({"Key":file}), json!({"Key":file.with_extension("")}), json!({"Key":"exui.fne"})];
+        normalize_library_keys(&mut entries, &root).unwrap();
+        for entry in entries { assert_eq!(entry["Key"], "exui"); }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "EXUI runtime sidecar fixture; run through scripts/test-exui-toolchain.mjs"]
+    fn exui_runtime_artifact() {
+        let source = PathBuf::from(std::env::var("EAICODING_EXUI_SOURCE").unwrap());
+        let root = PathBuf::from(std::env::var("EAICODING_EXUI_SMOKE_E_ROOT").unwrap());
+        stage_exui_core(&source, &root, &source.with_extension("exe")).unwrap();
+    }
     #[test]
     fn query_filters_before_output_budget_and_keeps_identity() {
         let mut raw=json!({"guid":"actual","version":{"major":2024},"counts":{"commands":100,"dataTypes":0},"commands":(0..100).map(|i|json!({"name":format!("command{i}")})).collect::<Vec<_>>(),"dataTypes":[]});

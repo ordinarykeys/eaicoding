@@ -36,8 +36,12 @@ import { useTranslation } from "react-i18next";
 import {
   scanEasyLanguageEnv,
   probeEasyLanguageEnv,
+  syncEasyLanguageEnv,
+  easyLanguageSyncStatus,
+  resetBundledEroot,
   type EasyLanguageEnvScan,
   type EasyLanguageEnvProbe,
+  type EnvSyncReport,
 } from "@/services/easy-language-env";
 const AgentCheckpointPanel = lazy(() => import("./agent-checkpoint-panel"));
 import { DefaultPermissionRow } from "@/components/permission-select";
@@ -201,10 +205,9 @@ function CodingPreferences() {
 // ---------------------------------------------------------------------------
 
 const ROOT_SOURCE_LABEL: Record<string, string> = {
-  configured: "设置",
-  registry: "注册表",
-  probe: "自动探测",
-  missing: "未找到",
+  bundled: "随包环境",
+  override: "诊断覆盖",
+  missing: "未就绪",
 };
 
 function EasyLanguageEnvironmentCard({
@@ -224,9 +227,63 @@ function EasyLanguageEnvironmentCard({
 }) {
   const [scan, setScan] = useState<EasyLanguageEnvScan | null>(null);
   const [probe, setProbe] = useState<EasyLanguageEnvProbe | null>(null);
+  const [sync, setSync] = useState<EnvSyncReport | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const scanBusy = useRef(false);
   const scanRequest = useRef(0);
+  const syncRequest = useRef(0);
+
+  const runSync = async (source: string) => {
+    const request = ++syncRequest.current;
+    setSyncing(true);
+    try {
+      const result = await syncEasyLanguageEnv(source);
+      if (request !== syncRequest.current) return;
+      setSync(result);
+      if (result.state === "failed") toast.error(result.message ?? "同步本地易语言目录失败");
+      else if (result.copied_files > 0) toast.success(`已同步 ${result.copied_files} 个文件到随包环境`);
+    } catch (err) {
+      toast.error(`同步失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (request === syncRequest.current) setSyncing(false);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void easyLanguageSyncStatus().then(result => { if (active) setSync(result); }).catch(() => {});
+    };
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    return () => { active = false; clearInterval(timer); syncRequest.current += 1; };
+  }, []);
+
+  const handleReset = async () => {
+    const request = ++syncRequest.current;
+    setSyncing(true);
+    try {
+      const result = await resetBundledEroot(root);
+      if (request !== syncRequest.current) return;
+      setSync(result);
+      setProbe(null);
+      if (result.state === "failed") toast.error(result.message ?? "重置随包环境失败");
+      else toast.success("已重置随包环境，重新解压并同步完成");
+    } catch (err) {
+      toast.error(`重置失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (request === syncRequest.current) setSyncing(false);
+    }
+  };
+
+  const syncBusy = syncing || sync?.state === "running";
+  const syncLabel = syncBusy
+    ? "同步中…"
+    : !sync ? "尚未同步"
+      : sync.state === "failed" ? "同步失败"
+        : sync.state === "skipped" ? "未启用本地目录"
+          : `已同步 ${new Date(sync.finished_at_ms).toLocaleString()}`;
 
   useEffect(() => {
     // Opening settings must not start a recursive disk scan. Invalidate results
@@ -239,12 +296,12 @@ function EasyLanguageEnvironmentCard({
     let active = true;
     // Debounced: the root field is an input, so typing must not stat the disk per key.
     const timer = setTimeout(() => {
-      void probeEasyLanguageEnv(root)
+      void probeEasyLanguageEnv()
         .then(result => { if (active) setProbe(result); })
         .catch(() => { if (active) setProbe(null); });
     }, 300);
     return () => { active = false; clearTimeout(timer); scanRequest.current += 1; };
-  }, [root]);
+  }, [root, sync?.finished_at_ms]);
 
   const handleBrowse = async () => {
     const picked = await openDialog({
@@ -278,7 +335,7 @@ function EasyLanguageEnvironmentCard({
     try {
       setIsScanning(true);
       setScan(null);
-      const result = await scanEasyLanguageEnv(root);
+      const result = await scanEasyLanguageEnv();
       if (request !== scanRequest.current) return;
       setScan(result);
       if (result.exists) {
@@ -288,7 +345,7 @@ function EasyLanguageEnvironmentCard({
             : "已扫描易语言环境，但编译链不完整",
         );
       } else {
-        toast.error("未找到易语言安装目录");
+        toast.error("随包易语言环境尚未就绪");
       }
     } catch (err) {
       if (request === scanRequest.current) {
@@ -308,13 +365,13 @@ function EasyLanguageEnvironmentCard({
       <CardHeader>
         <CardTitle className="settings-section-title">本机易语言环境</CardTitle>
         <CardDescription>
-          配置本机易语言安装位置、源码生成和编译输出目录。
+          编译始终使用随包环境；本地易语言目录只作为同步源，合并后随包环境才参与编译。
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="settings-installation-field flex items-end gap-2">
           <div className="min-w-0 flex-1">
-            <label htmlFor="easy-language-root" className="settings-input-label">安装目录</label>
+            <label htmlFor="easy-language-root" className="settings-input-label">本地易语言目录（同步到随包环境）</label>
             <Input
               id="easy-language-root"
               value={root}
@@ -333,7 +390,7 @@ function EasyLanguageEnvironmentCard({
             variant="outline"
             className="h-9 gap-2 px-3 text-xs"
             onClick={handleScan}
-            disabled={isScanning}
+            disabled={isScanning || syncBusy}
           >
             {isScanning ? (
               <GearSix className="h-4 w-4 animate-spin" />
@@ -360,8 +417,8 @@ function EasyLanguageEnvironmentCard({
               )}
               <span className="font-medium">
                 {probe.exists
-                  ? probe.is_compile_ready ? "编译链状态正常" : "编译链需要检查"
-                  : "未找到易语言安装目录"}
+                  ? probe.is_compile_ready ? "随包环境可用" : "随包环境编译链不完整"
+                  : "随包环境尚未就绪"}
               </span>
               <span className="text-muted-foreground">来源：{ROOT_SOURCE_LABEL[probe.root_source] ?? probe.root_source}</span>
             </div>
@@ -373,6 +430,31 @@ function EasyLanguageEnvironmentCard({
             )}
           </div>
         )}
+
+        <div className="rounded-md bg-card p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">随包环境同步</span>
+            <span className="text-muted-foreground">{syncLabel}</span>
+            <div className="ml-auto flex gap-2">
+              <Button type="button" variant="outline" className="h-7 px-2 text-xs" disabled={syncBusy} onClick={() => void runSync(root)}>
+                立即同步
+              </Button>
+              <Button type="button" variant="ghost" className="h-7 px-2 text-xs" disabled={syncBusy} onClick={() => void handleReset()}>
+                重置随包环境
+              </Button>
+            </div>
+          </div>
+          {sync?.source && <div className="mt-1 truncate font-mono text-muted-foreground">{sync.source}</div>}
+          {sync?.message && <div className="mt-1 text-muted-foreground">{sync.message}</div>}
+          {sync?.state === "done" && (
+            <div className="mt-1 text-muted-foreground">
+              复制 {sync.copied_files} 个文件（{(sync.copied_bytes / 1024 / 1024).toFixed(1)} MB）· 已存在 {sync.kept_files} · 跳过 {sync.skipped_files}
+            </div>
+          )}
+          {sync && sync.warnings.length > 0 && (
+            <div className="mt-1 text-amber-600 dark:text-amber-400">{sync.warnings.join("；")}</div>
+          )}
+        </div>
 
         <div className="settings-directory-grid">
           <DirectorySettingField

@@ -29,7 +29,7 @@ export interface EasyLanguageEnvCounts {
 
 export interface EasyLanguageEnvScan {
   root: string;
-  /** configured | registry | probe | missing */
+  /** bundled | override | missing */
   root_source?: string;
   exists: boolean;
   is_compile_ready: boolean;
@@ -59,7 +59,7 @@ export async function scanEasyLanguageEnv(rootPath?: string | null) {
 /** Cheap environment facts (key tools plus directory counts) for prompt injection. */
 export interface EasyLanguageEnvProbe {
   root: string;
-  /** configured | registry | probe | missing */
+  /** bundled | override | missing */
   root_source: string;
   exists: boolean;
   is_compile_ready: boolean;
@@ -70,10 +70,47 @@ export interface EasyLanguageEnvProbe {
   support_library_files: number;
   module_files: number;
   warnings: string[];
+  /** Last merge from the local installation into the bundled tree. */
+  sync_source: string | null;
+  sync_finished_at_ms: number | null;
+  sync_copied_files: number | null;
 }
 
 export async function probeEasyLanguageEnv(rootPath?: string | null) {
   return invoke<EasyLanguageEnvProbe>("probe_easy_language_env", {
     rootPath: rootPath?.trim() ? rootPath.trim() : null,
+  });
+}
+
+/** Result of one merge from the local installation into the bundled tree. */
+export interface EnvSyncReport {
+  /** running | done | skipped | failed */
+  state: string;
+  source: string | null;
+  target: string;
+  copied_files: number;
+  copied_bytes: number;
+  kept_files: number;
+  skipped_files: number;
+  warnings: string[];
+  message: string | null;
+  finished_at_ms: number;
+}
+
+/** Merge `sourcePath` (empty clears the choice) into the bundled environment. */
+export async function syncEasyLanguageEnv(sourcePath?: string | null) {
+  return invoke<EnvSyncReport>("sync_easy_language_env", {
+    sourcePath: sourcePath == null ? null : sourcePath.trim(),
+  });
+}
+
+export async function easyLanguageSyncStatus() {
+  return invoke<EnvSyncReport | null>("easy_language_sync_status");
+}
+
+/** Re-extract e.zip and merge the saved local source again. */
+export async function resetBundledEroot(sourcePath?: string | null) {
+  return invoke<EnvSyncReport>("reset_bundled_eroot", {
+    sourcePath: sourcePath == null ? null : sourcePath.trim(),
   });
 }

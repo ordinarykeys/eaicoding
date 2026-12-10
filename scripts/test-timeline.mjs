@@ -143,6 +143,48 @@ test('all model tools execute the production API with call-ID retries and strict
   assert(api.renderTimelinePrompt(id).includes('timeline_pull'));
 });
 
+test('tree creation tolerates empty ID placeholders and retries preserve the host ID', async () => {
+  const id = session(); let activeTree;
+  for (const placeholder of ['', '   ', null, undefined]) {
+    const args = { action: 'start', title: 'EXUI calculator', id: placeholder };
+    const result = await api.executeTimelineTool('timeline_tree', args, id, 'placeholder-create');
+    activeTree ??= result.activeTree;
+    assert.equal(result.activeTree, activeTree);
+    assert.equal(args.id, placeholder, 'normalization must not mutate the model call');
+    assert.equal(current(id).view.trees.length, 1);
+  }
+  assert.equal(JSON.parse(globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id)).timeline.view.trees.length, 1);
+  const result = await api.executeTimelineTool('timeline_tree', { action: 'select', id: activeTree, title: '', description: null }, id);
+  assert.equal(result.activeTree, activeTree);
+  const definition = api.TIMELINE_TOOL_DEFINITIONS.find(tool => tool.name === 'timeline_tree');
+  assert.match(definition.description, /OMIT id/);
+  assert.match(definition.parameters.properties.id.description, /select ONLY/);
+  return { created: current(id).view.trees.length, persisted: true };
+});
+
+test('invalid tree actions give a correction and never mutate saved trees', async () => {
+  const id = session(), selected = tree(id), before = snapshot(id);
+  const invalid = [
+    [{ action: 'start', title: 'EXUI calculator', id: 'exui-calculator' }, /删除 id 字段.*正确示例/],
+    [{ action: 'start', title: 'EXUI calculator', id: selected.id }, /删除 id 字段/],
+    [{ action: 'start', title: ' ' }, /非空 title/],
+    [{ action: 'start', id: '' }, /非空 title/],
+    [{ action: 'select', id: '' }, /已有任务树的 id/],
+    [{ action: 'select', id: null }, /已有任务树的 id/],
+    [{ action: 'select' }, /已有任务树的 id/],
+    [{ action: 'select', id: selected.id, title: 'New tree' }, /只接受 action/],
+    [{ action: 'start', title: 'Extra', unexpected: true }, /unrecognized_keys/],
+  ];
+  for (const [args, error] of invalid) {
+    await assert.rejects(api.executeTimelineTool('timeline_tree', args, id, 'corrected-create'), error);
+    assert.equal(snapshot(id), before);
+  }
+  const result = await api.executeTimelineTool('timeline_tree', { action: 'start', title: 'Corrected' }, id, 'corrected-create');
+  assert.notEqual(result.activeTree, selected.id);
+  assert.equal(current(id).view.trees.length, 2);
+  return { rejected: invalid.length, correctedRetry: true };
+});
+
 test('checkpoint import is detached, pauses active work and is idempotent under concurrent retries', async () => {
   const a = session(), selected = tree(a), b = session();
   patch(a, selected, [{ id: 'a', title: 'A', status: 'active', done: [1, 2] }, { id: 'b', title: 'B', status: 'done' }]);
@@ -344,7 +386,8 @@ try {
     plugins: [{ name: 'isolated-idb', setup(build) {
       build.onResolve({ filter: new RegExp('^@/lib/idb-storage$') }, () => ({ path: 'idb', namespace: 'fixture' }));
       build.onResolve({ filter: new RegExp('^@/services/agent/tool-output-store$') }, () => ({ path: 'tool-output', namespace: 'fixture' }));
-      build.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path: name }) => ({ contents: name === 'idb' ? 'export const idbStorage = { async getItem(key) { return globalThis.__timelineFixtureIdb.get(key) ?? null; }, async setItem(key,value) { globalThis.__timelineFixtureWrites++; globalThis.__timelineFixtureIdb.set(key,value); }, async removeItem(key) { globalThis.__timelineFixtureIdb.delete(key); } };' : 'export async function clearToolOutputs() {}', loader: 'js' }));
+      build.onResolve({ filter: new RegExp('^@tauri-apps/api/core$') }, () => ({ path: 'native', namespace: 'fixture' }));
+      build.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path: name }) => ({ contents: name === 'idb' ? 'export const idbStorage = { async getItem(key) { return globalThis.__timelineFixtureIdb.get(key) ?? null; }, async setItem(key,value) { globalThis.__timelineFixtureWrites++; globalThis.__timelineFixtureIdb.set(key,value); }, async removeItem(key) { globalThis.__timelineFixtureIdb.delete(key); } };' : name === 'native' ? 'export async function invoke(command) { if (command === "sync_easy_language_env") return null; throw new Error("Unexpected native command: " + command); }' : 'export async function clearToolOutputs() {}', loader: 'js' }));
     } }],
   });
   api = await import(pathToFileURL(path.join(temp, 'runtime.mjs')).href);

@@ -21,6 +21,7 @@ src-tauri/target/
 *.ilk
 *.obj
 *.lib
+!src-tauri/resources/eagent-tools/support-library/exui-20240921_static.lib
 *.exp
 .claude/settings.local.json
 

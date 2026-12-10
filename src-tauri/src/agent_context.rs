@@ -190,6 +190,7 @@ mod tests {
     #[test]
     fn reports_oversized_instructions_without_loading_them() {
         let root = fixture("oversized");
+        fs::create_dir_all(root.join(".git")).unwrap();
         fs::write(root.join("AGENTS.md"), vec![b'x'; (MAX_SOURCE_BYTES + 1) as usize]).unwrap();
         let collected = collect(&root.to_string_lossy()).unwrap();
         assert!(collected.files.is_empty());

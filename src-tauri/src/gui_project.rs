@@ -420,13 +420,25 @@ mod tests {
             name: "创建完毕".into(),
             code: "_启动窗口.标题 ＝ 到文本 ({69,65,105,67,111,100,105,110,103,32,69,88,85,73,32,80,114,111,98,101})".into(),
         });
+        if let Ok(marker) = std::env::var("EAICODING_EXUI_SMOKE_MARKER") {
+            let literal = marker.as_bytes().iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+            project.windows[0].events.last_mut().unwrap().code.push_str(&format!("\r\n写到文件 (到文本 ({{{literal}}}), 到字节集 (到文本 ({{79,75}})))\r\n结束 ()"));
+        }
         project.windows[0].controls[0].kind = "按钮EX".into();
+        project.windows[0].controls.extend(serde_json::from_value::<Vec<GuiControl>>(json!([
+            {"name":"标签1","type":"标签EX","left":20,"top":120,"width":160,"height":24,"text":"Label"},
+            {"name":"选择框1","type":"选择框EX","left":20,"top":150,"width":120,"height":24,"text":"Check"},
+            {"name":"单选框1","type":"单选框EX","left":160,"top":150,"width":120,"height":24,"text":"Radio"}
+        ])).unwrap());
         project.windows[0].controls[0].name = "按钮EX1".into();
         project.windows[0].controls[1].name = "编辑框1".into();
         project.windows[0].controls[0].events[0].code = "编辑框1.内容 ＝ 到文本 ({67,108,105,99,107,101,100})\r\n_启动窗口.标题 ＝ 到文本 ({69,88,85,73,32,67,108,105,99,107,101,100})".into();
         write_gui_project(&root, &project).unwrap();
         let e_root = std::path::PathBuf::from(std::env::var("EAICODING_EXUI_SMOKE_E_ROOT").expect("EXUI runtime required"));
+        crate::eagent_tools::prepare_exui_runtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/eagent-tools/eroot/e.zip"), &e_root).unwrap();
         let binding = tauri::async_runtime::block_on(crate::support_library::prepare_exui_binding(&root, &e_root)).unwrap();
+        let bound = crate::e2txt_environment::prepare(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/eagent-tools/e2txt/e2txt.exe"), &root.join("converter")).unwrap();
+        fs::write(root.join("converter-path.txt"), bound.to_string_lossy().as_bytes()).unwrap();
         fs::write(root.join("exui-binding.json"), serde_json::to_vec_pretty(&binding).unwrap()).unwrap();
     }
 
