@@ -170,6 +170,11 @@ test('temporary scope cleanup failure prevents projection commit', async () => {
 test('session and index persistence failures reject and restore the original in-memory and stored trace', async () => {
   for (const mode of ['session-put', 'index-put']) {
     const session = await seed(sessionOf('persist-' + mode)); const before = json(session); let injected = false;
+    if (mode === 'index-put') {
+      // Force the index write this scenario is meant to fail; unchanged indexes are skipped.
+      const key = 'eaicoding-chat-index'; const index = JSON.parse(fixture.storage.get(key));
+      fixture.storage.set(key, json({ ...index, workspaces: [...(index.workspaces ?? []), 'D:/fixture/index-put-trigger'] }));
+    }
     const unsubscribe = api.useChatStore.subscribe(state => {
       if (injected || !state.sessions.find(item => item.id === session.id)?.messages.at(-1)?.agentTrace?.contextBudget) return;
       injected = true; if (mode === 'index-put') fixture.failNext('put', null); fixture.failNext('put', new Error('Synthetic persistence failure at ' + mode));

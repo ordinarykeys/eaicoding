@@ -571,7 +571,17 @@ try {
       builder.onResolve({ filter: /^idb-keyval$/ }, () => ({ path: 'idb', namespace: 'context-fixture' }));
       builder.onResolve({ filter: /^@\/services\/llm$/ }, () => ({ path: 'provider', namespace: 'context-fixture' }));
       builder.onLoad({ filter: /.*/, namespace: 'context-fixture' }, ({ path: fixture }) => ({ loader: 'js', contents: fixture === 'idb'
-        ? 'export const get = async key => globalThis.fixtureIdb.get(key); export const set = async (key, value) => { globalThis.fixtureIdb.set(key, value); }; export const del = async key => { globalThis.fixtureIdb.delete(key); };'
+        ? `const request = result => {
+            const item = { result, error: null }; queueMicrotask(() => item.onsuccess?.({ target: item })); return item;
+          };
+          export const createStore = () => (_mode, callback) => callback({
+            get: key => request(globalThis.fixtureIdb.get(key)),
+            put: (value, key) => { globalThis.fixtureIdb.set(key, value); return request(key); },
+            delete: key => { globalThis.fixtureIdb.delete(key); return request(undefined); },
+          });
+          export const get = async key => globalThis.fixtureIdb.get(key);
+          export const set = async (key, value) => { globalThis.fixtureIdb.set(key, value); };
+          export const del = async key => { globalThis.fixtureIdb.delete(key); };`
         : 'export const createLLMProvider = config => globalThis.compactionProviderFactory(config);' }));
     } }],
   });
