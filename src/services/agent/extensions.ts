@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { invokeTask, throwIfAborted } from '@/services/tauri-task';
 import type { RegisteredTool, ToolExecContext } from './tools';
 import type { ToolDefinition } from '@/types/llm';
+import { terminalTools } from './terminal-tools';
 import { registerPermissionScope, unregisterPermissionScope, withAgentPermission, type PermissionMode } from '@/services/permissions';
 
 export interface McpServerConfig {
@@ -20,7 +21,7 @@ export interface ExtensionInventory { skills: ManagedSkillInfo[]; errors: { path
 export function manageExtensions<T = ExtensionInventory>(input: Record<string, unknown>): Promise<{ result: T; config: AgentRuntimeSettings }> {
   return invoke('agent_extensions_manage', { input });
 }
-export const defaultRuntimeSettings: AgentRuntimeSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['git', 'npm.cmd', 'pnpm.cmd', 'node', 'cargo', 'python', 'dotnet'], mcpServers: [], idleTimeoutSeconds: 600 };
+export const defaultRuntimeSettings: AgentRuntimeSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['git', 'npm.cmd', 'pnpm.cmd', 'node', 'cargo', 'python', 'dotnet', 'powershell.exe'], mcpServers: [], idleTimeoutSeconds: 600 };
 export const getRuntimeSettings = () => invoke<AgentRuntimeSettings>('agent_runtime_settings');
 export const saveRuntimeSettings = (config: AgentRuntimeSettings) => invoke<AgentRuntimeSettings>('agent_runtime_save_settings', { config });
 export function extensionRequest<T = unknown>(input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
@@ -29,16 +30,36 @@ export function extensionRequest<T = unknown>(input: Record<string, unknown>, si
 }
 const parameter = (description: string) => ({ type: 'string' as const, description });
 const extension = (name: string, description: string, properties: ToolDefinition['parameters']['properties'], required: string[], operation: string, readOnly = true): RegisteredTool => ({
-  definition: { name, description, parameters: { type: 'object', properties, required } }, readOnly, unconfined: !readOnly,
+  definition: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } }, readOnly, unconfined: !readOnly,
   permissionRequest: args => ({ ...args, operation }),
   executor: (args, ctx) => extensionRequest({ ...args, operation, scopeId: ctx.scopeId }, ctx.signal),
 });
+const searchFilters: ToolDefinition['parameters']['properties'] = {
+  directory: parameter('可选工作区子目录，省略搜索整个工作区'),
+  include: { type: 'array', items: { type: 'string' }, maxItems: 32, description: '仅包含匹配glob的相对路径，例如 src/**/*.txt' },
+  exclude: { type: 'array', items: { type: 'string' }, maxItems: 32, description: '排除匹配glob的相对路径；依赖、构建目录和链接默认跳过' },
+  cursor: parameter('续查使用上次nextCursor，重复原查询参数；作用域关闭后失效'),
+};
+const commandParameters: ToolDefinition['parameters']['properties'] = {
+  executable: parameter('用户白名单中的可执行程序名或绝对路径'),
+  args: { type: 'array', items: { type: 'string' }, maxItems: 256 },
+  cwd: parameter('工作目录，省略使用当前工作区'),
+  timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000, description: '进程超时毫秒，默认120000，最长600000' },
+};
+export const COMMAND_TOOL_NAMES = new Set(['run_command', 'run_tests', 'start_command', 'read_job_output', 'write_job_input', 'list_jobs', 'cancel_job', ...terminalTools.map(tool => tool.definition.name)]);
 export const EXTENSION_TOOLS: RegisteredTool[] = [
-  extension('search_workspace', '在授权工作区中按文本搜索源码，返回路径、行号和匹配行。忽略依赖、构建目录和二进制文件。', { query: parameter('搜索文本（字面量）'), directory: parameter('可选工作区子目录'), maxMatches: { type: 'integer', description: '最多 300，默认 100' }, caseSensitive: { type: 'boolean' } }, ['query'], 'workspace.search'),
+  extension('search_workspace', '搜索工程源码，支持字面量/正则、路径过滤和上下文。返回路径、行号、匹配片段、覆盖信息；结果未完用nextCursor继续并保持查询参数。UTF-8/GBK自动识别。', { ...searchFilters, query: { type: 'string', minLength: 1, maxLength: 2000 }, regex: { type: 'boolean', default: false }, caseSensitive: { type: 'boolean', default: false }, contextLines: { type: 'integer', minimum: 0, maximum: 5 }, maxMatches: { type: 'integer', minimum: 1, maximum: 300, description: '每页匹配数，默认100' } }, ['query'], 'workspace.search'),
+  extension('find_workspace_files', '按glob定位工程文件，支持**、*、?及路径过滤；返回绝对路径和覆盖信息。先定位相关文件，再搜索或读取；nextCursor用于继续列举。', { ...searchFilters, pattern: { type: 'string', minLength: 1, maxLength: 512, description: '相对搜索根的glob，如 **/*.{txt,xml}' }, maxResults: { type: 'integer', minimum: 1, maximum: 300 } }, ['pattern'], 'workspace.find'),
   extension('load_skill', '按名称读取已安装技能的 SKILL.md。只有任务相关时才加载；遵守用户要求和工具权限。', { name: parameter('技能名称') }, ['name'], 'skills.load'),
   extension('read_skill_resource', '按需读取技能目录内的参考文件或脚本源码；不会执行脚本。', { name: parameter('技能名称'), resource: parameter('相对于技能目录的资源路径') }, ['name', 'resource'], 'skills.load'),
-  extension('run_command', '运行用户启用的白名单命令。executable 与 args 分开传递；返回退出码、stdout、stderr，支持取消和超时。会产生副作用，先读取再修改。', { executable: parameter('白名单中的可执行命令'), args: { type: 'array', items: { type: 'string' } }, cwd: parameter('工作区内的工作目录'), timeoutMs: { type: 'integer', description: '超时毫秒，最多 600000' } }, ['executable', 'args'], 'command.run', false),
-  extension('run_tests', '运行项目的真实测试命令；必须检查 success 和 exitCode，不得把启动成功当成测试通过。', { executable: parameter('白名单中的测试运行器'), args: { type: 'array', items: { type: 'string' } }, cwd: parameter('工作区内的目录'), timeoutMs: { type: 'integer' } }, ['executable', 'args'], 'command.run', false),
+  extension('run_command', '同步运行白名单命令并返回退出码和输出，支持取消和超时。交互输入或后台长任务用start_command；需要真实TTY用terminal_open。', commandParameters, ['executable', 'args'], 'command.run', false),
+  extension('run_tests', '运行项目的真实测试命令；检查success和exitCode，不得把启动成功当成测试通过。', commandParameters, ['executable', 'args'], 'command.run', false),
+  extension('start_command', '后台启动白名单命令，立即返回jobId。使用read_job_output读取增量日志、write_job_input写入stdin、cancel_job停止；本轮结束或权限变更时清理，不能代替测试通过。', commandParameters, ['executable', 'args'], 'command.start', false),
+  extension('read_job_output', '读取当前作用域后台任务的输出和真实退出状态。传nextCursor续读，truncated表示旧日志已被环形缓冲淘汰；waitMs只等待新输出，不会停止任务。', { jobId: parameter('start_command返回的jobId'), cursor: { type: 'integer', minimum: 0 }, maxChars: { type: 'integer', minimum: 2, maximum: 30000 }, waitMs: { type: 'integer', minimum: 0, maximum: 10000 } }, ['jobId'], 'job.read'),
+  extension('write_job_input', '向当前作用域的后台任务stdin写入文本；需回车时明确包含换行，closeStdin发送EOF。发送后读取输出确认结果。', { jobId: parameter('任务jobId'), input: { type: 'string', maxLength: 65536 }, closeStdin: { type: 'boolean' } }, ['jobId'], 'job.write', false),
+  extension('list_jobs', '列出当前作用域的后台任务和运行/退出状态。', {}, [], 'job.list'),
+  { ...extension('cancel_job', '停止当前作用域的后台任务并等待进程清理，返回最终状态。', { jobId: parameter('任务jobId') }, ['jobId'], 'job.cancel', false), unconfined: false },
+  ...terminalTools,
 ];
 export interface PreparedExtensions { settings: AgentRuntimeSettings; tools: Record<string, RegisteredTool>; skills: SkillInfo[]; errors: string[] }
 // A server ID plus a deterministic hash avoids collisions and API name length limits.
@@ -52,7 +73,7 @@ export async function prepareExtensions(input: { scopeId: string; workspaceRoot:
   try {
     await extensionRequest({ ...input, operation: 'scope.open' }, signal);
     registerPermissionScope(input.scopeId, input.sessionId, input.readOnly);
-    const tools = Object.fromEntries(EXTENSION_TOOLS.filter(tool => settings.commandsEnabled || !['run_command', 'run_tests'].includes(tool.definition.name)).map(tool => [tool.definition.name, tool]));
+    const tools = Object.fromEntries(EXTENSION_TOOLS.filter(tool => settings.commandsEnabled || !COMMAND_TOOL_NAMES.has(tool.definition.name)).map(tool => [tool.definition.name, tool]));
     for (const server of settings.mcpServers.filter(server => server.enabled)) {
       for (const [toolName, operation, description] of [
       ['resources', 'mcp.resources', '列出 MCP 服务器提供的资源。', {}, []],
@@ -95,13 +116,22 @@ export async function prepareExtensions(input: { scopeId: string; workspaceRoot:
 }
 export function toolPermissionPaths(toolName: string, args: Record<string, unknown>): { path: string; write: boolean }[] {
   const writeFields: Record<string, string[]> = {
-    save_text_file: ['path'], apply_search_replace: ['path'], restore_project_snapshot: ['ecode_dir'],
+    save_text_file: ['path'], apply_search_replace: ['path'], edit_window_controls: args.dry_run === true ? [] : ['path'], restore_project_snapshot: ['ecode_dir'],
     export_efile_to_ecode: ['output_dir'], generate_efile_from_ecode: ['output_path'], generate_efile_from_code: ['output_path'],
     generate_gui_project: ['output_dir'], compile_efile: ['output_path'], build_original_efile_baseline: ['output_dir'],
     start_project_closed_loop: ['ecode_dir'], build_ecode_project: ['ecode_dir'],
     finish_project_closed_loop: ['ecode_dir'], closed_loop_build: ['ecode_dir'],
   };
   const paths: { path: string; write: boolean }[] = [];
+  if (['apply_batch_edit', 'preview_batch_edit'].includes(toolName) && Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (!edit || typeof edit !== 'object') continue;
+      for (const field of ['path', 'destination']) {
+        const value = (edit as Record<string, unknown>)[field];
+        if (typeof value === 'string' && value.trim()) paths.push({ path: value, write: toolName !== 'preview_batch_edit' });
+      }
+    }
+  }
   for (const [key, value] of Object.entries(args)) {
     if (['module_paths', 'module_path'].includes(key) && Array.isArray(value)) for (const file of value) if (typeof file === 'string') paths.push({ path: file, write: false });
     if (typeof value !== 'string' || !value.trim() || !/^(path|file_path|target_path|ecode_dir|directory|root|root_path|rootPath|working_dir|output_path|output_dir|source_output_path|exe_output_path|workflow_state_path|snapshot_path|fne_path)$/.test(key)) continue;

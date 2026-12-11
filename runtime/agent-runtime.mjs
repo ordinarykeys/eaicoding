@@ -1,8 +1,11 @@
-import { realpath, stat, readFile, readdir } from 'node:fs/promises';
+import { realpath, stat, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import packageInfo from '../package.json' with { type: 'json' };
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { discoverSkills } from './extension-store.mjs';
+import { ProcessJobs } from './agent-processes.mjs';
+import { WorkspaceSearch } from './workspace-search.mjs';
 import { validateRuntimeSettings } from './extension-settings.mjs';
 export { validateRuntimeSettings } from './extension-settings.mjs';
 import Ajv from 'ajv';
@@ -28,9 +31,19 @@ export async function canonical(file) {
 export class AgentRuntime {
   scopes = new Map();
   connections = new Map();
-  async close() { await Promise.allSettled([...this.connections.values()].map(async entry => (await entry).client.close())); this.connections.clear(); this.scopes.clear(); }
+  jobs = new ProcessJobs();
+  workspaceSearch = new WorkspaceSearch();
+  executionRevision = 0;
+  async close() {
+    await this.jobs.close();
+    for (const scopeId of this.scopes.keys()) this.workspaceSearch.clearScope(scopeId);
+    await Promise.allSettled([...this.connections.values()].map(async entry => (await entry).client.close()));
+    this.connections.clear(); this.scopes.clear();
+  }
   async configure(config) {
     validateRuntimeSettings(config);
+    this.executionRevision++;
+    await this.jobs.close();
     const allowed = new Set(config.mcpServers.filter(server => server.enabled).map(server => server.id + ':' + createHash('sha256').update(JSON.stringify(server)).digest('hex')));
     for (const [key, pending] of this.connections) {
       const entry = await pending.catch(() => null);
@@ -55,10 +68,13 @@ export class AgentRuntime {
   }
   validateMode(mode) { if (!['read-only', 'workspace-write', 'danger-full-access'].includes(mode)) throw new Error('无效权限模式'); }
   scope(input) { const scope = this.scopes.get(input.scopeId); if (!scope) throw new Error('Agent 文件权限已失效，请恢复或重新开始任务'); return scope; }
-  update(input) {
+  async update(input) {
     this.validateMode(input.permissionMode);
     const scope = this.scope(input);
-    if (scope.mode !== input.permissionMode) { scope.mode = input.permissionMode; scope.revision++; scope.calls.clear(); }
+    if (scope.mode !== input.permissionMode) {
+      scope.mode = input.permissionMode; scope.revision++; scope.calls.clear();
+      await this.jobs.closeScope(input.scopeId);
+    }
     return { permissionMode: scope.mode, revision: scope.revision };
   }
   call(input) {
@@ -139,43 +155,15 @@ export class AgentRuntime {
   async search(input) {
     const scope = this.scope(input);
     const root = await this.checkPath(input, input.directory || scope.root);
-    const query = String(input.query ?? '');
-    if (!query || query.length > 2000) throw new Error('搜索词不能为空且最多 2000 字符');
-    const matches = [], queue = [root], errors = [];
-    const maxMatches = Math.min(300, Math.max(1, input.maxMatches || 100));
-    const skip = new Set(['node_modules', '.git', 'target', 'dist', '.cache', '.tmp', '.venv']);
-    let files = 0, truncated = false;
-    while (queue.length && matches.length < maxMatches && files < 10000) {
-      input.signal?.throwIfAborted();
-      const current = queue.shift();
-      let entries; try { entries = await readdir(current, { withFileTypes: true }); } catch (e) { errors.push({ path: current, error: e.message }); continue; }
-      for (const entry of entries) {
-        if (skip.has(entry.name) || entry.isSymbolicLink()) continue;
-        const file = path.join(current, entry.name);
-        if (entry.isDirectory()) { queue.push(file); continue; }
-        if (!entry.isFile() || ++files > 10000) continue;
-        try {
-          await this.checkPath(input, file);
-          if ((await stat(file)).size > 1_048_576) continue;
-          const bytes = await readFile(file);
-          if (bytes.includes(0)) continue;
-          const content = new TextDecoder('utf-8', { fatal: true });
-          let text; try { text = content.decode(bytes); } catch { text = new TextDecoder('gbk').decode(bytes); }
-          const lines = text.split(/\r?\n/);
-          for (let i = 0; i < lines.length; i++) {
-            const line = input.caseSensitive ? lines[i] : lines[i].toLocaleLowerCase();
-            if (line.includes(input.caseSensitive ? query : query.toLocaleLowerCase())) matches.push({ path: file, line: i + 1, text: lines[i].slice(0, 1200) });
-            if (matches.length >= maxMatches) break;
-          }
-        } catch (error) { errors.push({ path: file, error: error.message }); }
-        if (matches.length >= maxMatches) break;
-      }
-    }
-    truncated = queue.length > 0 || matches.length >= maxMatches || files >= 10000;
-    return { matches, filesScanned: files, truncated, errors: errors.slice(0, 10) };
+    this.call(input);
+    const context = { root, checkPath: file => this.checkPath(input, file) };
+    return input.operation === 'workspace.find'
+      ? this.workspaceSearch.findFiles({ ...input, directory: root }, context)
+      : this.workspaceSearch.search({ ...input, directory: root }, context);
   }
   async command(input, config) {
     const scope = this.scope(input);
+    const revision = scope.revision, executionRevision = this.executionRevision;
     if (!config.commandsEnabled) throw new Error('命令执行未启用');
     this.requireUnconfined(input);
     const executable = String(input.executable ?? '');
@@ -191,7 +179,39 @@ export class AgentRuntime {
       const script = `$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json; & $p.exe @($p.args); exit $LASTEXITCODE`;
       exe = 'powershell.exe'; args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
     }
-    return await runProcess(exe, args, { cwd, signal: input.signal, timeoutMs: Math.min(600_000, Math.max(1000, input.timeoutMs || 120_000)) });
+    const options = { cwd, signal: input.signal, timeoutMs: Math.min(600_000, Math.max(1000, input.timeoutMs || 120_000)) };
+    if (this.scope(input) !== scope || scope.revision !== revision || executionRevision !== this.executionRevision) throw new Error('命令权限或配置已改变，请重新执行');
+    if (input.operation === 'command.start') {
+      this.requireUnconfined(input);
+      return this.jobs.start(input.scopeId, exe, args, options);
+    }
+    const started = await this.jobs.start(input.scopeId, exe, args, options);
+    let result;
+    try { result = await this.jobs.wait(input.scopeId, started.jobId, input.signal); }
+    catch (error) {
+      if (this.scopes.has(input.scopeId)) await this.jobs.cancel(input.scopeId, started.jobId);
+      throw error;
+    } finally {
+      if (this.jobs.list(input.scopeId).jobs.some(job => job.jobId === started.jobId)) await this.jobs.forget(input.scopeId, started.jobId);
+    }
+    return { success: result.success === true, exitCode: result.exitCode, signal: result.signal,
+      stdout: result.stdout, stderr: result.stderr, truncated: result.truncated, timedOut: result.timedOut, cwd };
+  }
+  async job(input, config) {
+    this.scope(input); this.call(input);
+    input.signal?.throwIfAborted();
+    if (input.operation === 'job.list') return this.jobs.list(input.scopeId);
+    if (input.operation === 'job.read') return this.jobs.read(input.scopeId, input, input.signal);
+    if (input.operation === 'job.cancel') {
+      if (this.scope(input).mode === 'read-only') throw new Error('只读模式禁止停止任务');
+      return this.jobs.cancel(input.scopeId, input.jobId);
+    }
+    if (input.operation === 'job.write') {
+      if (!config.commandsEnabled) throw new Error('命令执行未启用');
+      this.requireUnconfined(input);
+      return this.jobs.write(input.scopeId, input, input.signal);
+    }
+    throw new Error('未知后台任务操作');
   }
   async connect(server, signal) {
     const key = createHash('sha256').update(JSON.stringify(server)).digest('hex');
@@ -199,7 +219,7 @@ export class AgentRuntime {
     const cacheKey = server.id + ':' + key;
     if (!this.connections.has(cacheKey)) {
       const pending = (async () => {
-        const client = new Client({ name: 'EAiCoding', version: '0.2.1' }, { capabilities: {} });
+        const client = new Client({ name: 'EAiCoding', version: packageInfo.version }, { capabilities: {} });
         const transport = server.transport === 'stdio'
           ? new StdioClientTransport({ command: server.command, args: server.args, cwd: server.cwd || undefined, env: { ...safeEnvironment(), ...server.env }, stderr: 'ignore', maxBufferSize: 32 * 1024 * 1024 })
           : new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: server.headers ?? {} } });
@@ -254,7 +274,12 @@ export class AgentRuntime {
   async operate(input, config) {
     if (input.operation === 'validate') return validateRuntimeSettings(config);
     if (input.operation === 'scope.open') return this.open(input, config);
-    if (input.operation === 'scope.close') { this.scopes.delete(input.scopeId); return {}; }
+    if (input.operation === 'scope.close') {
+      this.scopes.delete(input.scopeId);
+      this.workspaceSearch.clearScope(input.scopeId);
+      await this.jobs.closeScope(input.scopeId);
+      return {};
+    }
     if (input.operation === 'scope.update') return this.update(input);
     if (input.operation === 'scope.call.open') return this.openCall(input);
     if (input.operation === 'scope.call.approve') return this.approveCall(input);
@@ -263,8 +288,9 @@ export class AgentRuntime {
     if (input.operation === 'scope.grant') return this.grant(input);
     if (input.operation === 'skills.list') return this.skills(input, config);
     if (input.operation === 'skills.load') return this.loadSkill(input, config);
-    if (input.operation === 'workspace.search') return this.search(input);
-    if (input.operation === 'command.run') return this.command(input, config);
+    if (input.operation === 'workspace.search' || input.operation === 'workspace.find') return this.search(input);
+    if (input.operation === 'command.run' || input.operation === 'command.start') return this.command(input, config);
+    if (input.operation.startsWith('job.')) return this.job(input, config);
     if (input.operation.startsWith('mcp.')) return this.mcp(input, config);
     if (input.operation === 'configure') return this.configure(config);
     throw new Error('未知 Agent 运行时操作');

@@ -2,7 +2,7 @@
 
 EAiCoding 是面向易语言开发者的 Windows AI 编程桌面应用，集成模型对话、`.e/.ec` 解析、文本工程编辑、原生窗口生成、模块知识检索和编译验证。基于 Tauri 2、React、TypeScript 和 Rust 构建；模型请求连接用户选择的服务商，会话、配置和模块索引保存在本机。
 
-当前源码版本：**0.2.1**。查看[本版发布说明](docs/releases/v0.2.1.md)、[更新记录](CHANGELOG.md)或 [GitHub Releases](https://github.com/wan-hua/eaicoding/releases)。
+当前源码版本：**0.2.6**。查看[本版发布说明](docs/releases/v0.2.6.md)、[更新记录](CHANGELOG.md)或 [GitHub Releases](https://github.com/wan-hua/eaicoding/releases)。
 
 [文档总览](docs/README.md) · [使用指南](docs/usage.md) · [开发与验证](docs/development.md) · [架构说明](docs/architecture.md) · [构建与发布](docs/releasing.md)
 
@@ -14,6 +14,7 @@ EAiCoding 是面向易语言开发者的 Windows AI 编程桌面应用，集成�
 - **模块知识库**：内置精易模块资料，导入用户 `.ec` 模块与 `.fne` 支持库，在本机组合关键词和向量检索，浏览接口、参数、声明和解析文本。
 - **会话工作区**：按目录管理任务，提供文件浏览、代码预览与差异、PowerShell 终端、内嵌浏览器及逐会话队列和插话。
 - **Agent 工作流**：按任务选择工具，支持执行检查点、上下文压缩、目标续跑、计划审批、权限设置和 Timeline 任务树。
+- **子智能体协作**：支持后台并行委派、上下文分叉、树内消息与结果回收，继承主会话权限，并展示子任务状态与完整结果。详见[子智能体协作](docs/subagents.md)。
 - **扩展与桌面集成**：加载 Skills、连接 MCP，支持浅深色主题、系统托盘、单实例运行及 Windows 安装包和便携包。
 
 ## 下载与使用

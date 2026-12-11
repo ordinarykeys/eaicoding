@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { X, TreeStructure } from '@phosphor-icons/react'
 import { useTranslation } from 'react-i18next'
 import { useChatStore } from '@/stores/chat'
+import { controlTargetsOverlap, latestControl } from '@/services/timeline/controls'
 import { getTimeline, subscribeTimeline, setTimelinePriority, openTimelineDiscussion, requestTimelineControl, setTimelineControlDelivery, importTimelineCheckpoint, removeTimelineTree } from '@/services/timeline/api'
 import type { Annotation, AnnotationTarget, Task, Tree } from '@/services/timeline/records'
 import { measureAll } from '@/services/timeline/tasks'
@@ -22,7 +23,7 @@ import type { EditorTarget } from './TaskEditor'
 import { ReportSettings } from './ReportSettings'
 import '@/styles/timeline.css'
 
-export type TimelineContinue = (text: string) => void | Promise<void>
+export type TimelineContinue = (text: string, controlId?: string) => void | Promise<void>
 export function useTimeline(sessionId: string) {
   const subscribe = useCallback((listener: () => void) => subscribeTimeline(sessionId, listener), [sessionId])
   const snapshot = useCallback(() => getTimeline(sessionId), [sessionId])
@@ -59,7 +60,7 @@ function SessionPanel({ sessionId, onClose, onContinue }: { sessionId: string; o
   const update = useCallback((patch: Partial<ViewState>) => setState(current => ({ ...current, ...patch })), [])
   const pages = state.details[state.tab], page = pages.at(-1)
   const draftKey = JSON.stringify(page?.target)
-  const playback = { annotations: view.annotations, trees: view.trees, now }
+  const playback = { annotations: view.annotations, trees: view.trees, now, running }
   const selectedTree = view.trees.find(tree => tree.id === (state.tree ?? view.activeTreeId))
   const detailTarget = page?.target
   const detailTree = detailTarget?.kind === 'task' ? view.trees.find(tree => tree.id === detailTarget.tree) : undefined
@@ -97,9 +98,13 @@ function SessionPanel({ sessionId, onClose, onContinue }: { sessionId: string; o
   }
   const requestTask = async (request: TaskRequest) => {
     const target = request.task ? { kind: 'task' as const, tree: request.tree.id, task: request.task.id } : { kind: 'tree' as const, tree: request.tree.id }
-    const annotation = requestTimelineControl(sessionId, { target, intent: request.action })
+    const current = getTimeline(sessionId).view
+    const receipt = current.annotations.find(note => note.id === request.controlId && controlTargetsOverlap(note.target, target, current.trees))
+    const previous = receipt ?? latestControl(current.annotations, target)
+    const retry = previous?.control?.action === request.action && (previous.control.outcome === null || previous.control.outcome.status === 'answered')
+    const annotation = retry ? previous : requestTimelineControl(sessionId, { target, intent: request.action })
     try {
-      if (onContinue) { await onContinue(describe(annotation)); setTimelineControlDelivery(sessionId, { id: annotation.id, delivery: 'accepted' }) }
+      if (onContinue) { await onContinue(describe(annotation), annotation.id); setTimelineControlDelivery(sessionId, { id: annotation.id, delivery: 'accepted' }) }
       else setTimelineControlDelivery(sessionId, { id: annotation.id, delivery: 'unknown' })
     } catch (error) { setTimelineControlDelivery(sessionId, { id: annotation.id, delivery: 'unknown' }); throw error }
   }

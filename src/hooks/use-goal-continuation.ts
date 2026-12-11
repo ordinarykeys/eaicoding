@@ -15,7 +15,7 @@ export function useGoalContinuation(options: { run: (sessionId: string, round: G
     let disposed = false, queued = false;
     const driving = new Set<string>();
     const ready = (id: string) => !disposed && !latest.current.isBusy(id) && !latest.current.hasQueued(id)
-      && useChatStore.getState().sessions.some(session => session.id === id) && getGoalActivation(id) === 'armed' && !getTimelineBoundaryState(id).pauseEnvironment;
+      && useChatStore.getState().sessions.some(session => session.id === id && session.archivedAt === undefined) && getGoalActivation(id) === 'armed' && !getTimelineBoundaryState(id).pauseEnvironment;
     const schedule = () => {
       if (queued || disposed) return; queued = true;
       queueMicrotask(() => {

@@ -26,9 +26,16 @@ interface PrebuiltVectorIndex {
 const PUBLIC_MODEL_PATH = "/models/Xenova/bge-small-zh-v1.5";
 const PREBUILT_INDEX_PATH = "/models/jingyi-vector-index.json";
 const BATCH_SIZE = 32;
+export const MODEL_RETRY_COOLDOWN_MS = 1000;
+/** Bump when the bundled weights, embedding text or pooling format changes. */
+export const JINGYI_MODEL_SIGNATURE = "Xenova/bge-small-zh-v1.5:q8:mean:normalized:v1";
 
 let extractorPromise: Promise<FeatureExtractionPipeline> | null = null;
 let indexPromise: Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }>> | null = null;
+let extractorRetryAt = 0;
+let extractorError: unknown;
+let indexRetryAt = 0;
+let indexError: unknown;
 
 function getModelPath(): string {
   const runtime = globalThis as typeof globalThis & {
@@ -65,11 +72,16 @@ function hydratePrebuiltItem(item: JingyiSearchItem): JingyiSearchItem {
 }
 
 async function getExtractor(): Promise<FeatureExtractionPipeline> {
+  if (!extractorPromise && Date.now() < extractorRetryAt) throw extractorError;
   if (!extractorPromise) {
-    extractorPromise = (async () => {
+    const attempt = (async () => {
       const { env, pipeline } = await import("@huggingface/transformers");
       env.allowLocalModels = true;
       env.allowRemoteModels = false;
+      // These assets already ship with the app. Transformers 4.x exposes both
+      // switches; avoid an additional persistent copy in the browser Cache API.
+      env.useBrowserCache = false;
+      env.useWasmCache = false;
       // Pin onnxruntime-web wasm assets to our own /ort/ folder so the runtime
       // never falls back to the jsdelivr CDN (slow / unreachable in CN). The
       // wasm + mjs pairs are copied from node_modules/onnxruntime-web/dist into
@@ -80,6 +92,17 @@ async function getExtractor(): Promise<FeatureExtractionPipeline> {
       }
       return pipeline("feature-extraction", getModelPath(), { dtype: "q8" }) as Promise<FeatureExtractionPipeline>;
     })();
+    extractorPromise = attempt;
+    try {
+      return await attempt;
+    } catch (error) {
+      if (extractorPromise === attempt) {
+        extractorPromise = null;
+        extractorError = error;
+        extractorRetryAt = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+      }
+      throw error;
+    }
   }
   return extractorPromise;
 }
@@ -159,8 +182,20 @@ async function loadPrebuiltIndex(): Promise<Array<{ item: JingyiSearchItem; vect
 }
 
 async function getIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }>> {
+  if (!indexPromise && Date.now() < indexRetryAt) throw indexError;
   if (!indexPromise) {
-    indexPromise = buildIndex();
+    const attempt = buildIndex();
+    indexPromise = attempt;
+    try {
+      return await attempt;
+    } catch (error) {
+      if (indexPromise === attempt) {
+        indexPromise = null;
+        indexError = error;
+        indexRetryAt = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+      }
+      throw error;
+    }
   }
   return indexPromise;
 }

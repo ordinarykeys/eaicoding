@@ -63,6 +63,7 @@ export function resolveRetryPolicy(config) {
 const LEADING_HTTP_STATUS = /^(?:HTTP\s+)?([45]\d\d)\b/i;
 const HTML_PAGE = /<!doctype\s+html|<\/?(?:html|head|body|script|style|title|div|span)\b/i;
 const record = value => typeof value === 'object' && value !== null ? value : {};
+const TURN_LIMIT_CODE = /^session_turn_limit_exceeded$/i;
 const hasHttpStatus = (message, status) => message.match(/\b[45]\d\d\b/g)?.includes(String(status)) ?? false;
 const safeText = text => String(text).replace(/Bearer\s+\S+|\bsk-[A-Za-z0-9_-]+/gi, '[已隐藏]').replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 1200);
 
@@ -150,8 +151,8 @@ function errorText(value, seen = new Set()) {
   const member = record(value);
   const message = typeof member.message === 'string' ? member.message : String(value);
   const cause = member.cause === undefined ? '' : errorText(member.cause, seen);
-  const code = typeof member.code === 'string' && /^E[A-Z]+$/.test(member.code) ? member.code : '';
-  return [message, code, cause].filter(Boolean).join(': ');
+  const code = typeof member.code === 'string' && (/^E[A-Z]+$/.test(member.code) || TURN_LIMIT_CODE.test(member.code)) ? member.code : '';
+  return (TURN_LIMIT_CODE.test(code) ? [code, message, cause] : [message, code, cause]).filter(Boolean).join(': ');
 }
 
 /** Normalize SDK errors, including the last response callback and native serialized failures. */
@@ -178,8 +179,10 @@ export function httpLlmError(status, text, headers) {
   let raw;
   try { raw = JSON.parse(text); } catch (_nonJsonGatewayError) { /* Status remains authoritative. */ }
   const envelope = record(raw), error = record(envelope.error);
-  const detail = [error.type, error.code, error.message ?? envelope.message].filter(value => typeof value === 'string').join(' ');
-  const message = typeof error.message === 'string' ? error.message : typeof envelope.message === 'string' ? envelope.message : '';
+  const providerCode = error.code ?? envelope.code;
+  const detail = [error.type, providerCode, error.message ?? envelope.message].filter(value => typeof value === 'string').join(' ');
+  let message = typeof error.message === 'string' ? error.message : typeof envelope.message === 'string' ? envelope.message : '';
+  if (typeof providerCode === 'string' && TURN_LIMIT_CODE.test(providerCode) && !message.includes(providerCode)) message = `${providerCode}: ${message}`;
   const inferred = classifyLlmFailure(detail, status);
   const code = inferred === 'AUTH' || inferred === 'QUOTA' ? inferred
     : ['authentication_error', 'permission_error'].includes(error.type) ? 'AUTH'

@@ -46,6 +46,21 @@ test('provider JSON validation details survive with redaction and bounded length
   assert.equal(httpLlmError(undefined, JSON.stringify({ error: { type: 'overloaded_error', message: 'busy' } })).code, 'SERVER');
 });
 
+test('turn limit provider codes survive HTTP parsing and native serialization for request recovery', () => {
+  const providerCode = 'session_turn_limit_exceeded';
+  const failures = [
+    toLlmError({ code: providerCode, message: 'Limit reached', status: 400 }),
+    toLlmError({ code: providerCode, message: 'x'.repeat(5000), status: 400 }),
+    httpLlmError(400, JSON.stringify({ code: providerCode, message: 'Limit reached' })),
+    httpLlmError(400, JSON.stringify({ error: { type: 'invalid_request_error', code: providerCode, message: 'Limit reached' } })),
+  ];
+  for (const failure of failures) {
+    assert.equal(failure.code, 'INVALID_REQUEST'); assert.equal(failure.retryable, false);
+    assert(failure.message.includes(providerCode));
+    assert(toLlmError(JSON.parse(JSON.stringify(failure))).message.includes(providerCode));
+  }
+});
+
 test('response callbacks preserve case-insensitive request identity and retry delay across native serialization', () => {
   const error = toLlmError('provider API error (503): busy', { status: 503, headers: { 'X-Request-Id': 'req-fixture', 'Retry-After-Ms': '250', 'Retry-After': '9' } });
   assert.equal(error.providerRetryAfterMs, 250); assert.equal(error.requestId, 'req-fixture');

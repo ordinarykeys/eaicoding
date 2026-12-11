@@ -97,9 +97,14 @@ try {
     stdin: { resolveDir: root, sourcefile: 'tool-output-browser-fixture.ts', loader: 'ts', contents: [
       "import * as store from './src/services/agent/tool-output-store';",
       "import * as idb from 'idb-keyval';",
+      "import { mockIPC } from '@tauri-apps/api/mocks';",
+      "import { createSessionHistoryFixture } from './scripts/helpers/session-history-fixture.mjs';",
+      "import * as historyApi from './src/services/session-history';",
+      "const history = createSessionHistoryFixture({ storage: idb });",
+      "mockIPC((command, args) => history.invoke(command, args));",
       "import { splitChatStorage, flushChatStorage } from './src/stores/chat-storage';",
       "import * as execution from './src/services/agent/execution-store';",
-      'window.fixture = { store, idb, chat: splitChatStorage, flushChatStorage, execution };',
+      'window.fixture = { store, idb, chat: splitChatStorage, flushChatStorage, execution, history, historyApi };',
     ].join('\n') },
   });
   const script = bundle.outputFiles[0].contents;
@@ -226,17 +231,34 @@ try {
     const scan = await call(page, 'searchToolOutputs', 'cleanup', 'delete'); assert.equal(scan.coverage.totalRecords, 0);
   });
 
-  await test('production chat session deletion and all-chat removal clear only their owned tool archives', async () => {
-    const deleted = await call(page, 'archiveToolOutput', 'chat-delete', 'run', resultOf('delete-tool', 'removed with session'));
-    const kept = await call(page, 'archiveToolOutput', 'chat-keep', 'run', resultOf('keep-tool', 'kept until remove all'));
+  await test('session deletion and all-chat removal retain tool archives referenced by Git history roots', async () => {
+    const deletedResult = resultOf('delete-tool', 'retained by deleted-session history');
+    const keptResult = resultOf('keep-tool', 'retained by history after remove all');
+    const deleted = await call(page, 'archiveToolOutput', 'chat-delete', 'run', deletedResult);
+    const kept = await call(page, 'archiveToolOutput', 'chat-keep', 'run', keptResult);
     const unrelated = await call(page, 'archiveToolOutput', 'not-in-chat-index', 'run', resultOf('outside-tool', 'unrelated archive survives'));
-    const session = id => ({ id, title: id, messages: [], createdAt: 1, updatedAt: 1 });
+    const session = (id, reference) => ({ id, title: id, messages: [{ id: id + '-tool', role: 'tool', content: 'Archived observation', toolOutputRef: reference, timestamp: 1 }], createdAt: 1, updatedAt: 1 });
+    const sessions = [session('chat-delete', deleted), session('chat-keep', kept)];
+    await page.evaluate(async sessions => {
+      for (const session of sessions) {
+        await window.fixture.historyApi.captureSessionCheckpoint(session, 'D:/fixture/history-archives', session.id + '-send');
+        await window.fixture.historyApi.sealSessionHistory(session);
+      }
+    }, sessions);
     const persist = sessions => page.evaluate(async sessions => { await window.fixture.chat.setItem('eaicoding-chat', JSON.stringify({ state: { sessions, activeSessionId: sessions[0]?.id ?? null }, version: 3 })); await window.fixture.flushChatStorage(); }, sessions);
-    await persist([session('chat-delete'), session('chat-keep')]); await persist([session('chat-keep')]);
-    assert.equal((await call(page, 'readToolOutput', 'chat-delete', deleted)).status, 'missing');
+    await persist(sessions); await persist(sessions.slice(1));
+    assert.deepEqual(JSON.parse((await readAll(page, 'chat-delete', deleted)).text), deletedResult);
     assert.equal(await call(page, 'verifyToolOutput', 'chat-keep', kept), true);
     await page.evaluate(() => window.fixture.chat.removeItem('eaicoding-chat'));
-    assert.equal((await call(page, 'readToolOutput', 'chat-keep', kept)).status, 'missing');
+    assert.deepEqual(JSON.parse((await readAll(page, 'chat-keep', kept)).text), keptResult);
+    assert.equal(await page.evaluate(() => window.fixture.chat.getItem('eaicoding-chat')), null, 'Live chat index is removed independently of archive roots');
+    await page.reload(); await page.waitForFunction(() => Boolean(window.fixture));
+    const roots = await page.evaluate(() => window.fixture.historyApi.loadHistoryRoots());
+    assert.equal(roots.complete, true); assert.equal(roots.sessions.length, 4, 'Both pre and sealed snapshots remain roots after live chat removal/reload');
+    for (const [scope, reference, original] of [['chat-delete', deleted, deletedResult], ['chat-keep', kept, keptResult]]) {
+      assert(roots.sessions.some(session => session.id === scope && session.messages.some(message => message.toolOutputRef?.ref === reference.ref)), 'Retained history root references ' + scope);
+      assert.deepEqual(JSON.parse((await readAll(page, scope, reference)).text), original, 'History archive stays readable after reload');
+    }
     assert.equal(await call(page, 'verifyToolOutput', 'not-in-chat-index', unrelated), true);
     assert.equal(await page.evaluate(() => window.fixture.idb.get('browser-unrelated-sentinel')), 'keep');
   });

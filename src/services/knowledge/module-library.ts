@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { get as idbGet, set as idbSet, del as idbDel } from "idb-keyval";
 import { useSettingsStore } from "@/stores/settings";
 import { formatFneInspection, fneCoverageWarning, mapFneInspection, type FneModuleInspection } from "./fne-module-parser";
+import { JINGYI_MODEL_SIGNATURE } from "@/services/agent/knowledge/jingyi-vector-search";
 
 // ---------------------------------------------------------------------------
 // Types — used by settings store (metadata) + IndexedDB (full payload).
@@ -63,6 +64,8 @@ export interface UserModuleEntry {
   /** APIs already embedded into the vector index (live counter while status="indexing"). */
   indexedCount: number;
   hasVectorIndex: boolean;
+  /** Fingerprint of the parsed source used for the persisted index. */
+  indexSourceHash?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -79,6 +82,7 @@ export interface ModuleDeclaration {
 export interface StoredModuleIndex {
   moduleId: string;
   parsedTextHash: string;
+  cacheMetadata?: { version: number; sourceHash: string; modelSignature: string };
   apis: UserModuleApi[];
   assemblies: UserModuleAssembly[];
   declarations?: ModuleDeclaration[];
@@ -111,21 +115,51 @@ interface ParseResult {
 // ---------------------------------------------------------------------------
 
 const MODULE_INDEX_KEY_PREFIX = "eaicoding-user-module:";
+export const MODULE_INDEX_CACHE_VERSION = 1;
+const indexWrites = new Map<string, Promise<void>>();
+
+async function invalidateIndexCache(moduleId: string): Promise<void> {
+  const { evictModuleCache } = await import("@/services/knowledge/module-search");
+  evictModuleCache(moduleId);
+}
+
+function writeIndex(moduleId: string, work: () => Promise<void>): Promise<void> {
+  const operation = (indexWrites.get(moduleId) ?? Promise.resolve()).then(work);
+  const settled = operation.catch(() => {});
+  indexWrites.set(moduleId, settled);
+  void settled.then(() => { if (indexWrites.get(moduleId) === settled) indexWrites.delete(moduleId); });
+  return operation;
+}
 
 export function idbModuleKey(moduleId: string): string {
   return `${MODULE_INDEX_KEY_PREFIX}${moduleId}`;
 }
 
 export async function loadStoredIndex(moduleId: string): Promise<StoredModuleIndex | undefined> {
-  return idbGet<StoredModuleIndex>(idbModuleKey(moduleId));
+  const stored = await idbGet<StoredModuleIndex>(idbModuleKey(moduleId));
+  if (!stored || stored.moduleId !== moduleId || !Array.isArray(stored.apis) || !Array.isArray(stored.assemblies)) return undefined;
+  const metadata = stored.cacheMetadata;
+  const expectedHash = useSettingsStore.getState().userModules.find(module => module.id === moduleId)?.indexSourceHash;
+  if ((expectedHash && expectedHash !== stored.parsedTextHash) || (metadata && (metadata.version !== MODULE_INDEX_CACHE_VERSION || metadata.sourceHash !== stored.parsedTextHash))) return undefined;
+  // Legacy lexical data remains readable. Incompatible vectors are ignored in
+  // memory, without deleting the index or the user's possibly sole module copy.
+  if (stored.vectorIndex && (metadata?.modelSignature !== JINGYI_MODEL_SIGNATURE || stored.vectorIndex.model !== "Xenova/bge-small-zh-v1.5")) return { ...stored, vectorIndex: null };
+  return stored;
 }
 
-export async function saveStoredIndex(index: StoredModuleIndex): Promise<void> {
-  await idbSet(idbModuleKey(index.moduleId), index);
+export async function saveStoredIndex(index: StoredModuleIndex, isCurrent: () => boolean = () => true): Promise<void> {
+  await writeIndex(index.moduleId, async () => {
+    if (!isCurrent()) return;
+    await idbSet(idbModuleKey(index.moduleId), index);
+    await invalidateIndexCache(index.moduleId);
+  });
 }
 
 export async function removeStoredIndex(moduleId: string): Promise<void> {
-  await idbDel(idbModuleKey(moduleId));
+  await writeIndex(moduleId, async () => {
+    await idbDel(idbModuleKey(moduleId));
+    await invalidateIndexCache(moduleId);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -233,12 +267,6 @@ export async function rebuildUserModule(moduleId: string): Promise<void> {
 export async function removeUserModule(moduleId: string): Promise<void> {
   activePipelines.delete(moduleId);
   await removeStoredIndex(moduleId);
-  try {
-    const { evictModuleCache } = await import("@/services/knowledge/module-search");
-    evictModuleCache(moduleId);
-  } catch {
-    // search module not yet loaded — nothing to evict
-  }
   useSettingsStore.getState().removeUserModule(moduleId);
 }
 
@@ -288,15 +316,17 @@ async function runUploadPipeline(moduleId: string, storedPath: string): Promise<
     }
     if (!current()) return;
 
+    const sourceHash = fingerprint(parsedText);
     const stored: StoredModuleIndex = {
       moduleId,
-      parsedTextHash: fingerprint(parsedText),
+      parsedTextHash: sourceHash,
+      cacheMetadata: { version: MODULE_INDEX_CACHE_VERSION, sourceHash, modelSignature: JINGYI_MODEL_SIGNATURE },
       apis,
       assemblies,
       declarations,
       vectorIndex: null,
     };
-    await saveStoredIndex(stored);
+    await saveStoredIndex(stored, current);
     if (!current()) return;
 
     // Lexical-only ready state — agent can already search via search_user_modules
@@ -312,15 +342,8 @@ async function runUploadPipeline(moduleId: string, storedPath: string): Promise<
       indexedCount: 0,
       hasVectorIndex: false,
       lastError: null,
+      indexSourceHash: stored.parsedTextHash,
     });
-
-    // Drop any cached copy from in-flight searches so the next call sees fresh data.
-    try {
-      const { evictModuleCache } = await import("@/services/knowledge/module-search");
-      evictModuleCache(moduleId);
-    } catch {
-      // module-search may not be loaded yet; cache will be populated lazily.
-    }
 
     // Vector index — slow (model load + per-API embedding) but bounded.
     // Build in this same async task so the UI's "indexing" status reflects reality;
@@ -342,13 +365,7 @@ async function runUploadPipeline(moduleId: string, storedPath: string): Promise<
     if (vectorIndex) {
       if (!current()) return;
       const updated: StoredModuleIndex = { ...stored, vectorIndex };
-      await saveStoredIndex(updated);
-      try {
-        const { evictModuleCache } = await import("@/services/knowledge/module-search");
-        evictModuleCache(moduleId);
-      } catch {
-        // ignore — search module not yet loaded
-      }
+      await saveStoredIndex(updated, current);
     }
 
     updateEntry({

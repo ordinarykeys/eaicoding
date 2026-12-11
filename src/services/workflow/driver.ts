@@ -53,7 +53,7 @@ export function renderWorkflowPrompt(workflow: SessionWorkflow, activation: Goal
     "create_goal may infer a long-running objective from a direct human request. A resumed or reloaded goal starts disarmed; a human must resume it. "
       + "Goal tools never grant environment permissions. Mark complete only after verifying the whole objective. "
       + "Report blocked only when the same concrete condition persisted for at least 3 goal rounds. "
-      + "Use update_plan for the existing execution checklist; it is separate from the Timeline task tree and plan approval.",
+      + "Use the current Timeline task tree for multi-step work; keep progress in one plan instead of maintaining a duplicate update_plan checklist.",
   ];
   if (workflow.goal) sections.push("Current goal: " + JSON.stringify({ ...workflow.goal, activation }));
   if (isPlanMode(workflow)) sections.push(

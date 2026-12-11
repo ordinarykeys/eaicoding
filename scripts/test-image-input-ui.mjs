@@ -26,12 +26,15 @@ const entry = [
   "import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';",
   "import { Toaster } from 'sonner';",
   "import * as idb from 'idb-keyval';",
+  "import { createSessionHistoryFixture } from './scripts/helpers/session-history-fixture.mjs';",
+  "const history = createSessionHistoryFixture({ storage: idb });",
   "window.isTauri = true;",
   "const control = { requests: [], pending: [], hold: false, nativeFiles: {}, dialogPaths: [], commands: [] };",
   "const sse = value => 'data: ' + JSON.stringify(value) + '\\n\\n';",
   "const response = () => ({ status: 200, statusText: 'OK', text: sse({ id: 'image-ui-reply', object: 'chat.completion.chunk', model: 'vision-fixture', choices: [{ index: 0, delta: { role: 'assistant', content: '已查看图片。' }, finish_reason: null }] }) + sse({ id: 'image-ui-reply', object: 'chat.completion.chunk', model: 'vision-fixture', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 8, total_tokens: 108 } }) + 'data: [DONE]\\n\\n' });",
   "mockIPC((command, args) => {",
   "  control.commands.push(command);",
+  "  if (history.handles(command)) return history.invoke(command, args);",
   "  if (command === 'default_workspace') return '';",
   "  if (command === 'model_provider_status') return { 'image-ui': true };",
   "  if (command === 'deepseek_account_status') return { signedIn: false };",
@@ -64,7 +67,7 @@ const entry = [
   "settings.setState({ profiles: [profile], activeProfileId: profile.id, modelCatalogs: { [profile.id]: models }, petEnabled: false, codeWorkView: false, defaultPermissionMode: 'read-only', busyEnterBehavior: 'queue', userModules: [] });",
   "if (!chat.getState().activeSessionId) chat.getState().createSession('Image browser fixture');",
   "const fileFromPayload = payload => new File([Uint8Array.from(atob(payload.base64), value => value.charCodeAt(0))], payload.name, { type: payload.mimeType });",
-  "window.fixture = { control, chat, settings, images, idb, flushChatStorage, idbStorage, fileFromPayload,",
+  "window.fixture = { control, chat, settings, images, idb, history, flushChatStorage, idbStorage, fileFromPayload,",
   "  setModel: model => settings.setState(state => ({ profiles: state.profiles.map(item => ({ ...item, model })) })),",
   "  release: () => { control.hold = false; for (const item of control.pending.splice(0)) item.resolve(response()); },",
   "  holdBitmap: () => { const original = window.createImageBitmap; let release; const gate = new Promise(resolve => { release = resolve; }); window.createImageBitmap = async (...args) => { await gate; return original(...args); }; window.fixture.releaseBitmap = () => { window.createImageBitmap = original; release(); }; },",
@@ -219,6 +222,9 @@ try {
     await page.evaluate(() => window.fixture.release()); await waitRequests(before + 2); await waitIdle(); const next = await page.evaluate(() => window.fixture.control.requests.at(-1)); assert.equal(imageUrls(next.body).length, 2); await page.evaluate(() => window.fixture.flushChatStorage());
   });
 
+  const historyState = await page.evaluate(async () => ({ roots: await window.fixture.history.invoke('session_history_roots'), commands: window.fixture.control.commands }));
+  assert.equal(historyState.roots.complete, true); assert(historyState.roots.sessions.some(session => session.messages.some(message => message.images?.length)), 'History roots retain image-bearing pre/post sessions');
+  for (const command of ['session_history_pending_restores', 'session_history_checkpoint', 'session_history_seal']) assert(historyState.commands.includes(command), 'Production ChatView must exercise ' + command);
   assert.deepEqual(pageErrors, [], 'No unhandled browser errors'); assert.deepEqual(externalRequests, [], 'No real model or external network requests');
   console.log('PASS ' + passed + ' browser image cases; zero external requests and zero page errors');
 } catch (error) {

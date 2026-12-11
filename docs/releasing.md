@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [开发与验证](development.md) · [发布说明索引](releases/README.md)
 
-本文对应 0.2.1，命令默认从仓库根目录的 PowerShell 执行。构建只准备本地附件，Git 提交、标签和 GitHub Release 由维护者另行发布。
+本文对应 0.2.6，命令默认从仓库根目录的 PowerShell 执行。构建只准备本地附件，Git 提交、标签和 GitHub Release 由维护者另行发布。
 
 ## 构建条件
 
@@ -30,7 +30,7 @@ New-Item -ItemType Directory -Force src-tauri/resources/eagent-tools/eroot
 
 ## 同步版本与说明
 
-当前版本为 **0.2.1**。发新版本时同步维护：
+当前版本为 **0.2.6**。发新版本时同步维护：
 
 - [package.json](../package.json)的项目版本。
 - [package-lock.json](../package-lock.json)的根版本及根包条目。
@@ -68,13 +68,13 @@ npm run package:release -- --skip-build
 
 便携包使用 Tauri 的生产构建，普通 `cargo build` 不代替发布流程。便携打包会重建当前版本的便携输出子目录；其中不要放手工修改的文件。
 
-以 0.2.1 为例，完整发布命令输出：
+以 0.2.6 为例，完整发布命令输出：
 
 ```text
-release/v0.2.1/
-  EAiCoding_0.2.1_x64-setup.exe
-  EAiCoding_0.2.1_x64-portable.zip
-  EAiCoding_0.2.1_x64-portable/
+release/v0.2.6/
+  EAiCoding_0.2.6_x64-setup.exe
+  EAiCoding_0.2.6_x64-portable.zip
+  EAiCoding_0.2.6_x64-portable/
   e.zip
   RELEASE_NOTES.md
   SHA256SUMS.txt
@@ -101,9 +101,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-path.
 发布脚本为安装包、便携 ZIP、独立环境包和发布说明生成 `SHA256SUMS.txt`。可用 PowerShell 获取实际哈希，并与清单中的同名条目比较：
 
 ```powershell
-Get-FileHash release/v0.2.1/EAiCoding_0.2.1_x64-setup.exe -Algorithm SHA256
-Get-FileHash release/v0.2.1/EAiCoding_0.2.1_x64-portable.zip -Algorithm SHA256
-Get-FileHash release/v0.2.1/e.zip -Algorithm SHA256
+Get-FileHash release/v0.2.6/EAiCoding_0.2.6_x64-setup.exe -Algorithm SHA256
+Get-FileHash release/v0.2.6/EAiCoding_0.2.6_x64-portable.zip -Algorithm SHA256
+Get-FileHash release/v0.2.6/e.zip -Algorithm SHA256
 ```
 
 还应按改动范围检查产品版本、安装器与 ZIP 完整性、随包工具和运行时许可，以及实际运行行为。历史验证见各版发布说明，不把旧测试结果写成本次执行。工具链可能触发启发式检测，复核时同时提供发布来源、校验值与[第三方组件说明](../THIRD_PARTY_NOTICES.md)。

@@ -384,22 +384,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn create_unique_parse_output_dir(root: &Path) -> Result<PathBuf, String> {
-    let runs = root.join("parse-runs");
-    fs::create_dir_all(&runs).map_err(|err| format!("创建解析输出目录失败：{}", err))?;
-    for _ in 0..8 {
-        let path = runs.join(format!(
-            "{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("创建解析输出目录失败：{}", error)),
-        }
-    }
-    Err("无法分配唯一解析输出目录".into())
+fn create_unique_parse_output_dir(
+    root: &Path,
+) -> Result<crate::cache_maintenance::ParseRunLease, String> {
+    crate::cache_maintenance::ParseRunLease::create(root)
 }
 
 #[cfg(test)]
@@ -526,7 +514,8 @@ async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseRes
         .path()
         .app_local_data_dir()
         .map_err(|err| format!("获取应用数据目录失败：{}", err))?;
-    let output_dir = create_unique_parse_output_dir(&data_dir)?;
+    let mut parse_run = create_unique_parse_output_dir(&data_dir)?;
+    let output_dir = parse_run.path().to_path_buf();
     let output_path = output_dir.join("parsed.txt");
     let output_str = output_path.to_string_lossy().to_string();
 
@@ -565,6 +554,7 @@ async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseRes
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
 
+    parse_run.mark_success();
     Ok(ParseResult {
         success: true,
         output: output_content,
@@ -841,10 +831,10 @@ pub async fn export_efile_to_ecode(
     output_dir: Option<String>,
     request_id: Option<String>,
 ) -> Result<ECodeProjectResult, String> {
-    crate::task_cancel::cancellable(
-        request_id,
-        export_efile_to_ecode_inner(app, source_path, output_dir),
-    )
+    crate::task_cancel::cancellable(request_id, async {
+        let _write = crate::local_files::FILE_WRITE_LOCK.lock().await;
+        export_efile_to_ecode_inner(app, source_path, output_dir).await
+    })
     .await
 }
 
@@ -870,13 +860,8 @@ async fn export_efile_to_ecode_inner(
         _ => default_exported_ecode_dir(&app, &source)?,
     };
     ensure_parent_dir(&ecode_dir)?;
-    if ecode_dir.exists()
-        && fs::read_dir(&ecode_dir)
-            .map_err(|error| error.to_string())?
-            .next()
-            .is_some()
-    {
-        return Err("导出目录已有内容，请选择新的目录，避免覆盖现有工程".into());
+    if fs::symlink_metadata(&ecode_dir).is_ok() {
+        return Err("导出目录必须全新，请选择新的目录，避免覆盖现有工程".into());
     }
     let pending_dir = PendingDirectory::new(&ecode_dir)?;
     let input_sha256 = module_file_sha256(&source)?;
@@ -900,8 +885,9 @@ async fn export_efile_to_ecode_inner(
         && input_sha256 == module_file_sha256(&source)?;
     if success {
         if ecode_dir.exists() {
-            fs::remove_dir(&ecode_dir).map_err(|error| error.to_string())?;
+            return Err("导出目录在解析期间已创建，拒绝覆盖".into());
         }
+        crate::efile_paths::bind_source_path(&pending_dir.0, &source)?;
         fs::rename(&pending_dir.0, &ecode_dir)
             .map_err(|error| format!("保存解包工程失败：{error}"))?;
     }
@@ -924,10 +910,10 @@ pub async fn generate_efile_from_ecode(
     output_path: String,
     request_id: Option<String>,
 ) -> Result<ECodeProjectResult, String> {
-    crate::task_cancel::cancellable(
-        request_id,
-        generate_efile_from_ecode_inner(app, ecode_dir, output_path),
-    )
+    crate::task_cancel::cancellable(request_id, async {
+        let _write = crate::local_files::FILE_WRITE_LOCK.lock().await;
+        generate_efile_from_ecode_inner(app, ecode_dir, output_path).await
+    })
     .await
 }
 
@@ -962,15 +948,7 @@ async fn generate_efile_from_ecode_inner(
         });
     }
 
-    let output = if output_path.trim().is_empty() {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|err| format!("系统时间异常：{}", err))?
-            .as_millis();
-        default_generated_efile_path(&app, timestamp)?
-    } else {
-        PathBuf::from(&output_path)
-    };
+    let output = crate::efile_paths::resolve_efile_output(&ecode_dir, Some(&output_path))?;
     ensure_parent_dir(&output)?;
 
     let pending = PendingArtifact::new(&output);
@@ -1022,12 +1000,13 @@ pub async fn generate_efile_from_code(
     code: String,
     output_path: String,
     module_paths: Option<Vec<String>>,
+    work_dir: Option<String>,
     request_id: Option<String>,
 ) -> Result<ECodeProjectResult, String> {
-    crate::task_cancel::cancellable(
-        request_id,
-        generate_efile_from_code_inner(app, code, output_path, module_paths),
-    )
+    crate::task_cancel::cancellable(request_id, async {
+        let _write = crate::local_files::FILE_WRITE_LOCK.lock().await;
+        generate_efile_from_code_inner(app, code, output_path, module_paths, work_dir).await
+    })
     .await
 }
 
@@ -1036,6 +1015,7 @@ async fn generate_efile_from_code_inner(
     code: String,
     output_path: String,
     module_paths: Option<Vec<String>>,
+    work_dir: Option<String>,
 ) -> Result<ECodeProjectResult, String> {
     let detected = detect_eagent_tools(app.clone());
 
@@ -1043,12 +1023,17 @@ async fn generate_efile_from_code_inner(
         .duration_since(UNIX_EPOCH)
         .map_err(|err| format!("系统时间异常：{}", err))?
         .as_millis();
-    let work_dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|err| format!("获取应用数据目录失败：{}", err))?
-        .join("generated-ecode")
-        .join(format!("project-{}", timestamp));
+    let work_dir = match work_dir.filter(|path| !path.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => app
+            .path()
+            .app_local_data_dir()
+            .map_err(|err| format!("获取应用数据目录失败：{}", err))?
+            .join("generated-ecode")
+            .join(format!("project-{}", timestamp)),
+    };
+    ensure_parent_dir(&work_dir)?;
+    fs::create_dir(&work_dir).map_err(|error| format!("生成源码目录必须全新：{error}"))?;
 
     crate::epackager::create_project(&work_dir, "控制台程序", false)?;
     let code = normalize_e_code_for_template(&code);
@@ -1085,6 +1070,7 @@ async fn generate_efile_from_code_inner(
         output_path
     };
 
+    crate::efile_paths::bind_source_path(&work_dir, Path::new(&output_path))?;
     let mut result =
         generate_efile_from_ecode_inner(app, work_dir.to_string_lossy().to_string(), output_path)
             .await?;
@@ -1117,18 +1103,25 @@ pub async fn generate_gui_project(
     project: crate::gui_project::GuiProject,
     output_path: Option<String>,
     module_paths: Option<Vec<String>>,
+    work_dir: Option<String>,
     request_id: Option<String>,
 ) -> Result<GuiProjectResult, String> {
     crate::task_cancel::cancellable(request_id, async {
+        let _write = crate::local_files::FILE_WRITE_LOCK.lock().await;
         project.validate()?;
         let tools = detect_eagent_tools(app.clone());
         let id = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
-        let work_dir = app
-            .path()
-            .app_local_data_dir()
-            .map_err(|e| e.to_string())?
-            .join("generated-ecode")
-            .join(format!("gui-{}", id));
+        let work_dir = match work_dir.filter(|path| !path.trim().is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => app
+                .path()
+                .app_local_data_dir()
+                .map_err(|error| error.to_string())?
+                .join("generated-ecode")
+                .join(format!("gui-{}", id)),
+        };
+        ensure_parent_dir(&work_dir)?;
+        fs::create_dir(&work_dir).map_err(|error| format!("生成源码目录必须全新：{error}"))?;
         let layout_path = crate::gui_project::write_gui_project(&work_dir, &project)?;
         let library_binding = if project.backend == "exui" {
             let root = tools
@@ -1184,10 +1177,10 @@ pub async fn compile_efile(
     module_paths: Option<Vec<String>>,
     request_id: Option<String>,
 ) -> Result<CompileResult, String> {
-    crate::task_cancel::cancellable(
-        request_id,
-        compile_efile_inner(app, source_path, output_path, static_link, module_paths),
-    )
+    crate::task_cancel::cancellable(request_id, async {
+        let _write = crate::local_files::FILE_WRITE_LOCK.lock().await;
+        compile_efile_inner(app, source_path, output_path, static_link, module_paths).await
+    })
     .await
 }
 
@@ -1374,9 +1367,11 @@ mod tests {
             .join(format!("parse-runs-{:016x}", rand::random::<u64>()));
         let first = super::create_unique_parse_output_dir(&root).unwrap();
         let second = super::create_unique_parse_output_dir(&root).unwrap();
-        assert_ne!(first, second);
-        fs::write(first.join("parsed.txt"), b"prior output").unwrap();
-        assert!(!second.join("parsed.txt").exists());
+        assert_ne!(first.path(), second.path());
+        fs::write(first.path().join("parsed.txt"), b"prior output").unwrap();
+        assert!(!second.path().join("parsed.txt").exists());
+        drop(first);
+        drop(second);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -95,6 +95,7 @@ export function mountTimelineReports(): () => void {
   const unregister = registerTimelineSummarizer(summarizer)
   const syncSchedulers = () => {
     const active = new Set(useChatStore.getState().sessions.filter(session => {
+      if (session.archivedAt !== undefined) return false
       const state = getTimeline(session.id)
       return state.settings.reportsEnabled && state.activity.open !== null
     }).map(session => session.id))

@@ -1,4 +1,8 @@
 import { webTools } from "./web-tools";
+import { bindHistorySignal, invokeHistoryNative, prepareScopeHistory, withHistoryOperation } from '@/services/session-history';
+import { batchEditTools } from './batch-edit-tools';
+import { windowControlTools } from './window-control-tools';
+import { useChatStore } from '@/stores/chat';
 import { toolOutputTools } from "./tool-output-tools";
 import { checkToolPaths, checkScopedPaths, grantSelectedPath, extensionRequest, toolPermissionPaths } from './extensions';
 import { bindPermissionSignal, effectivePermissionMode, registerPermissionScope, withAgentPermission, type PermissionApprovalContext } from '@/services/permissions';
@@ -30,7 +34,10 @@ import {
 // ---------------------------------------------------------------------------
 // Native invocation metadata comes from the executor signal, never model arguments.
 function invokeTask<T = unknown>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
-  return nativeInvokeTask<T>(command, withAgentPermission(args, signal), signal);
+  const permission = withAgentPermission({}, signal);
+  return invokeHistoryNative(command, args, signal, (resolved, protectedWrite) => protectedWrite
+    ? invoke<T>(command, { ...resolved, ...permission })
+    : nativeInvokeTask<T>(command, { ...resolved, ...permission }, signal));
 }
 
 // Backend response shapes (mirror Rust structs in src-tauri/src/*).
@@ -2597,8 +2604,8 @@ const readFile: RegisteredTool = {
     name: "read_file",
     description:
       "读取本地文件内容，自动识别 UTF-8 / GBK 编码（易语言文件通常为 GBK）。" +
-      "适用于 .epl .txt .xml .ini .json .csv .log .md，以及 e-packager 的 src/*.txt 源码、src/*.xml 窗口（兼容旧 .e.txt）。" +
-      "当用户提到文本文件路径时，先用此工具读取内容再分析；对于 .e / .ec 二进制工程文件，应改用 parse_efile。",
+      "适用于 .epl .txt .xml .ini .json .csv .log .md，以及 e-packager 的 src/*.txt 源码（兼容旧 .e.txt）。" +
+      "窗口控件 XML 用 read_window_controls 分页查看结构与 code_hash，避免读取或重传 base64 长行。其他文本先读取再分析；对于 .e / .ec 二进制工程文件，应改用 parse_efile。",
     parameters: {
       type: "object",
       properties: {
@@ -2956,7 +2963,7 @@ const exportECode: RegisteredTool = {
         },
         output_path: {
           type: "string",
-          description: "可选输出目录，留空时使用默认 AppLocalData/ecode/<name>。",
+          description: "可选新建文本工程目录；留空时使用设置的源码生成目录或默认 AppLocalData/ecode/<name>。已有 .e 的回编目标仍为原路径。",
           nullable: true,
         },
       },
@@ -2977,13 +2984,14 @@ const exportECode: RegisteredTool = {
     const readableFiles = collectReadableECodeFiles(result.files);
     return {
       success: result.success,
+      source_path: result.source_path ?? targetPath,
       ecode_dir: result.ecode_dir,
       output_path: result.output_path ?? result.ecode_dir,
       files: result.files.slice(0, 50),
       readable_files: readableFiles,
       recommended_read_order: readableFiles.slice(0, 8),
       note:
-        "按任务需要选择后续操作：可直接读取相关 src/*.txt 源码和 src/*.xml 窗口，也可用 summarize_ecode_project 查看地图或 analyze_ecode_project 做质量分析；推荐读取顺序仅供参考。project/_meta.json 与隐藏 native bin/maps/identity 由后端自动维护，不能凭空改 ID，也不要删除。旧文本工程可读取分析，回编前须从原 .e 重新导出为新格式。",
+        "按任务需要选择后续操作：相关 src/*.txt 源码用 read_file，窗口 XML 用 read_window_controls → preview_window_control_edit → edit_window_controls；删除或改名前先查代码引用，提交后按需 build_ecode_project 回包验证。也可用 summarize_ecode_project 查看地图或 analyze_ecode_project 做质量分析。project/_meta.json 与隐藏 native bin/maps/identity 由后端自动维护，不能凭空改 ID，也不要删除。旧文本工程可读取分析，回编前须从原 .e 重新导出为新格式。",
       file_count: result.files.length,
       stderr: trimOutput(result.stderr, 1500),
     };
@@ -3131,7 +3139,7 @@ const generateEFileFromECode: RegisteredTool = {
         },
         output_path: {
           type: "string",
-          description: "可选 .e 输出路径，留空时使用默认临时目录。",
+          description: "可选 .e 输出路径；留空时已有来源按原路径原名覆盖，无来源则使用稳定工程名.e。只有用户明确另存时才传新路径。",
           nullable: true,
         },
       },
@@ -3141,12 +3149,10 @@ const generateEFileFromECode: RegisteredTool = {
   executor: async (args, ctx) => {
     const ecodeDir = readString(args, "ecode_dir");
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
-    const outputPath =
-      readString(args, "output_path") ??
-      makeConfiguredEFilePath(ecodeDir);
+    const outputPath = readString(args, "output_path") ?? "";
     const result = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
       ecodeDir,
-      outputPath: outputPath ?? "",
+      outputPath,
     }, ctx.signal);
     return {
       success: result.success,
@@ -3178,7 +3184,7 @@ const generateEFileFromCode: RegisteredTool = {
         },
         output_path: {
           type: "string",
-          description: "可选 .e 输出路径，留空时使用默认临时目录。",
+          description: "可选新建 .e 输出路径，留空时使用设置的源码生成目录或应用默认目录。",
           nullable: true,
         },
         module_paths: {
@@ -3255,7 +3261,7 @@ const inspectSupportLibrary: RegisteredTool = {
 const generateGuiProject: RegisteredTool = {
   definition: {
     name: "generate_gui_project",
-    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时可使用；需要可运行程序或编译验证时再调用 compile_efile。禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回配套FNE身份，使用默认静态链接；编译会在EXE旁放置同版本运行核心，发布时需一同携带。已有 GUI 工程可修改 src/<窗口程序集>.txt 事件代码及 src/<窗口>.xml 原生窗口，再按需 build_ecode_project；project/_meta.json 与隐藏 native 身份映射由后端维护，禁止手改 ID。",
+    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时可使用；需要可运行程序或编译验证时再调用 compile_efile。禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回配套FNE身份，使用默认静态链接；编译会在EXE旁放置同版本运行核心，发布时需一同携带。已有 GUI 工程事件代码可修改 src/<窗口程序集>.txt；原生/EXUI 窗口 XML 使用 read_window_controls → preview_window_control_edit → edit_window_controls，删除/改名前先查代码引用，再按需 build_ecode_project 回包验证；project/_meta.json 与隐藏 native 身份映射由后端维护，禁止手改 ID。",
     parameters: { type: "object", properties: {
       project: { type: "object", properties: { backend: { type: "string", enum: ["native", "exui"], default: "native", description: "窗口后端；用户指定 EXUI 时选择 exui，使用经核对的支持库。" }, windows: { type: "array", items: {
         type: "object", properties: {
@@ -3271,7 +3277,7 @@ const generateGuiProject: RegisteredTool = {
           }, required: ["name", "type", "left", "top", "width", "height"] } },
         }, required: ["name", "title", "width", "height", "controls"],
       } } }, required: ["windows"] },
-      output_path: { type: "string", description: "可选 .e 输出路径。" },
+      output_path: { type: "string", description: "可选新建 .e 输出路径，留空时使用设置的源码生成目录或应用默认目录。" },
       module_paths: { type: "array", items: { type: "string" }, description: "可选 .ec 模块或已上传 .fne 支持库路径，生成时自动写入项目依赖。" },
     }, required: ["project"] },
   },
@@ -3373,7 +3379,7 @@ const buildECodeProject: RegisteredTool = {
         },
         source_output_path: {
           type: "string",
-          description: "可选 .e 输出路径；留空时使用默认临时目录。",
+          description: "可选 .e 输出路径；留空时已有来源按原路径原名覆盖，无来源则使用稳定工程名.e。只有用户明确另存时才传新路径。",
           nullable: true,
         },
         exe_output_path: {
@@ -3399,9 +3405,7 @@ const buildECodeProject: RegisteredTool = {
   executor: async (args, ctx): Promise<ECodeProjectBuildResult> => {
     const ecodeDir = readString(args, "ecode_dir");
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
-    const sourceOutputPath =
-      readString(args, "source_output_path") ??
-      makeConfiguredEFilePath(ecodeDir);
+    const sourceOutputPath = readString(args, "source_output_path") ?? "";
     const exeOutputPath = readString(args, "exe_output_path");
     const staticLink = readBoolean(args, "static_link", true);
     const modulePaths = [
@@ -3412,7 +3416,7 @@ const buildECodeProject: RegisteredTool = {
 
     const generated = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
       ecodeDir,
-      outputPath: sourceOutputPath ?? "",
+      outputPath: sourceOutputPath,
     }, ctx.signal);
 
     if (!generated.success || !generated.output_path) {
@@ -3534,7 +3538,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
 
     const generated = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
       ecodeDir: exported.ecode_dir,
-      outputPath: makeConfiguredEFilePath(exported.ecode_dir) ?? "",
+      outputPath: joinLocalPath(joinLocalPath(exported.ecode_dir, ".eagent"), "artifacts\\baseline.e"),
     }, ctx.signal);
 
     if (!generated.success || !generated.output_path) {
@@ -3958,7 +3962,7 @@ const applySearchReplace: RegisteredTool = {
       "用 SEARCH/REPLACE 精确修改文本文件，支持大文件；必须传 read_file 返回的 code_hash 为 expected_hash，源码变化时拒绝覆盖。" +
       "【使用规则】(1) 调用前先用 read_file 分页读取目标片段及上下文，再构造补丁。" +
       "(2) SEARCH 必须包含足够上下文，在文件中只匹配一处；如果工具返回'匹配多处'或'匹配不到'，说明上下文不够或对不上，应继续 read_file 再扩大上下文重试。" +
-      "(3) 不要整文件覆盖（除非目标文件很小或用户明确要求重写），那种场景请改用 save_text_file。",
+      "(3) 不要整文件覆盖（除非目标文件很小或用户明确要求重写），那种场景请改用 save_text_file。窗口控件 XML 使用 read_window_controls → preview_window_control_edit → edit_window_controls，不用文本补丁重传 base64 或插入 XML 注释。",
     parameters: {
       type: "object",
       properties: {
@@ -4085,6 +4089,8 @@ const pickSavePath: RegisteredTool = {
 // ---------------------------------------------------------------------------
 
 export const TOOL_REGISTRY: Record<string, RegisteredTool> = {
+  ...Object.fromEntries(batchEditTools.map(tool => [tool.definition.name, tool])),
+  ...Object.fromEntries(windowControlTools.map(tool => [tool.definition.name, tool])),
   ...Object.fromEntries(webTools.map(tool => [tool.definition.name, tool])),
   ...Object.fromEntries(toolOutputTools.map(tool => [tool.definition.name, tool])),
   [listWorkspaceFiles.definition.name]: listWorkspaceFiles,
@@ -4124,7 +4130,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = Object.values(TOOL_REGISTRY).m
  *  even for invalid tool names — this lets the model see the failure on the
  *  next turn and recover (instead of crashing the whole run). */
 const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "read_tool_output", "search_tool_outputs", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
-export const isReadOnlyTool = (name: string, extensions?: Record<string, RegisteredTool>) => extensions?.[name]?.readOnly ?? READ_ONLY_TOOLS.has(name);
+export const isReadOnlyTool = (name: string, extensions?: Record<string, RegisteredTool>) => extensions?.[name]?.readOnly ?? TOOL_REGISTRY[name]?.readOnly ?? READ_ONLY_TOOLS.has(name);
 
 const TOOL_EXEC_TIMEOUT_MS = 420_000;
 
@@ -4158,6 +4164,7 @@ export async function executeTool(
   const baseExecutor = entry.executor;
   let permissionCallId: string | undefined;
   let unbindPermission: (() => void) | undefined;
+  let unbindHistory: (() => void) | undefined;
   try {
     throwIfAborted(controller.signal);
     args = structuredClone(args);
@@ -4176,7 +4183,7 @@ export async function executeTool(
       const unconfined = entry.unconfined ?? (!readOnly && !['save_text_file', 'apply_search_replace', 'pick_save_path'].includes(toolName));
       scopeDecision = await extensionRequest({ operation: 'scope.call.open', scopeId: ctx.scopeId, callId: permissionCallId, toolName, arguments: args, readOnly, unconfined, paths, runtimeRequest: entry.permissionRequest?.(args) }, controller.signal);
     }
-    const sourceApproval = ctx.requireSourceApproval && ['save_text_file', 'apply_search_replace'].includes(toolName);
+    const sourceApproval = ctx.requireSourceApproval && ['save_text_file', 'apply_search_replace', 'apply_batch_edit', 'edit_window_controls'].includes(toolName) && args.dry_run !== true;
     if (scopeDecision.approvalRequired || sourceApproval) {
       const sourceRequest = sourceApproval ? ctx.sourceApprovalRequest : undefined;
       const scopeReason = scopeDecision.approvalRequired ? scopeDecision.reason ?? '本次调用需要权限确认' : undefined;
@@ -4205,8 +4212,18 @@ export async function executeTool(
       if (ctx.scopeId) await extensionRequest({ operation: 'scope.update', scopeId: ctx.scopeId, permissionMode: currentMode }, controller.signal);
       throw new Error('权限或规划状态已改变，原调用许可失效');
     }
+    unbindHistory = bindHistorySignal(controller.signal, ctx.sessionId);
+    const execute = () => baseExecutor(args, { ...ctx, permissionMode: mode, readOnly: mode === 'read-only', signal: controller.signal });
+    const backgroundWrite = !!ctx.scopeId && ['run_command', 'run_tests', 'start_command', 'terminal_open', 'terminal_write', 'write_job_input'].includes(toolName);
+    const markBroadChanges = (context: { sessionId: string; checkpointId: string }) => {
+      const store = useChatStore.getState();
+      const message = store.sessions.find(item => item.id === context.sessionId)?.messages.find(item => item.historyCheckpointId === context.checkpointId);
+      if (message) store.updateMessage(context.sessionId, message.id, { historyBroadChanges: true });
+    };
+    if (backgroundWrite && ctx.scopeId) await prepareScopeHistory(ctx.scopeId, ctx.sessionId, ctx.workspaceRoot, controller.signal, markBroadChanges);
+    const broadWrite = !readOnly && !backgroundWrite && !['cancel_job', 'terminal_close'].includes(toolName) && (toolName === 'run_command' || toolName === 'run_tests' || Boolean(ctx.extensionTools?.[toolName]));
     const content = await Promise.race([
-      baseExecutor(args, { ...ctx, permissionMode: mode, readOnly: mode === 'read-only', signal: controller.signal }),
+      broadWrite ? withHistoryOperation(ctx.sessionId, crypto.randomUUID(), ctx.workspaceRoot ? [ctx.workspaceRoot] : [], execute, markBroadChanges, controller.signal) : execute(),
       new Promise<never>((_, reject) => {
         controller.signal.addEventListener("abort", () => reject(abortError()), { once: true });
         timeoutId = setTimeout(
@@ -4218,16 +4235,19 @@ export async function executeTool(
         );
       }),
     ]);
-    const mutation = content && typeof content === "object" && "source_change" in content
+    const mutation = content && typeof content === "object" && ("source_change" in content || "source_changes" in content)
       ? content as Record<string, unknown> : null;
     const sourceChange = mutation?.source_change as ToolResult["sourceChange"] | null | undefined;
-    const observation = mutation ? Object.fromEntries(Object.entries(mutation).filter(([key]) => key !== "source_change")) : content;
+    const sourceChanges = mutation?.dry_run !== true && mutation?.success !== false && Array.isArray(mutation?.source_changes)
+      ? mutation.source_changes.filter(change => change && typeof change === 'object' && change.content_omitted !== true) as ToolResult['sourceChanges'] : undefined;
+    const observation = mutation ? Object.fromEntries(Object.entries(mutation).filter(([key]) => key !== "source_change" && (key !== "source_changes" || mutation.dry_run === true))) : content;
     return {
       toolCallId,
       toolName,
       ok: true,
       content: observation,
       ...(sourceChange ? { sourceChange } : {}),
+      ...(sourceChanges?.length ? { sourceChanges } : {}),
       durationMs: Date.now() - startedAt,
     };
   } catch (err) {
@@ -4243,6 +4263,7 @@ export async function executeTool(
   } finally {
     if (permissionCallId && ctx.scopeId) { try { await extensionRequest({ operation: 'scope.call.close', scopeId: ctx.scopeId, callId: permissionCallId }); } catch { /* The run scope may already have closed on cancellation. */ } }
     unbindPermission?.();
+    unbindHistory?.();
     ctx.signal?.removeEventListener("abort", cancel);
     if (timeoutId !== undefined) {
       clearTimeout(timeoutId);

@@ -21,7 +21,7 @@ export const timelineToolDescriptions = [
     name: 'timeline_tasks',
     description: 'Patch tasks in one tree. Send parents and children in the same batch when adding a branch. Groups derive status and progress from their leaves. The batch is atomic and omitted tasks and fields stay unchanged.',
     parameters: { properties: {
-      tree: { description: 'Existing tree ID. Defaults to the selected tree. The write selects this tree.' },
+      tree: { description: 'Optional existing tree ID. Omit to use the selected tree. The write selects this tree.' },
       tasks: {
         description: 'Nonempty batch. New tasks need id and title; updates need id and changed fields.',
         items: { properties: {
@@ -41,15 +41,15 @@ export const timelineToolDescriptions = [
   },
   {
     name: 'timeline_pull',
-    description: 'Check what remains before closing the current goal. Returns active or pending leaves in priority order, or blocked leaves if none are runnable. Paused leaves are counted but never suggested.',
+    description: 'Read a saved-state snapshot of what remains before closing the current goal; this does not wait or start work. Returns active or pending leaves in priority order, or blocked leaves if none are runnable. Recheck blockers once and record the result. Paused leaves are counted but never suggested.',
     parameters: { properties: {
-      tree: { description: 'Existing tree for the current goal; defaults to the selected tree. Does not select it.' },
-      limit: { description: 'Maximum suggestions. Default 12. hasMore indicates more candidates in the same category.' },
+      tree: { description: 'Optional existing tree for the current goal. Omit to use the selected tree. Does not select it.' },
+      limit: { description: 'Maximum suggestions. Omit to use the default 12. hasMore indicates more candidates in the same category.' },
     } },
   },
   {
     name: 'timeline_read',
-    description: 'Read the selected plan, its discussions, and up to three recent reports. Filter by task for details or status for a short leaf list. Read a report or discussion by ID with report or annotation alone. Omit unused filters.',
+    description: 'Read a saved-state snapshot of the selected plan, its discussions, and up to three recent reports; this does not wait for changes. Filter by task for details or status for a short leaf list. Read a report or discussion by ID with report or annotation alone. Omit unused filters and repeat only after a relevant change.',
     parameters: { properties: {
       tree: { description: 'Optional existing tree ID to inspect without selecting it.' },
       task: { description: 'Task ID in that tree. Returns its details, metrics, and discussions alongside the plan and report overview.' },

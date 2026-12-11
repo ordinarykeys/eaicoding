@@ -35,7 +35,10 @@ pub struct ProjectSnapshot {
 struct StoredFile {
     #[serde(flatten)]
     manifest: ProjectSnapshotFile,
-    content_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_base64: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredSnapshot {
@@ -46,6 +49,8 @@ struct StoredSnapshot {
     file_count: usize,
     total_bytes: u64,
     complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
     files: Vec<StoredFile>,
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -407,7 +412,22 @@ fn summary(snapshot: &StoredSnapshot) -> ProjectSnapshot {
         files: snapshot.files.iter().map(|f| f.manifest.clone()).collect(),
     }
 }
+#[cfg(test)]
 fn create_snapshot(request: ProjectSnapshotRequest) -> Result<ProjectSnapshot, String> {
+    create_snapshot_in_context(request, None)
+}
+
+fn create_snapshot_with_git(
+    request: ProjectSnapshotRequest,
+    data_root: &Path,
+) -> Result<ProjectSnapshot, String> {
+    create_snapshot_in_context(request, Some(data_root))
+}
+
+fn create_snapshot_in_context(
+    request: ProjectSnapshotRequest,
+    data_root: Option<&Path>,
+) -> Result<ProjectSnapshot, String> {
     workflow_id(&request.workflow_id)?;
     let root = canonical_root(&request.project_dir)?;
     let path = request
@@ -416,6 +436,22 @@ fn create_snapshot(request: ProjectSnapshotRequest) -> Result<ProjectSnapshot, S
         .map(|s| snapshot_path(&root, s))
         .transpose()?;
     let contents = collect_files(&root)?;
+    let (repository, oids) = if path.is_some() {
+        match data_root {
+            Some(data_root) => {
+                let (repository, oids) = crate::session_history::store_snapshot_blobs(
+                    data_root,
+                    &path_string(&root),
+                    &request.workflow_id,
+                    &contents,
+                )?;
+                (Some(repository), oids)
+            }
+            None => (None, BTreeMap::new()),
+        }
+    } else {
+        (None, BTreeMap::new())
+    };
     let mut records = Vec::with_capacity(contents.len());
     let mut total = 0;
     for (relative, bytes) in contents {
@@ -423,11 +459,24 @@ fn create_snapshot(request: ProjectSnapshotRequest) -> Result<ProjectSnapshot, S
         records.push(StoredFile {
             manifest: ProjectSnapshotFile {
                 absolute_path: path_string(&root.join(&relative)),
-                relative_path: relative,
+                relative_path: relative.clone(),
                 bytes: bytes.len() as u64,
                 hash: hash_bytes(&bytes),
             },
-            content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            git_oid: if repository.is_some() {
+                Some(
+                    oids.get(&relative)
+                        .ok_or_else(|| format!("snapshot_blob_missing:{relative}"))?
+                        .clone(),
+                )
+            } else {
+                None
+            },
+            content_base64: if repository.is_none() && path.is_some() {
+                Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+            } else {
+                None
+            },
         });
     }
     let mut stored = StoredSnapshot {
@@ -438,6 +487,7 @@ fn create_snapshot(request: ProjectSnapshotRequest) -> Result<ProjectSnapshot, S
         file_count: records.len(),
         total_bytes: total,
         complete: true,
+        repository,
         files: records,
     };
     stored.root_hash = root_hash(
@@ -452,22 +502,61 @@ fn create_snapshot(request: ProjectSnapshotRequest) -> Result<ProjectSnapshot, S
         if bytes.len() as u64 > MAX_JSON_BYTES {
             return Err("snapshot_serialized_limit".into());
         }
-        fs::create_dir_all(path.parent().ok_or("snapshot_path_invalid")?)
-            .map_err(|e| e.to_string())?;
-        reject_links(&path)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| format!("snapshot_create_conflict:{e}"))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("snapshot_write:{e}"))?;
+        write_snapshot_manifest(&path, &bytes)?;
     }
     Ok(summary(&stored))
 }
+struct SnapshotTemporaryFile(PathBuf);
+
+impl Drop for SnapshotTemporaryFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn write_snapshot_manifest(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    reject_links(path)?;
+    fs::create_dir_all(path.parent().ok_or("snapshot_path_invalid")?)
+        .map_err(|e| format!("snapshot_create_parent:{e}"))?;
+    reject_links(path)?;
+    let temp = path.with_file_name(format!(
+        ".snapshot-{}-{}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| format!("snapshot_create_temp:{e}"))?;
+    let temporary = SnapshotTemporaryFile(temp);
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    written.map_err(|e| format!("snapshot_write:{e}"))?;
+    reject_links(path)?;
+    // A same-directory hard link atomically publishes the complete manifest and
+    // fails if the destination already exists, unlike a replacing rename.
+    fs::hard_link(&temporary.0, path).map_err(|e| format!("snapshot_create_conflict:{e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
 fn load_snapshot(
     request: &ProjectSnapshotIdentityRequest,
+) -> Result<(PathBuf, ProjectSnapshot, FileBytes), String> {
+    load_snapshot_in_context(request, None)
+}
+
+fn load_snapshot_with_git(
+    request: &ProjectSnapshotIdentityRequest,
+    data_root: &Path,
+) -> Result<(PathBuf, ProjectSnapshot, FileBytes), String> {
+    load_snapshot_in_context(request, Some(data_root))
+}
+
+fn load_snapshot_in_context(
+    request: &ProjectSnapshotIdentityRequest,
+    data_root: Option<&Path>,
 ) -> Result<(PathBuf, ProjectSnapshot, FileBytes), String> {
     workflow_id(&request.workflow_id)?;
     let root = canonical_root(&request.project_dir)?;
@@ -487,6 +576,20 @@ fn load_snapshot(
     if stored.file_count != stored.files.len() || stored.file_count > MAX_FILES {
         return Err("snapshot_file_count_invalid".into());
     }
+    let repository = stored
+        .repository
+        .as_ref()
+        .map(|repository| {
+            let data_root = data_root.ok_or("snapshot_repository_context_required")?;
+            let expected =
+                crate::session_history::snapshot_repository_path(data_root, &path_string(&root))?;
+            if repository != &expected {
+                return Err("snapshot_repository_mismatch".to_string());
+            }
+            reject_links(Path::new(&expected))?;
+            Ok(expected)
+        })
+        .transpose()?;
     let mut total = 0u64;
     let mut contents = BTreeMap::new();
     let mut keys = BTreeSet::new();
@@ -502,9 +605,7 @@ fn load_snapshot(
         if !keys.insert(identity_key(&file.relative_path)) {
             return Err(format!("snapshot_duplicate:{}", file.relative_path));
         }
-        if file.bytes > MAX_FILE_BYTES
-            || record.content_base64.len() as u64 != (file.bytes + 2) / 3 * 4
-        {
+        if file.bytes > MAX_FILE_BYTES {
             return Err("snapshot_content_size_invalid".into());
         }
         total = total
@@ -513,9 +614,25 @@ fn load_snapshot(
         if total > MAX_TOTAL_BYTES {
             return Err("snapshot_total_limit".into());
         }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&record.content_base64)
-            .map_err(|e| format!("snapshot_content_invalid:{e}"))?;
+        let bytes = if let Some(oid) = &record.git_oid {
+            let repository = repository.as_deref().ok_or("snapshot_repository_missing")?;
+            crate::session_history::read_snapshot_blob(repository, oid)
+                .map_err(|e| format!("snapshot_blob_invalid:{}:{e}", file.relative_path))?
+        } else {
+            if repository.is_some() {
+                return Err(format!("snapshot_blob_missing:{}", file.relative_path));
+            }
+            let encoded = record
+                .content_base64
+                .as_deref()
+                .ok_or("snapshot_content_missing")?;
+            if encoded.len() as u64 != (file.bytes + 2) / 3 * 4 {
+                return Err("snapshot_content_size_invalid".into());
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| format!("snapshot_content_invalid:{e}"))?
+        };
         if bytes.len() as u64 != file.bytes || hash_bytes(&bytes) != file.hash {
             return Err(format!("snapshot_content_corrupt:{}", file.relative_path));
         }
@@ -609,11 +726,12 @@ fn atomic_write(
 }
 #[cfg(test)]
 fn restore_snapshot(request: ProjectRestoreRequest) -> Result<ProjectRestoreResult, String> {
-    restore_snapshot_checked(request, || false)
+    restore_snapshot_checked(request, None, || false)
 }
 
 fn restore_snapshot_checked(
     request: ProjectRestoreRequest,
+    data_root: Option<&Path>,
     cancelled: impl Fn() -> bool,
 ) -> Result<ProjectRestoreResult, String> {
     if cancelled() {
@@ -624,7 +742,7 @@ fn restore_snapshot_checked(
         snapshot_path: request.snapshot_path,
         workflow_id: request.workflow_id,
     };
-    let (root, _, originals) = load_snapshot(&identity)?;
+    let (root, _, originals) = load_snapshot_in_context(&identity, data_root)?;
     let current = collect_files(&root)?;
     let mut expected = BTreeMap::new();
     for item in request.expected_current_hashes {
@@ -714,8 +832,16 @@ fn source_text(relative: &str, bytes: Option<&Vec<u8>>) -> Result<Option<String>
         Err(_) => encoding_rs::GBK.decode(bytes).0.into_owned(),
     }))
 }
+#[cfg(test)]
 fn diff_snapshot(request: ProjectSnapshotIdentityRequest) -> Result<ProjectSnapshotDiff, String> {
-    let (root, snapshot, originals) = load_snapshot(&request)?;
+    diff_snapshot_in_context(request, None)
+}
+
+fn diff_snapshot_in_context(
+    request: ProjectSnapshotIdentityRequest,
+    data_root: Option<&Path>,
+) -> Result<ProjectSnapshotDiff, String> {
+    let (root, snapshot, originals) = load_snapshot_in_context(&request, data_root)?;
     let current = collect_files(&root)?;
     let mut changes = Vec::new();
     let mut text_bytes = 0;
@@ -794,37 +920,58 @@ async fn locked_snapshot_task<T: Send + 'static>(
     .await
 }
 
+fn snapshot_data_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path()
+        .app_local_data_dir()
+        .map_err(|e| format!("snapshot_data_root:{e}"))
+}
+
 #[tauri::command]
 pub async fn snapshot_project(
+    app: tauri::AppHandle,
     request: ProjectSnapshotRequest,
     request_id: Option<String>,
 ) -> Result<ProjectSnapshot, String> {
-    locked_snapshot_task(request_id, move |_| create_snapshot(request)).await
+    let data_root = snapshot_data_root(&app)?;
+    locked_snapshot_task(request_id, move |_| {
+        create_snapshot_with_git(request, &data_root)
+    })
+    .await
 }
 #[tauri::command]
 pub async fn read_project_snapshot(
+    app: tauri::AppHandle,
     request: ProjectSnapshotIdentityRequest,
     request_id: Option<String>,
 ) -> Result<ProjectSnapshot, String> {
+    let data_root = snapshot_data_root(&app)?;
     locked_snapshot_task(request_id, move |_| {
-        load_snapshot(&request).map(|(_, snapshot, _)| snapshot)
+        load_snapshot_with_git(&request, &data_root).map(|(_, snapshot, _)| snapshot)
     })
     .await
 }
 #[tauri::command]
 pub async fn diff_project_snapshot(
+    app: tauri::AppHandle,
     request: ProjectSnapshotIdentityRequest,
     request_id: Option<String>,
 ) -> Result<ProjectSnapshotDiff, String> {
-    locked_snapshot_task(request_id, move |_| diff_snapshot(request)).await
+    let data_root = snapshot_data_root(&app)?;
+    locked_snapshot_task(request_id, move |_| {
+        diff_snapshot_in_context(request, Some(&data_root))
+    })
+    .await
 }
 #[tauri::command]
 pub async fn restore_project_snapshot(
+    app: tauri::AppHandle,
     request: ProjectRestoreRequest,
     request_id: Option<String>,
 ) -> Result<ProjectRestoreResult, String> {
+    let data_root = snapshot_data_root(&app)?;
     locked_snapshot_task(request_id, move |cancelled| {
-        restore_snapshot_checked(request, || {
+        restore_snapshot_checked(request, Some(&data_root), || {
             cancelled.load(std::sync::atomic::Ordering::Acquire)
         })
     })
@@ -886,6 +1033,242 @@ mod tests {
 
     fn cleanup(root: &Path) {
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn identity(root: &Path, snapshot: &Path) -> ProjectSnapshotIdentityRequest {
+        ProjectSnapshotIdentityRequest {
+            project_dir: path_string(root),
+            snapshot_path: path_string(snapshot),
+            workflow_id: "wf1".into(),
+        }
+    }
+
+    fn make_git_snapshot(root: &Path, snapshot: &Path, data_root: &Path) -> ProjectSnapshot {
+        create_snapshot_with_git(
+            ProjectSnapshotRequest {
+                project_dir: path_string(root),
+                snapshot_path: Some(path_string(snapshot)),
+                workflow_id: "wf1".into(),
+            },
+            data_root,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn git_manifest_is_lightweight_and_restores_original_binary_bytes() {
+        let (root, snapshot) = fixture();
+        let data_root = root.join(".eagent/test-app-local");
+        fs::write(root.join("资源/large.bin"), vec![173; 8_000_001]).unwrap();
+        let originals = collect_files(&root).unwrap();
+        let created = make_git_snapshot(&root, &snapshot, &data_root);
+        assert_eq!(created.version, 1);
+        assert!(created.total_bytes > 8_000_000);
+        let raw = fs::read(&snapshot).unwrap();
+        assert!(raw.len() < 32_768);
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let stored: StoredSnapshot = serde_json::from_slice(&raw).unwrap();
+        let canonical = canonical_root(&path_string(&root)).unwrap();
+        let expected_repository =
+            crate::session_history::snapshot_repository_path(&data_root, &path_string(&canonical))
+                .unwrap();
+        assert_eq!(
+            stored.repository.as_deref(),
+            Some(expected_repository.as_str())
+        );
+        for record in json["files"].as_array().unwrap() {
+            assert!(record.get("content_base64").is_none());
+            assert_eq!(record["git_oid"].as_str().unwrap().len(), 40);
+        }
+        assert!(!root.join(".git").exists());
+        let request = identity(&root, &snapshot);
+        let (_, loaded, contents) = load_snapshot_with_git(&request, &data_root).unwrap();
+        assert_eq!(loaded.root_hash, created.root_hash);
+        assert_eq!(contents, originals);
+
+        fs::write(root.join("资源/large.bin"), [0, 1, 2]).unwrap();
+        fs::write(root.join("代码/main.e.txt"), b"changed").unwrap();
+        fs::remove_file(root.join("窗口/main.form.json")).unwrap();
+        fs::write(root.join("资源/new.bin"), [9, 8, 7]).unwrap();
+        let diff = diff_snapshot_in_context(request, Some(&data_root)).unwrap();
+        assert_eq!(diff.changes.len(), 4);
+        let mut expected = current_expected(&root);
+        expected.push(ExpectedCurrentHash {
+            relative_path: "窗口/main.form.json".into(),
+            current_hash: None,
+        });
+        let result = restore_snapshot_checked(
+            ProjectRestoreRequest {
+                project_dir: path_string(&root),
+                snapshot_path: path_string(&snapshot),
+                workflow_id: "wf1".into(),
+                expected_current_hashes: expected,
+                allow_create_deleted: true,
+            },
+            Some(&data_root),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.restored_count, 3);
+        assert_eq!(result.deleted_count, 1);
+        assert_eq!(collect_files(&root).unwrap(), originals);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn legacy_v1_base64_manifest_loads_without_creating_a_git_repository() {
+        let (root, snapshot) = fixture();
+        make_snapshot(&root, &snapshot);
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+        assert!(json.get("repository").is_none());
+        for record in json["files"].as_array().unwrap() {
+            assert!(record.get("git_oid").is_none());
+            assert!(record["content_base64"].is_string());
+        }
+        let data_root = root.join(".eagent/unused-app-local");
+        let (_, manifest, contents) =
+            load_snapshot_with_git(&identity(&root, &snapshot), &data_root).unwrap();
+        assert_eq!(manifest.version, 1);
+        assert_eq!(contents, collect_files(&root).unwrap());
+        assert!(!data_root.exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn git_manifest_corruption_is_rejected_before_any_restore_write() {
+        let (root, snapshot) = fixture();
+        let data_root = root.join(".eagent/test-app-local");
+        make_git_snapshot(&root, &snapshot, &data_root);
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+        let mut mixed = original.clone();
+        mixed["files"][1]["content_base64"] = serde_json::json!("invalid legacy content");
+        fs::write(&snapshot, serde_json::to_vec(&mixed).unwrap()).unwrap();
+        assert!(load_snapshot_with_git(&identity(&root, &snapshot), &data_root).is_ok());
+        fs::write(root.join("代码/main.e.txt"), b"third-party edit").unwrap();
+        let untouched = collect_files(&root).unwrap();
+        let other_oid = original["files"][0]["git_oid"].clone();
+        let cases = [
+            ("git_oid", serde_json::Value::Null, "snapshot_blob_missing"),
+            (
+                "git_oid",
+                serde_json::json!("invalid-oid"),
+                "snapshot_blob_invalid",
+            ),
+            (
+                "git_oid",
+                serde_json::json!("0".repeat(40)),
+                "snapshot_blob_invalid",
+            ),
+            ("git_oid", other_oid, "snapshot_content_corrupt"),
+            (
+                "hash",
+                serde_json::json!("0".repeat(64)),
+                "snapshot_content_corrupt",
+            ),
+            ("bytes", serde_json::json!(0), "snapshot_content_corrupt"),
+        ];
+        for (field, value, expected_error) in cases {
+            let mut corrupt = original.clone();
+            corrupt["files"][1][field] = value;
+            // Valid legacy content must never hide a broken preferred Git blob.
+            let relative = corrupt["files"][1]["relative_path"].as_str().unwrap();
+            let original_bytes = fs::read(root.join(relative)).unwrap();
+            corrupt["files"][1]["content_base64"] =
+                serde_json::json!(base64::engine::general_purpose::STANDARD.encode(original_bytes));
+            fs::write(&snapshot, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+            let error = restore_snapshot_checked(
+                ProjectRestoreRequest {
+                    project_dir: path_string(&root),
+                    snapshot_path: path_string(&snapshot),
+                    workflow_id: "wf1".into(),
+                    expected_current_hashes: current_expected(&root),
+                    allow_create_deleted: true,
+                },
+                Some(&data_root),
+                || false,
+            )
+            .unwrap_err();
+            assert!(error.contains(expected_error), "{field}: {error}");
+            assert_eq!(collect_files(&root).unwrap(), untouched);
+        }
+        let mut corrupt = original;
+        corrupt["root_hash"] = serde_json::json!("0".repeat(64));
+        fs::write(&snapshot, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        assert!(
+            load_snapshot_with_git(&identity(&root, &snapshot), &data_root)
+                .unwrap_err()
+                .contains("snapshot_manifest_corrupt")
+        );
+        assert_eq!(collect_files(&root).unwrap(), untouched);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn git_manifest_requires_trusted_app_root_and_project_repository_identity() {
+        let (root, snapshot) = fixture();
+        let data_root = root.join(".eagent/test-app-local");
+        make_git_snapshot(&root, &snapshot, &data_root);
+        let request = identity(&root, &snapshot);
+        assert!(load_snapshot(&request)
+            .unwrap_err()
+            .contains("snapshot_repository_context_required"));
+        let unused_data_root = root.join(".eagent/other-app-local");
+        assert!(load_snapshot_with_git(&request, &unused_data_root)
+            .unwrap_err()
+            .contains("snapshot_repository_mismatch"));
+        assert!(!unused_data_root.exists());
+
+        let other_project = root.join(".eagent/other-project");
+        fs::create_dir_all(&other_project).unwrap();
+        let other_repository = crate::session_history::snapshot_repository_path(
+            &data_root,
+            &path_string(&canonical_root(&path_string(&other_project)).unwrap()),
+        )
+        .unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+        json["repository"] = serde_json::json!(other_repository);
+        fs::write(&snapshot, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(load_snapshot_with_git(&request, &data_root)
+            .unwrap_err()
+            .contains("snapshot_repository_mismatch"));
+        assert!(!Path::new(&other_repository).exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn snapshot_summary_without_manifest_does_not_create_a_git_repository() {
+        let (root, _) = fixture();
+        let data_root = root.join(".eagent/unused-app-local");
+        let summary = create_snapshot_with_git(
+            ProjectSnapshotRequest {
+                project_dir: path_string(&root),
+                snapshot_path: None,
+                workflow_id: "wf1".into(),
+            },
+            &data_root,
+        )
+        .unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.file_count, 4);
+        assert!(!data_root.exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn atomic_manifest_publish_preserves_existing_file_and_cleans_temporary_file() {
+        let (root, snapshot) = fixture();
+        write_snapshot_manifest(&snapshot, b"complete original").unwrap();
+        let parent = snapshot.parent().unwrap();
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        assert!(write_snapshot_manifest(&snapshot, b"replacement")
+            .unwrap_err()
+            .contains("snapshot_create_conflict"));
+        assert_eq!(fs::read(&snapshot).unwrap(), b"complete original");
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        cleanup(&root);
     }
 
     #[test]
@@ -1013,7 +1396,8 @@ mod tests {
         let mut stored: StoredSnapshot = serde_json::from_slice(&raw).unwrap();
         assert!(stored.files.len() >= 2);
         let damaged = vec![0; stored.files[1].manifest.bytes as usize];
-        stored.files[1].content_base64 = base64::engine::general_purpose::STANDARD.encode(damaged);
+        stored.files[1].content_base64 =
+            Some(base64::engine::general_purpose::STANDARD.encode(damaged));
         fs::write(&snapshot, serde_json::to_vec(&stored).unwrap()).unwrap();
         let error = restore_snapshot(ProjectRestoreRequest {
             project_dir: path_string(&root),

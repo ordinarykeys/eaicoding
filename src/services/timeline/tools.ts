@@ -20,8 +20,9 @@ export function renderTimelinePrompt(sessionId: string): string {
   })
   const openAnnotations = view.annotations.filter(note => note.reply === null && (note.control === undefined || note.control.outcome === null))
   return [
-    'Task planning with Timeline: Before substantive multi-step work, reuse the goal tree or start one with timeline_tree. Group work by deliverable and split large steps into checkable child tasks. Update leaves with timeline_tasks at meaningful checkpoints and preserve completed work.',
-    'Before a final answer on planned work, save progress and call timeline_pull for that goal. Continue eligible work in scope and repeat the check. Recheck blocked dependencies once and record remaining blockers. Resume paused work only at the user request. P0 is the highest user priority; children inherit parent priority unless overridden.',
+    'Task planning with Timeline: For substantive multi-step work, keep one plan: reuse the goal tree or start one with timeline_tree, without maintaining a duplicate update_plan plan. Group work by deliverable and split large steps into checkable child tasks. Update leaves with timeline_tasks at meaningful checkpoints and preserve completed work.',
+    'Use Timeline tools directly within current permissions; plan metadata does not require user confirmation. timeline_read and timeline_pull return saved state immediately, not instructions to wait, poll, or ask the user. If a call fails, follow its specific correction and change the arguments; do not repeat the same failed call or unchanged query without new evidence.',
+    'Before a final answer on planned work, save progress and call timeline_pull for that goal. Continue eligible work in scope and check again after meaningful progress. Recheck blocked dependencies once, record remaining blockers, and report them instead of repeatedly checking. Resume paused work only at the user request. P0 is the highest user priority; children inherit parent priority unless overridden.',
     'Address open discussions at a safe checkpoint. Use timeline_read with annotation set to its ID for the full message or context. Save replies with timeline_reply. Apply pause or continue to the requested leaves before confirming it. A reply alone does not change task state. Interval reports run independently when enabled.',
     'Current Timeline plan (saved state, not a new user request): ' + JSON.stringify({ selectedTree: view.activeTreeId, trees, priorities: prioritizedTasks(view.trees), openAnnotations: openAnnotations.slice(0, 12).map(({ id, target, control }) => ({ id, target, ...(control ? { requestedAction: control.action } : {}) })) }),
     getTimelineBoundaryState(sessionId).prompt,
@@ -108,11 +109,15 @@ function parseArguments<Schema extends z.ZodType>(schema: Schema, args: unknown)
   throw new Error('Timeline 参数无效：' + paths.join('; '))
 }
 
-function parseReadArguments(args: Record<string, unknown>) {
+function withoutEmptyPlaceholders(args: Record<string, unknown>, fields: readonly string[]) {
   const input = { ...args }
-  // These filters have no clearing or reparenting meaning. Preserve all write fields.
-  for (const field of Object.keys(readArguments.shape)) if (emptyPlaceholder(input[field])) delete input[field]
-  return parseArguments(readArguments, input)
+  // Only explicitly listed optional selectors have no clearing or reparenting meaning.
+  for (const field of fields) if (emptyPlaceholder(input[field])) delete input[field]
+  return input
+}
+
+function parseReadArguments(args: Record<string, unknown>) {
+  return parseArguments(readArguments, withoutEmptyPlaceholders(args, Object.keys(readArguments.shape)))
 }
 
 /** Returns the model-facing JSON payload. The runner supplies callId for durable tree/task retries. */
@@ -130,7 +135,7 @@ export async function executeTimelineTool(name: string, args: Record<string, unk
     return { activeTree: view.activeTreeId, trees: view.trees.map(({ id, title }) => ({ id, title })) }
   }
   if (name === 'timeline_tasks') {
-    const input = parseArguments(tasksArguments, args)
+    const input = parseArguments(tasksArguments, withoutEmptyPlaceholders(args, ['tree']))
     let tree
     try {
       tree = applyTimelinePatch(sessionId, { ...input, idempotencyKey: callId })
@@ -150,7 +155,7 @@ export async function executeTimelineTool(name: string, args: Record<string, unk
   if (name !== 'timeline_pull' && name !== 'timeline_read') throw new Error('Unknown Timeline tool: ' + name)
   const { view } = getTimeline(sessionId)
   if (name === 'timeline_pull') {
-    const input = parseArguments(pullArguments, args)
+    const input = parseArguments(pullArguments, withoutEmptyPlaceholders(args, ['tree', 'limit']))
     const tree = view.trees.find(tree => tree.id === (input.tree ?? view.activeTreeId))
     if (input.tree !== undefined && !tree) throw new Error('Unknown task tree')
     const readable = tree ? readableTree(tree) : null

@@ -1,4 +1,6 @@
 mod agent_runtime;
+mod agent_terminal;
+mod batch_edit;
 mod agent_context;
 mod env_sync;
 mod crypto;
@@ -13,7 +15,10 @@ mod project_snapshot;
 mod ecode_lexer;
 mod ecode_project;
 mod ecode_xml;
+mod window_xml;
+mod window_controls;
 mod ecode_parser;
+mod efile_paths;
 mod gui_project;
 mod jingyi_search;
 mod llm_proxy;
@@ -22,6 +27,9 @@ mod model_providers;
 mod model_runtime;
 mod process_tree;
 mod session_permissions;
+mod session_history;
+mod history_paths;
+mod cache_maintenance;
 mod system_tray;
 mod task_cancel;
 mod window_effects;
@@ -97,6 +105,19 @@ pub fn run() {
                 project_snapshot::read_project_snapshot,
                 project_snapshot::diff_project_snapshot,
                 project_snapshot::restore_project_snapshot,
+                session_history::session_history_checkpoint,
+                session_history::session_history_prepare,
+                session_history::session_history_complete,
+                session_history::session_history_seal,
+                session_history::session_history_restore,
+                session_history::session_history_roots,
+                session_history::session_history_pending_restores,
+                session_history::session_history_recover_pending,
+                session_history::session_history_cancel_operation,
+                history_paths::session_history_native_paths,
+                session_history::session_history_ack_restore,
+                session_history::session_history_delete,
+                cache_maintenance::cleanup_parse_cache,
                 search_jingyi_module_rust,
                 deepseek_account::deepseek_account_status,
                 deepseek_account::deepseek_account_details,
@@ -127,6 +148,14 @@ pub fn run() {
                 agent_runtime::agent_runtime_request,
                 write_text_file,
                 apply_text_patch_for_agent,
+                batch_edit::apply_batch_edit_for_agent,
+                window_controls::read_window_controls_for_agent,
+                window_controls::edit_window_controls_for_agent,
+                agent_terminal::agent_terminal_open,
+                agent_terminal::agent_terminal_read,
+                agent_terminal::agent_terminal_write,
+                agent_terminal::agent_terminal_list,
+                agent_terminal::agent_terminal_close,
                 read_text_file_for_agent,
                 copy_user_module_to_local,
                 workspace::default_workspace,

@@ -1,7 +1,7 @@
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
+    AppHandle, Emitter, Manager,
 };
 
 pub fn show_main_window(app: &AppHandle) {
@@ -22,7 +22,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-open" => show_main_window(app),
-            "tray-quit" => app.exit(0),
+            "tray-quit" => {
+                show_main_window(app);
+                let _ = app.emit_to("main", "caption-menu-action", "exit");
+            },
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

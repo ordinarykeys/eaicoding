@@ -50,7 +50,8 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
   const send = async text => { await input().fill(text); await input().press('Enter'); };
   const boot = async () => {
     await page.goto(origin);
-    await page.waitForFunction(() => window.fixtureChat && window.fixtureWorkflow && window.fixtureTimeline);
+    await page.waitForFunction(() => window.fixtureChat && window.fixtureWorkflow && window.fixtureTimeline && window.fixtureHistory);
+    assert.deepEqual(await page.evaluate(() => window.fixtureHistory.invoke('session_history_pending_restores')), { restores: [], complete: true }, 'Workflow fixture starts with a complete history-recovery scan');
     await page.evaluate(() => {
       sessionStorage.setItem('workflow-ui-preserve-settings', '1');
       window.fixtureAccountView = { signedIn: true, name: '工作流测试账号', contact: 'workflow@fixture.invalid', phase: 'signed-in', error: null, attemptId: null };
@@ -61,6 +62,7 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
         const reply = window.fixtureWorkflowResponses.shift();
         if (!reply) throw new Error('Unexpected workflow model request: ' + JSON.stringify(request.body));
         if (reply.error) throw new Error(reply.error);
+        if (reply.status) return { status: reply.status, statusText: 'Fixture model failure', text: JSON.stringify({ error: { message: reply.text } }) };
         if (reply.defer) return new Promise(resolve => { window.fixtureWorkflowRelease = () => { window.fixtureWorkflowResponses.unshift({ ...reply, defer: false }); resolve(window.fixtureWorkflowReply(request)); }; });
         const sse = value => 'data: ' + JSON.stringify(value) + String.fromCharCode(10, 10);
         let text = sse({ type: 'message_start', message: { id: 'workflow-' + crypto.randomUUID(), type: 'message', role: 'assistant', content: [], model: request.body.model, usage: { input_tokens: 20, output_tokens: 0 } } });
@@ -69,6 +71,7 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
             text += sse({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: call.id ?? ('wf-call-' + crypto.randomUUID()), name: call.name, input: {} } });
             const argumentsValue = { ...call.arguments };
             if (argumentsValue.id === '$latest-timeline-discussion') { const chat = window.fixtureChat.getState(); argumentsValue.id = window.fixtureTimeline.getTimeline(chat.activeSessionId).view.annotations.at(-1).id; }
+            if (argumentsValue.goal_id === '$current-goal') { const chat = window.fixtureChat.getState(); const goal = window.fixtureWorkflow.getSessionWorkflow(chat.activeSessionId).goal; argumentsValue.goal_id = goal.id; argumentsValue.revision = goal.revision; }
             text += sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(argumentsValue) } });
             text += sse({ type: 'content_block_stop', index });
           });
@@ -82,7 +85,8 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
         return { status: 200, statusText: 'OK', text };
       };
     });
-    await input().waitFor();
+    // A restored plan awaiting approval intentionally hides the composer from accessibility queries.
+    await page.locator('[aria-label="消息输入框"]').waitFor({ state: 'attached' });
   };
   let originalSession;
   page.on('pageerror', error => errors.push('workflow: ' + error.message));
@@ -446,8 +450,11 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
       await idle();
       assert.match(await panel.textContent(), /WORKFLOW_DISCUSSION_REPLY/);
       const count = (await timeline()).view.annotations.length;
-      await replies([{ calls: [{ name: 'timeline_tasks', arguments: { tree: timelineTreeId, tasks: [{ id: timelineLeafId, status: 'paused', note: 'WORKFLOW_PAUSE_ACK' }] } }, { name: 'timeline_reply', arguments: { id: '$latest-timeline-discussion', text: 'WORKFLOW_PAUSE_CONFIRMED' } }] }, { text: 'WORKFLOW_PAUSE_TURN_FINISHED' }]);
+      await replies([{ defer: true, text: 'WORKFLOW_PAUSE_CURRENT_TURN' }, { calls: [{ name: 'timeline_tasks', arguments: { tree: timelineTreeId, tasks: [{ id: timelineLeafId, status: 'paused', note: 'WORKFLOW_PAUSE_ACK' }] } }, { name: 'timeline_reply', arguments: { id: '$latest-timeline-discussion', text: 'WORKFLOW_PAUSE_CONFIRMED' } }] }]);
+      await send('WORKFLOW_PAUSE_CURRENT_TURN');
+      await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
       await panel.getByRole('button', { name: '请求暂停', exact: true }).click();
+      await page.evaluate(() => { const release = window.fixtureWorkflowRelease; window.fixtureWorkflowRelease = undefined; release(); });
       await page.waitForFunction(({ treeId, taskId }) => { const chat = window.fixtureChat.getState(); const timeline = window.fixtureTimeline.getTimeline(chat.activeSessionId); return timeline.view.trees.find(tree => tree.id === treeId)?.tasks.find(task => task.id === taskId)?.status === 'paused'; }, { treeId: timelineTreeId, taskId: timelineLeafId });
       await idle();
       const paused = await timeline();
@@ -521,6 +528,30 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
       assert.equal((await timeline()).view.trees.find(tree => tree.id === timelineTreeId).tasks.find(task => task.id === timelineLeafId).status, 'paused');
       evidence.push({ name: 'busy-timeline-pause-queue', requests: await requestCount(), pending: await queuedResume.textContent(), pausePromptRequest });
       await screen('timeline-busy-stop-retains-queue');
+      const pendingControl = (await timeline()).view.annotations.at(-1);
+      const annotationsBeforeRetry = (await timeline()).view.annotations.length;
+      const beforeRetry = await requestCount();
+      const retryResume = panel.locator('[data-action=resume][data-retry=true]');
+      assert.equal(await retryResume.isEnabled(), true, 'Stop makes the pending Timeline control immediately retryable without a two-minute wait');
+      await replies([{ defer: true, calls: [
+        { name: 'timeline_tasks', arguments: { tree: timelineTreeId, tasks: [{ id: timelineLeafId, status: 'active', note: 'WORKFLOW_STOP_RETRY_ACK' }] } },
+        { name: 'timeline_reply', arguments: { id: '$latest-timeline-discussion', text: 'WORKFLOW_STOP_RETRY_CONFIRMED' } },
+      ] }, { text: 'WORKFLOW_STOP_RETRY_FINISHED' }]);
+      await retryResume.evaluate(node => { node.click(); node.click(); });
+      await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
+      assert.equal((await timeline()).view.annotations.length, annotationsBeforeRetry, 'retry reuses the saved control instead of creating a second discussion');
+      assert.equal((await timeline()).view.annotations.at(-1).id, pendingControl.id);
+      assert.equal(await requestCount(), beforeRetry + 1, 'repeated retry clicks unlock the retained queue and admit exactly one model run');
+      assert.equal(await queuedResume.isVisible(), false, 'the accepted retry consumes its original queued occurrence');
+      await page.evaluate(() => { const release = window.fixtureWorkflowRelease; window.fixtureWorkflowRelease = undefined; release(); });
+      await page.waitForFunction(() => { const chat = window.fixtureChat.getState(); return window.fixtureTimeline.getTimeline(chat.activeSessionId).view.annotations.at(-1)?.reply?.text === 'WORKFLOW_STOP_RETRY_CONFIRMED'; });
+      await idle();
+      await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+      await page.waitForTimeout(250);
+      assert.equal(await requestCount(), beforeRetry + 2, 'the retry performs its task update and one final answer without another queued copy');
+      assert.equal((await timeline()).view.annotations.at(-1).control.outcome.status, 'applied');
+      assert.equal((await timeline()).view.annotations.at(-1).control.delivery, 'accepted');
+      await screen('timeline-stop-retry-once');
     });
     await check('Timeline checkpoint export/import is a reviewed, repeatable local action', async () => {
       const panel = timelinePanel();
@@ -600,7 +631,7 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
       await screen('timeline-report');
     });
     await check('workflow, Timeline and permissions survive reload while goal authority is disarmed', async () => {
-      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).click();
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
       await page.evaluate(() => {
         const chat = window.fixtureChat.getState(), id = chat.activeSessionId;
         window.fixtureWorkflow.createGoal(id, { objective: 'WORKFLOW_RELOAD_GOAL', maxGoalRounds: 4 });
@@ -672,7 +703,7 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
           await timelinePanel().getByRole('tab', { name: '任务树', exact: true }).click();
           const treeBox = await bounds(timelinePanel(), 'Timeline panel ' + theme + '/' + width);
           await screen('timeline-' + theme + '-' + width);
-          await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).click();
+          await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
           await page.getByRole('button', { name: '会话权限', exact: true }).click();
           const permissionBox = await bounds(page.getByRole('menu', { name: '会话权限', exact: true }), 'permission menu ' + theme + '/' + width);
           await screen('permission-' + theme + '-' + width);
@@ -698,7 +729,7 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
       await send('/timeline');
       await timelinePanel().waitFor();
       await sameRequests(before, 'opening /timeline does not call the model');
-      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).click();
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
       await replies([{ defer: true, text: 'WORKFLOW_SLASH_GOAL_INITIAL' }]);
       await send('/goal WORKFLOW_SLASH_GOAL_BODY');
       await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
@@ -711,6 +742,295 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
       assert.equal(await page.evaluate(() => window.fixtureWorkflow.getGoalActivation(window.fixtureChat.getState().activeSessionId)), 'disarmed');
       assert.equal((await state()).messages.filter(message => message.role === 'user').at(-1).content, 'WORKFLOW_SLASH_GOAL_BODY');
       await screen('slash-entries');
+    });
+    for (const direction of ['tree-to-leaf', 'leaf-to-tree']) await check('overlapping Timeline retry preserves the original ' + direction + ' control', async () => {
+      const sid = await createSession('时间线跨范围重试 ' + direction);
+      const tree = await page.evaluate(sid => { const tree = window.fixtureTimeline.createTimelineTree(sid, { title: 'WORKFLOW_OVERLAP_' + sid }); window.fixtureTimeline.applyTimelinePatch(sid, { tree: tree.id, tasks: [{ id: 'overlap-leaf', title: 'WORKFLOW_OVERLAP_LEAF', status: 'paused', note: '等待用户显式继续' }] }); return tree.id; }, sid);
+      await openTimeline();
+      const panel = timelinePanel();
+      if (direction === 'leaf-to-tree') await panel.locator('.timeline-task-title').filter({ hasText: 'WORKFLOW_OVERLAP_LEAF' }).click();
+      const before = await requestCount();
+      await replies([{ defer: true, text: 'WORKFLOW_OVERLAP_PREDECESSOR' }]);
+      await send('WORKFLOW_OVERLAP_PREDECESSOR');
+      await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
+      await panel.locator(direction === 'tree-to-leaf' ? '.timeline-playback' : '.timeline-task-controls [data-action=resume]').click();
+      const originalControl = (await timeline()).view.annotations.at(-1);
+      assert.equal(originalControl.target.kind, direction === 'tree-to-leaf' ? 'tree' : 'task');
+      await page.getByRole('button', { name: '停止生成', exact: true }).click();
+      await page.evaluate(() => { const release = window.fixtureWorkflowRelease; window.fixtureWorkflowRelease = undefined; release(); });
+      await idle();
+      await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+      await sameRequests(before + 1, 'Stop keeps the overlapping control queued without restarting it');
+      if (direction === 'tree-to-leaf') await panel.locator('.timeline-task-title').filter({ hasText: 'WORKFLOW_OVERLAP_LEAF' }).click();
+      else await panel.locator('[data-detail-back]').click();
+      const retry = panel.locator(direction === 'tree-to-leaf' ? '.timeline-task-controls [data-action=resume][data-retry=true]' : '.timeline-playback[data-retry=true]');
+      assert.equal(await retry.isEnabled(), true);
+      await replies([{ defer: true, calls: [
+        { name: 'timeline_tasks', arguments: { tree, tasks: [{ id: 'overlap-leaf', status: 'active', note: 'WORKFLOW_OVERLAP_RETRY_APPLIED' }] } },
+        { name: 'timeline_reply', arguments: { id: '$latest-timeline-discussion', text: 'WORKFLOW_OVERLAP_RETRY_CONFIRMED' } },
+      ] }, { text: 'WORKFLOW_OVERLAP_RETRY_FINISHED' }]);
+      await retry.evaluate(node => { node.click(); node.click(); });
+      await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
+      assert.equal((await timeline()).view.annotations.length, 1, 'overlapping retry reuses its authorized request instead of conflicting with a new note');
+      assert.equal((await timeline()).view.annotations[0].id, originalControl.id);
+      assert.deepEqual((await timeline()).view.annotations[0].target, originalControl.target, 'retry keeps the original authorized scope');
+      await sameRequests(before + 2, 'both scope directions admit one resumed request without concurrent copies');
+      await page.evaluate(() => { const release = window.fixtureWorkflowRelease; window.fixtureWorkflowRelease = undefined; release(); });
+      await page.waitForFunction(() => { const chat = window.fixtureChat.getState(); return window.fixtureTimeline.getTimeline(chat.activeSessionId).view.annotations[0]?.reply?.text === 'WORKFLOW_OVERLAP_RETRY_CONFIRMED'; });
+      await idle();
+      await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+      await sameRequests(before + 3, 'overlapping retries finish once with no retained queue duplicate');
+      assert.equal((await timeline()).view.annotations[0].control.outcome.status, 'applied');
+      assert.equal(await page.locator('[data-queue-dock]').isVisible(), false);
+      await screen('timeline-overlap-' + direction);
+      await panel.getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
+    });
+    for (const action of ['cancel', 'stop']) await check('Timeline wake cannot escape Stop after ' + action + ' during final history seal', async () => {
+      const sid = await createSession('时间线停止边界 ' + action);
+      await page.evaluate(sid => {
+        const tree = window.fixtureTimeline.createTimelineTree(sid, { title: 'WORKFLOW_STOP_SEAL_' + sid });
+        window.fixtureTimeline.applyTimelinePatch(sid, { tree: tree.id, tasks: [{ id: 'seal-leaf', title: 'WORKFLOW_SEAL_LEAF', status: 'paused', note: '等待用户继续' }] });
+        window.fixtureWorkflowBusyBehavior = window.fixtureSettings.getState().busyEnterBehavior;
+        window.fixtureSettings.setState({ busyEnterBehavior: 'queue' });
+        window.fixtureWorkflowHistoryInvoke = window.fixtureHistory.invoke;
+        window.fixtureWorkflowSealHeld = false;
+        window.fixtureHistory.invoke = (command, args) => {
+          if (command === 'session_history_seal' && !window.fixtureWorkflowSealHeld) {
+            window.fixtureWorkflowSealHeld = true;
+            return new Promise((resolve, reject) => { window.fixtureWorkflowSealRelease = () => window.fixtureWorkflowHistoryInvoke(command, args).then(resolve, reject); });
+          }
+          return window.fixtureWorkflowHistoryInvoke(command, args);
+        };
+      }, sid);
+      await openTimeline();
+      const before = await requestCount();
+      try {
+        await replies([{ defer: true, text: 'WORKFLOW_STOP_SEAL_PREDECESSOR' }]);
+        await send('WORKFLOW_STOP_SEAL_PREDECESSOR');
+        await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
+        await send('WORKFLOW_ORDINARY_QUEUE_MUST_STAY_BLOCKED');
+        const queue = page.locator('[data-queue-dock]');
+        await queue.waitFor();
+        await page.getByRole('button', { name: '停止生成', exact: true }).click();
+        await page.evaluate(() => { const release = window.fixtureWorkflowRelease; window.fixtureWorkflowRelease = undefined; release(); });
+        await page.waitForFunction(() => typeof window.fixtureWorkflowSealRelease === 'function');
+        await timelinePanel().locator('.timeline-playback').click();
+        await queue.getByRole('button', { name: '2 条排队消息', exact: true }).click();
+        assert.equal(await queue.locator('[data-queue-id]').count(), 2);
+        await sameRequests(before + 1, 'a Timeline click during final persistence queues behind the stopped owner');
+        if (action === 'cancel') await queue.locator('[data-queue-id]').filter({ hasText: '请继续这部分工作' }).getByRole('button', { name: '取消排队消息', exact: true }).click();
+        else await page.getByRole('button', { name: '停止生成', exact: true }).click();
+        await page.evaluate(() => { const release = window.fixtureWorkflowSealRelease; window.fixtureWorkflowSealRelease = undefined; return release(); });
+        await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+        await page.waitForTimeout(300);
+        await sameRequests(before + 1, action === 'cancel' ? 'cancelling the explicit Timeline wake leaves the old ordinary queue blocked' : 'a newer Stop revokes the pending Timeline wake');
+        assert.match(await queue.textContent(), /WORKFLOW_ORDINARY_QUEUE_MUST_STAY_BLOCKED/);
+        assert.equal(await queue.locator('[data-queue-id]').count(), action === 'cancel' ? 1 : 2);
+        await screen('timeline-seal-' + action + '-keeps-queue');
+        if (action === 'stop') { const expand = queue.getByRole('button', { name: '2 条排队消息', exact: true }); if (await expand.getAttribute('aria-expanded') === 'false') await expand.click(); }
+        while (await queue.locator('[data-queue-id]').count()) await queue.getByRole('button', { name: '取消排队消息', exact: true }).first().click();
+      } finally {
+        await page.evaluate(async () => {
+          window.fixtureHistory.invoke = window.fixtureWorkflowHistoryInvoke;
+          window.fixtureSettings.setState({ busyEnterBehavior: window.fixtureWorkflowBusyBehavior });
+          if (window.fixtureWorkflowSealRelease) await window.fixtureWorkflowSealRelease();
+          delete window.fixtureWorkflowHistoryInvoke; delete window.fixtureWorkflowBusyBehavior; delete window.fixtureWorkflowSealRelease; delete window.fixtureWorkflowSealHeld;
+        });
+      }
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
+    });
+    await check('Stop during the accepted placeholder storage flush never starts the provider', async () => {
+      const sid = await createSession('时间线已接收存储中停止验收');
+      await page.evaluate(async sid => {
+        const tree = window.fixtureTimeline.createTimelineTree(sid, { title: 'WORKFLOW_ACCEPTED_FLUSH_STOP' });
+        window.fixtureTimeline.applyTimelinePatch(sid, { tree: tree.id, tasks: [{ id: 'flush-stop', title: 'WORKFLOW_FLUSH_STOP_LEAF', status: 'paused', note: '等待用户继续' }] });
+        await window.fixtureFlushChat();
+        const gate = { put: IDBObjectStore.prototype.put, complete: Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete'), transaction: null, held: false };
+        window.fixtureWorkflowStorageGate = gate;
+        IDBObjectStore.prototype.put = function(value, key) {
+          if (!gate.transaction && key === 'eaicoding-chat-session:' + sid && typeof value === 'string' && JSON.parse(value).messages.some(message => message.role === 'assistant' && message.isStreaming)) gate.transaction = this.transaction;
+          return gate.put.apply(this, arguments);
+        };
+        Object.defineProperty(IDBTransaction.prototype, 'oncomplete', { ...gate.complete, set(handler) {
+          gate.complete.set.call(this, typeof handler !== 'function' ? handler : function(event) {
+            if (this === gate.transaction && !gate.held) { gate.held = true; window.fixtureWorkflowStorageRelease = () => handler.call(this, event); }
+            else handler.call(this, event);
+          });
+        } });
+      }, sid);
+      await openTimeline();
+      const before = await requestCount();
+      try {
+        await timelinePanel().locator('.timeline-playback').click();
+        await page.waitForFunction(() => typeof window.fixtureWorkflowStorageRelease === 'function');
+        await sameRequests(before, 'the admitted placeholder is durable before the first provider call');
+        assert.equal((await timeline()).view.annotations[0].control.delivery, 'accepted');
+        assert((await state()).messages.some(message => message.role === 'assistant' && message.isStreaming), 'the flush gate holds the real accepted assistant placeholder');
+        await page.getByRole('button', { name: '停止生成', exact: true }).click();
+        await page.evaluate(() => { const release = window.fixtureWorkflowStorageRelease; window.fixtureWorkflowStorageRelease = undefined; release(); });
+        await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+        await idle();
+        await page.waitForTimeout(250);
+        await sameRequests(before, 'Stop during the storage await cancels admission before provider startup');
+        assert((await state()).messages.every(message => !message.isStreaming), 'cancelled preparation removes the orphan streaming placeholder');
+        assert.equal(await timelinePanel().locator('.timeline-playback').isEnabled(), true, 'cancelled preparation releases the busy owner');
+        await screen('timeline-stop-before-provider');
+      } finally {
+        await page.evaluate(() => {
+          const gate = window.fixtureWorkflowStorageGate;
+          IDBObjectStore.prototype.put = gate.put; Object.defineProperty(IDBTransaction.prototype, 'oncomplete', gate.complete);
+          if (window.fixtureWorkflowStorageRelease) window.fixtureWorkflowStorageRelease();
+          delete window.fixtureWorkflowStorageGate; delete window.fixtureWorkflowStorageRelease;
+        });
+      }
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
+    });
+    await check('a newer goal pause supersedes Timeline resume still preparing model configuration', async () => {
+      const sid = await createSession('时间线准备时保留较新暂停验收');
+      await page.evaluate(sid => { const tree = window.fixtureTimeline.createTimelineTree(sid, { title: 'WORKFLOW_STALE_GOAL_RESUME' }); window.fixtureTimeline.applyTimelinePatch(sid, { tree: tree.id, tasks: [{ id: 'stale-resume', title: '保留较新的用户暂停', status: 'paused', note: '等待继续' }] }); window.fixtureWorkflow.createGoal(sid, { objective: 'WORKFLOW_NEW_PAUSE_WINS', maxGoalRounds: 4 }); window.fixtureWorkflow.stopGoalContinuation(sid); }, sid);
+      await openTimeline();
+      const before = await requestCount();
+      await page.evaluate(() => {
+        window.fixtureWorkflowOriginalResolve = window.fixtureSettings.getState().resolveLLMConfig;
+        window.fixtureWorkflowConfigReads = 0;
+        window.fixtureSettings.setState({ resolveLLMConfig: () => { window.fixtureWorkflowConfigReads++; return new Promise(resolve => { window.fixtureWorkflowConfigRelease = async () => resolve(await window.fixtureWorkflowOriginalResolve()); }); } });
+      });
+      try {
+        await timelinePanel().locator('.timeline-playback').click();
+        await page.waitForFunction(() => typeof window.fixtureWorkflowConfigRelease === 'function');
+        await page.evaluate(sid => window.fixtureWorkflow.pauseGoal(sid), sid);
+        const pausedGoal = (await workflow()).goal;
+        assert.equal(pausedGoal.phase, 'paused');
+        await page.evaluate(() => { const release = window.fixtureWorkflowConfigRelease; window.fixtureWorkflowConfigRelease = undefined; return release(); });
+        await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+        assert.deepEqual((await workflow()).goal, pausedGoal, 'a stale Timeline admission cannot overwrite the newer pause revision');
+        assert.equal(await page.evaluate(sid => window.fixtureWorkflow.getGoalActivation(sid), sid), 'disarmed');
+        const prepareCheckpoints = await page.evaluate(sid => window.fixtureHistory.calls.filter(call => call.sessionId === sid && call.command === 'session_history_checkpoint').length, sid);
+        await page.waitForTimeout(250);
+        assert.equal(await page.evaluate(() => window.fixtureWorkflowConfigReads), 1, 'superseded configuration admission cannot repeatedly prepare itself');
+        assert.equal(await page.evaluate(sid => window.fixtureHistory.calls.filter(call => call.sessionId === sid && call.command === 'session_history_checkpoint').length, sid), prepareCheckpoints, 'superseded admission cannot create a repeated checkpoint loop');
+        await sameRequests(before, 'superseded resume never reaches the provider or starts an automatic round');
+        assert.equal((await state()).messages.length, 0);
+        assert.equal((await timeline()).view.annotations.length, 1);
+        assert.equal((await timeline()).view.annotations[0].control.delivery, 'unknown');
+        await screen('timeline-newer-goal-pause-wins');
+      } finally {
+        await page.evaluate(() => { window.fixtureSettings.setState({ resolveLLMConfig: window.fixtureWorkflowOriginalResolve }); delete window.fixtureWorkflowOriginalResolve; delete window.fixtureWorkflowConfigRelease; delete window.fixtureWorkflowConfigReads; });
+      }
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
+    });
+    await check('whole-tree playback restarts a failed run and rearms bounded automatic goal work', async () => {
+      const sid = await createSession('时间线失败后整树继续验收');
+      const tree = await page.evaluate(sid => {
+        const tree = window.fixtureTimeline.createTimelineTree(sid, { title: 'WORKFLOW_FAILURE_RESUME_TREE' });
+        window.fixtureTimeline.applyTimelinePatch(sid, { tree: tree.id, tasks: [{ id: 'recover-failure', title: '恢复失败任务', status: 'active' }] });
+        window.fixtureWorkflow.createGoal(sid, { objective: 'WORKFLOW_FAILURE_RESUME_GOAL', maxGoalRounds: 4 });
+        window.fixtureWorkflow.stopGoalContinuation(sid);
+        return tree.id;
+      }, sid);
+      const before = await requestCount();
+      await replies([{ status: 401, text: 'WORKFLOW_FIXTURE_PROVIDER_FAILURE' }]);
+      await send('WORKFLOW_FAIL_BEFORE_TIMELINE_RESUME');
+      await page.waitForFunction(() => { const chat = window.fixtureChat.getState(); return chat.sessions.find(item => item.id === chat.activeSessionId)?.messages.some(message => message.agentTrace?.outcome === 'error'); });
+      await idle();
+      await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+      await sameRequests(before + 1, 'a permanent provider failure produces one failed request and no automatic retry');
+      assert.equal(await page.evaluate(sid => window.fixtureWorkflow.getGoalActivation(sid), sid), 'disarmed');
+      const failedGoal = (await workflow()).goal;
+      await openTimeline();
+      const playback = timelinePanel().locator('.timeline-playback');
+      assert.equal(await playback.getAttribute('data-action'), 'resume', 'idle active work offers Continue after the failure');
+      assert.equal(await playback.isEnabled(), true);
+      await replies([
+        { defer: true, text: 'WORKFLOW_FAILURE_RESUMED_HUMAN' },
+        { calls: [
+          { name: 'timeline_tasks', arguments: { tree, tasks: [{ id: 'recover-failure', status: 'done', note: 'WORKFLOW_FAILURE_RECOVERY_VERIFIED' }] } },
+          { name: 'update_goal', arguments: { goal_id: '$current-goal', revision: 1, action: 'complete' } },
+        ] },
+        { text: 'WORKFLOW_FAILURE_GOAL_COMPLETE' },
+      ]);
+      await playback.evaluate(node => { node.click(); node.click(); });
+      await page.waitForFunction(() => typeof window.fixtureWorkflowRelease === 'function');
+      const resumedGoal = (await workflow()).goal;
+      assert.equal(resumedGoal.phase, 'active');
+      assert(resumedGoal.revision > failedGoal.revision, 'the explicit tree continuation records a new goal activation revision');
+      assert.equal(await page.evaluate(sid => window.fixtureWorkflow.getGoalActivation(sid), sid), 'armed');
+      await sameRequests(before + 2, 'one tree click admits one resumed human round, including rapid repeated clicks');
+      assert.equal((await timeline()).view.annotations.length, 1);
+      assert.equal((await timeline()).view.annotations[0].control.delivery, 'accepted');
+      await page.evaluate(() => { const release = window.fixtureWorkflowRelease; window.fixtureWorkflowRelease = undefined; release(); });
+      await page.waitForFunction(() => { const chat = window.fixtureChat.getState(); return window.fixtureWorkflow.getSessionWorkflow(chat.activeSessionId).goal?.phase === 'complete'; });
+      await idle();
+      await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+      const completedRequests = await requestCount();
+      assert(completedRequests >= before + 3 && completedRequests <= before + 4, 'the resumed human turn is followed by one automatic tool round and at most one closing response');
+      assert.equal((await workflow()).goal.roundsStarted, 1, 'whole-tree continuation restores actual automatic scheduling');
+      assert.equal(await page.evaluate(sid => window.fixtureWorkflow.getGoalActivation(sid), sid), 'disarmed');
+      assert.equal((await timeline()).view.trees.find(item => item.id === tree).tasks[0].status, 'done');
+      const results = (await state()).messages.flatMap(message => message.agentTrace?.steps.flatMap(step => step.toolResults) ?? []);
+      assert(results.some(result => result.toolName === 'update_goal' && result.ok), 'a real model tool completes the goal through its exact admitted round');
+      assert(results.filter(result => result.toolName === 'timeline_tasks' || result.toolName === 'update_goal').every(result => result.ok));
+      await page.waitForTimeout(300);
+      await sameRequests(completedRequests, 'completed goal cannot spawn an unbounded continuation loop');
+      evidence.push({ name: 'failed-tree-resume-goal-round', failedGoal, resumedGoal, requests: completedRequests - before });
+      await screen('timeline-failure-resumes-goal');
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
+    });
+    await check('failed Timeline admission remains unknown and retries immediately with the same control', async () => {
+      const sid = await createSession('时间线未接收立即重试验收');
+      const tree = await page.evaluate(sid => { const tree = window.fixtureTimeline.createTimelineTree(sid, { title: 'WORKFLOW_ADMISSION_RETRY_TREE' }); window.fixtureTimeline.applyTimelinePatch(sid, { tree: tree.id, tasks: [{ id: 'retry-admission', title: '检查未接收请求', status: 'paused', note: '等待显式继续' }] }); return tree.id; }, sid);
+      await openTimeline();
+      const playback = timelinePanel().locator('.timeline-playback');
+      const before = await requestCount();
+      await page.evaluate(() => { window.fixtureWorkflowOriginalResolve = window.fixtureSettings.getState().resolveLLMConfig; window.fixtureSettings.setState({ resolveLLMConfig: async () => null }); });
+      let control;
+      try {
+        await playback.click();
+        await page.waitForFunction(() => { const chat = window.fixtureChat.getState(); return window.fixtureTimeline.getTimeline(chat.activeSessionId).view.annotations.at(-1)?.control?.delivery === 'unknown'; });
+        control = (await timeline()).view.annotations.at(-1);
+        assert.equal(control.control.outcome, null);
+        assert.equal(await playback.getAttribute('data-retry'), 'true');
+        assert.equal(await playback.isEnabled(), true, 'no model config never locks the request behind the confirmation timeout');
+        await sameRequests(before, 'no config cannot claim provider admission');
+        assert.equal((await state()).messages.length, 0, 'failed admission adds no user or assistant conversation messages');
+        await page.evaluate(() => window.fixtureSettings.setState({ resolveLLMConfig: async () => { throw new Error('WORKFLOW_CONFIG_LOAD_FAILED'); } }));
+        await playback.click();
+        await timelinePanel().getByRole('alert').waitFor();
+        await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+        assert.equal((await timeline()).view.annotations.length, 1);
+        assert.equal((await timeline()).view.annotations[0].id, control.id);
+        assert.equal((await timeline()).view.annotations[0].control.delivery, 'unknown');
+        assert.equal(await playback.isEnabled(), true, 'configuration read failures remain immediately retryable');
+        await sameRequests(before, 'configuration errors never mark a nonexistent provider request accepted');
+        await screen('timeline-admission-unknown-retry');
+      } finally {
+        await page.evaluate(() => { window.fixtureSettings.setState({ resolveLLMConfig: window.fixtureWorkflowOriginalResolve }); delete window.fixtureWorkflowOriginalResolve; });
+      }
+      await replies([{ calls: [
+        { name: 'timeline_tasks', arguments: { tree, tasks: [{ id: 'retry-admission', status: 'active', note: 'WORKFLOW_ADMISSION_RETRY_APPLIED' }] } },
+        { name: 'timeline_reply', arguments: { id: '$latest-timeline-discussion', text: 'WORKFLOW_ADMISSION_ACCEPTED' } },
+      ] }, { text: 'WORKFLOW_ADMISSION_RETRY_FINISHED' }]);
+      await playback.click();
+      await page.waitForFunction(() => { const chat = window.fixtureChat.getState(); return window.fixtureTimeline.getTimeline(chat.activeSessionId).view.annotations.at(-1)?.reply?.text === 'WORKFLOW_ADMISSION_ACCEPTED'; });
+      await idle();
+      await page.getByRole('button', { name: '停止生成', exact: true }).waitFor({ state: 'hidden' });
+      assert.equal((await timeline()).view.annotations.length, 1, 'successful admission still uses the original failed control identity');
+      assert.equal((await timeline()).view.annotations[0].id, control.id);
+      assert.equal((await timeline()).view.annotations[0].control.delivery, 'accepted');
+      assert.equal((await timeline()).view.annotations[0].control.outcome.status, 'applied');
+      await sameRequests(before + 2, 'the recovered model receives one task turn and one final answer');
+      await screen('timeline-admission-retry-applied');
+      await timelinePanel().getByRole('button', { name: '关闭时间线', exact: true }).press('Enter');
+    });
+    await check('history fixture retains pre/post workflow roots through page reloads', async () => {
+      const history = await page.evaluate(async ownedSessions => {
+        await window.fixtureFlushChat();
+        const roots = await window.fixtureHistory.invoke('session_history_roots');
+        return { complete: roots.complete, sessions: roots.sessions.filter(session => ownedSessions.includes(session.id)), commands: window.fixtureHistory.calls.map(call => call.command) };
+      }, ownedSessions);
+      assert.equal(history.complete, true); assert(history.sessions.length > 0);
+      assert(history.sessions.some(session => session.messages.some(message => message.historyCheckpointId)), 'Sealed history roots retain linked workflow messages');
+      assert(history.commands.includes('session_history_checkpoint')); assert(history.commands.includes('session_history_seal'));
     });
   } catch (error) {
     await screen('failure').catch(() => {});

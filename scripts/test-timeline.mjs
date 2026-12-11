@@ -265,6 +265,99 @@ test('read filters discard empty placeholders without changing IDs, conflicts or
   return { placeholderKinds: 3, annotationFormats: notes.length, readOnly: true };
 });
 
+test('task tree placeholders preserve writes, root moves and durable retry identity', async () => {
+  const id = session(), selected = tree(id);
+  patch(id, selected, [{ id: 'group', title: 'Group' }, { id: 'child', parent: 'group', title: 'Child' }]);
+  let acknowledged;
+  for (const placeholder of ['', '  \t\n', null, undefined]) {
+    const args = { tree: placeholder, tasks: [{ id: 'child', parent: null, note: 'Move the existing task to the root' }, { id: 'new', title: 'New root', description: '', note: '', details: '' }] };
+    const original = structuredClone(args);
+    const result = await api.executeTimelineTool('timeline_tasks', args, id, 'placeholder-task-tree');
+    assert.equal(result.tree, selected.id);
+    assert.deepEqual(args, original, 'normalization must preserve the original write arguments');
+    acknowledged ??= snapshot(id);
+    assert.equal(snapshot(id), acknowledged, 'placeholder variants must share the same durable retry');
+  }
+  const saved = current(id).view.trees.find(item => item.id === selected.id);
+  assert.equal(saved.tasks.find(task => task.id === 'child').parent, null);
+  assert.equal(saved.tasks.find(task => task.id === 'new').parent, null);
+  assert.equal(saved.tasks.length, 3);
+  assert.equal(JSON.parse(globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id)).timeline.view.trees[0].tasks.length, 3);
+  return { placeholderKinds: 4, rootMovePreserved: true, persistedRetry: true };
+});
+
+test('pull placeholders use the selected tree and default limit without writes', async () => {
+  const id = session(), selected = tree(id);
+  patch(id, selected, Array.from({ length: 14 }, (_, index) => ({ id: 'task-' + index, title: 'Task ' + index })));
+  await api.flushChatStorage();
+  const expected = await api.executeTimelineTool('timeline_pull', {}, id);
+  assert.equal(expected.tasks.length, 12); assert.equal(expected.total, 14); assert.equal(expected.hasMore, true);
+  const before = snapshot(id), persisted = globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id), writes = globalThis.__timelineFixtureWrites;
+  const placeholders = ['', '  \t\n', null, undefined];
+  for (const treePlaceholder of placeholders) for (const limitPlaceholder of placeholders) {
+    const args = { tree: treePlaceholder, limit: limitPlaceholder }, original = structuredClone(args);
+    assert.deepEqual(await api.executeTimelineTool('timeline_pull', args, id), expected);
+    assert.deepEqual(args, original, 'pull normalization must not mutate the model call');
+  }
+  for (const placeholder of placeholders) assert.equal((await api.executeTimelineTool('timeline_pull', { tree: placeholder, limit: 1 }, id)).tasks.length, 1);
+  await api.flushChatStorage();
+  assert.equal(snapshot(id), before); assert.equal(globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id), persisted); assert.equal(globalThis.__timelineFixtureWrites, writes);
+  return { placeholderPairs: 16, defaultLimit: expected.tasks.length, readOnly: true };
+});
+
+test('explicit task and pull tree selectors never fall back to another tree', async () => {
+  const id = session(), first = tree(id, 'First');
+  patch(id, first, [{ id: 'first-task', title: 'First task' }]);
+  const second = tree(id, 'Second');
+  patch(id, second, [{ id: 'second-task', title: 'Second task' }]);
+  const secondBefore = JSON.stringify(current(id).view.trees.find(item => item.id === second.id));
+  for (const placeholder of ['', '  \t\n', null, undefined]) {
+    const args = { tree: first.id, limit: placeholder }, original = structuredClone(args);
+    const pulled = await api.executeTimelineTool('timeline_pull', args, id);
+    assert.equal(pulled.tree.id, first.id); assert.deepEqual(pulled.tasks.map(task => task.id), ['first-task']);
+    assert.equal(current(id).view.activeTreeId, second.id); assert.deepEqual(args, original);
+  }
+  const args = { tree: first.id, tasks: [{ id: 'first-task', status: 'done', note: 'Verified the first tree only' }] }, original = structuredClone(args);
+  assert.equal((await api.executeTimelineTool('timeline_tasks', args, id)).tree, first.id);
+  assert.deepEqual(args, original); assert.equal(current(id).view.activeTreeId, first.id);
+  assert.equal(JSON.stringify(current(id).view.trees.find(item => item.id === second.id)), secondBefore);
+  const before = snapshot(id);
+  for (const name of ['timeline_tasks', 'timeline_pull']) {
+    const invalid = { tree: 'missing-tree', ...(name === 'timeline_tasks' ? { tasks: [{ id: 'should-not-exist', title: 'Wrong tree' }] } : {}) };
+    await assert.rejects(api.executeTimelineTool(name, invalid, id), /Unknown task tree/);
+    assert.equal(snapshot(id), before);
+  }
+  return { explicitTrees: 2, wrongTreeWrites: 0 };
+});
+
+test('empty selectors preserve no-tree behavior and strict atomic write validation', async () => {
+  const id = session(), placeholders = ['', '  \t\n', null, undefined], empty = snapshot(id);
+  for (const placeholder of placeholders) {
+    await assert.rejects(api.executeTimelineTool('timeline_tasks', { tree: placeholder, tasks: [{ id: 'new', title: 'New' }] }, id), /Start a tree with timeline_tree first/);
+    const pulled = await api.executeTimelineTool('timeline_pull', { tree: placeholder, limit: placeholder }, id);
+    assert.equal(pulled.tree, null); assert.equal(pulled.next, 'plan');
+    assert.equal(snapshot(id), empty);
+  }
+  const selected = tree(id); patch(id, selected, [{ id: 'kept', title: 'Original title' }]);
+  await api.flushChatStorage();
+  const before = snapshot(id), persisted = globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id);
+  const badFields = [{ id: '' }, { title: null }, { parent: '' }, { status: null }, { status: '' }, { done: null }, { note: null }, { weight: '' }, { unexpected: true }];
+  for (const placeholder of placeholders) for (const fields of badFields) {
+    const args = { tree: placeholder, tasks: [{ id: 'kept', title: 'Must not be saved' }, { id: 'bad', title: 'Bad', ...fields }] }, original = structuredClone(args);
+    await assert.rejects(api.executeTimelineTool('timeline_tasks', args, id), /Timeline 参数无效/);
+    assert.deepEqual(args, original); assert.equal(snapshot(id), before);
+  }
+  for (const name of ['timeline_tasks', 'timeline_pull']) for (const invalid of [0, false, [], {}]) {
+    await assert.rejects(api.executeTimelineTool(name, { tree: invalid, ...(name === 'timeline_tasks' ? { tasks: [{ id: 'new', title: 'New' }] } : {}) }, id), /tree \[invalid_type\]/);
+  }
+  for (const limit of [0, -1, 1.5, 1001, '12', false, [], {}]) await assert.rejects(api.executeTimelineTool('timeline_pull', { tree: '', limit }, id), /limit \[/);
+  for (const tasks of [null, '', []]) await assert.rejects(api.executeTimelineTool('timeline_tasks', { tree: '', tasks }, id), /tasks \[/);
+  await assert.rejects(api.executeTimelineTool('timeline_pull', { tree: '', unexpected: true }, id), /unrecognized_keys/);
+  await api.flushChatStorage();
+  assert.equal(snapshot(id), before); assert.equal(globalThis.__timelineFixtureIdb.get('eaicoding-chat-session:' + id), persisted);
+  return { rejectedWriteBatches: placeholders.length * badFields.length, strictSelectors: true, noImplicitTreeCreation: true };
+});
+
 test('parent failures preserve atomic batches and corrected writes keep root and slash-ID semantics', async () => {
   const id = session(), selected = tree(id);
   await api.executeTimelineTool('timeline_tasks', { tree: selected.id, tasks: [{ id: 'group', title: 'Group' }, { id: 'child', parent: 'group', title: 'Child', description: 'Scope', note: 'Result', details: 'Evidence' }] }, id);
