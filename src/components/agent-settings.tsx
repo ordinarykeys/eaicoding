@@ -45,8 +45,8 @@ function AgentPanel({ config, edit }: { config: AgentRuntimeSettings; edit: Edit
     <p>默认 600 秒；收到正文、思考或协议活动时重新计时。单轮最长一小时。</p>
     <label className="agent-setting-field">额外授权目录（每行一个绝对路径）<Textarea aria-label="额外授权目录" value={config.additionalRoots.join('\n')} onChange={event => edit({ additionalRoots: lines(event.target.value) })} /></label>
     <div className="agent-settings-actions"><Button variant="outline" onClick={() => void addDirectory('additionalRoots', config, edit)}>添加授权目录</Button></div>
-    <label className="agent-setting-toggle"><input type="checkbox" checked={config.commandsEnabled} onChange={event => edit({ commandsEnabled: event.target.checked })} />启用命令与测试工具</label>
-    <p>仅运行下面列出的程序，工作目录限制在授权范围内。程序本身可访问当前账户的文件和网络；仅添加可信程序。</p>
+    <label className="agent-setting-toggle"><input type="checkbox" checked={config.commandsEnabled} onChange={event => edit({ commandsEnabled: event.target.checked })} />启用命令、交互终端与测试工具</label>
+    <p>仅运行下面列出的程序。交互终端默认使用 powershell.exe，也须列入白名单。程序可访问当前账户的文件和网络；仅添加可信程序。</p>
     <label className="agent-setting-field">允许执行的程序（每行一个名称或绝对路径）<Textarea aria-label="允许执行的程序" value={config.allowedExecutables.join('\n')} onChange={event => edit({ allowedExecutables: lines(event.target.value) })} /></label>
   </>;
 }

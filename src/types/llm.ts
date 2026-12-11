@@ -45,6 +45,10 @@ export interface ChatMessage {
   content: string;
   /** Durable user image references; bytes are loaded only when building a model request. */
   images?: ChatImage[];
+  /** Native Git checkpoint captured before this user message was admitted. */
+  historyCheckpointId?: string;
+  historyWorkspaceRoot?: string;
+  historyBroadChanges?: boolean;
   timestamp: number;
   isStreaming?: boolean;
   /** Linked tool-call id when role === "tool" */
@@ -81,6 +85,8 @@ export interface ChatSession {
   messages: ChatMessage[];
   createdAt: number;
   updatedAt: number;
+  /** Archived sessions retain their transcript and native Git history. */
+  archivedAt?: number;
   config?: Partial<LLMConfig>;
   workspacePath?: string;
   permissionMode?: PermissionMode;
@@ -170,6 +176,7 @@ export interface ToolResult {
   outputArchiveFailed?: boolean;
   /** Exact successful native mutation; UI only, excluded from model observations. */
   sourceChange?: { path: string; before: string | null; after: string };
+  sourceChanges?: { path: string; before: string | null; after: string | null }[];
   toolCallId: string;
   toolName: string;
   /** True when execution succeeded — this does **not** imply the underlying
@@ -258,8 +265,21 @@ export interface AgentPlan {
   updatedAt: number;
 }
 
+export interface SubagentSnapshot {
+  name: string;
+  parent: string;
+  description: string;
+  status: 'running' | 'completed' | 'error' | 'aborted' | 'needs_input';
+  startedAt: number;
+  endedAt?: number;
+  result?: string;
+  toolCallCount: number;
+  currentStatus?: string;
+}
+
 /** Full agent execution trace, persisted on the assistant message. */
 export interface AgentTrace {
+  subagents?: SubagentSnapshot[];
   usage?: TokenUsage;
   contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number; localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number; breakdown?: { systemTokens: number; toolsTokens: number; messageTokens: number } };
   /** Model-facing replacement transcript; execution evidence remains in steps. */

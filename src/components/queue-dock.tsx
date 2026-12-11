@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { CaretDown, CaretUp, Check, File, X } from "@phosphor-icons/react";
 import type { ChatImage } from "@/types/llm";
+import type { GoalRef } from '@/services/workflow/types';
 import { ImageAttachments } from "./image-attachments";
 
 import { QueueIcon, QueueEditIcon, QueueTrashIcon, QueueSendIcon } from "./queue-icons";
@@ -12,6 +13,9 @@ export interface QueuedMessage {
   files: string[];
   images?: ChatImage[];
   origin?: "workflow";
+  workflowWake?: boolean;
+  timelineControlId?: string;
+  timelineGoal?: GoalRef | null;
 }
 
 // Mirrors Harness QueueDock: one inline row; multiple rows collapse to a count.

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { invokeHistoryNative } from '@/services/session-history';
 import { invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { useSettingsStore } from "@/stores/settings";
 import { isECodeBackendPath, isECodeTextSourcePath } from "./ecode-paths";
@@ -21,7 +22,10 @@ import type {
 
 import { withAgentPermission } from '@/services/permissions';
 function invokeTask<T>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
-  return nativeInvokeTask<T>(command, withAgentPermission(args, signal), signal);
+  const permission = withAgentPermission({}, signal);
+  return invokeHistoryNative(command, args, signal, (resolved, protectedWrite) => protectedWrite
+    ? invoke<T>(command, { ...resolved, ...permission })
+    : nativeInvokeTask<T>(command, { ...resolved, ...permission }, signal));
 }
 
 const SNAPSHOT_READ_MAX_CHARS = 8_000_000;
@@ -306,6 +310,7 @@ function generatedSourcePathFor(
   workflowId: string,
   sourceHint: string | null | undefined,
 ): string {
+  if (looksLikeEFile(sourceHint)) return normalizeWinPath(sourceHint!.trim());
   const explicitDir = configuredGenerateDir();
   const baseDir = explicitDir || artifactRoot(ecodeDir);
   const stem = sanitizeFileName(fileStem(sourceHint || ecodeDir, "project"), "project");

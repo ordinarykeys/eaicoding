@@ -25,7 +25,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static SETTINGS_WRITE: Mutex<()> = Mutex::const_new(());
 
 fn defaults() -> Value {
-    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "additionalRoots": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet"], "mcpServers": [], "idleTimeoutSeconds": 600 })
+    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "additionalRoots": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet", "powershell.exe"], "mcpServers": [], "idleTimeoutSeconds": 600 })
 }
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
@@ -34,7 +34,7 @@ fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         .map_err(|e| e.to_string())?
         .join("agent-settings-v1.enc"))
 }
-async fn settings(app: &AppHandle) -> Result<Value, String> {
+pub(crate) async fn settings(app: &AppHandle) -> Result<Value, String> {
     match tokio::fs::read_to_string(settings_path(app)?).await {
         Ok(encrypted) => serde_json::from_str(&crypto::decrypt_secret(encrypted)?)
             .map_err(|_| "Agent 设置文件损坏".into()),
@@ -333,6 +333,9 @@ async fn persist_settings(app: &AppHandle, config: &Value, previous: &Value) -> 
     .await?;
     if config == previous {
         return Ok(());
+    }
+    if config["commandsEnabled"] != previous["commandsEnabled"] || config["allowedExecutables"] != previous["allowedExecutables"] {
+        crate::session_permissions::reset_terminals()?;
     }
     let path = settings_path(app)?;
     tokio::fs::create_dir_all(path.parent().unwrap())

@@ -3,7 +3,8 @@ import { useChatScroll } from "@/hooks/use-chat-scroll";
 import { QueueDock, type QueuedMessage } from "@/components/queue-dock";
 import { ChatComposer } from "@/components/chat-composer";
 import { ImageAttachments } from "@/components/image-attachments";
-import { importImageFile, importImagePath, isImagePath, validateImageBatch } from "@/services/image-attachments";
+import { importImageFile, importImagePath, isImagePath, validateImageBatch, pinImageAttachments, notifyImageAttachmentRootsChanged, type ImageAttachmentPin } from "@/services/image-attachments";
+import { startSessionCacheMaintenance } from '@/services/session-maintenance';
 import { assertModelImageInput } from "@/services/llm/image-content";
 import { TrajectoryView } from "@/components/trajectory-view";
 import { TurnReview } from "@/components/turn-review";
@@ -26,6 +27,7 @@ import {
 } from "react";
 import {
   CircleNotch,
+  ArrowCounterClockwise,
   FileText,
   ListChecks,
   MagnifyingGlass,
@@ -58,15 +60,17 @@ import { startAgentRun } from "@/services/agent/runner";
 import { WorkflowDialogs, WorkflowStatus } from "@/components/workflow";
 import { TimelineProgress, TimelinePanel } from "@/components/timeline";
 import { ToolApprovalDialog } from "@/components/tool-approval";
+import { SessionRollbackDialog } from '@/components/session-rollback-dialog';
+import { acknowledgeHistoryRestore, captureSessionCheckpoint, hasInterruptedHistory, loadPendingHistoryRestores, restoreSessionHistory, sealSessionHistory, serializeHistory, settledHistorySession, type HistoryContext } from '@/services/session-history';
 import { compactSession } from "@/services/agent/manual-compaction";
 import { claimSessionActivity, isSessionBusy } from "@/services/agent/session-activity";
-import { finishGoalRun, getSessionWorkflow, isPlanMode, isGoalRoundClaimCurrent, stopGoalContinuation, createGoal, enterPlanMode } from "@/services/workflow/session";
-import type { GoalRoundClaim } from "@/services/workflow/types";
+import { finishGoalRun, getSessionWorkflow, getGoalActivation, isPlanMode, isGoalRoundClaimCurrent, stopGoalContinuation, resumeGoal, createGoal, enterPlanMode } from "@/services/workflow/session";
+import type { GoalRef, GoalRoundClaim } from "@/services/workflow/types";
 import { useGoalContinuation, notifyGoalContinuation } from "@/hooks/use-goal-continuation";
 import { recordTimelineActivity } from "@/services/timeline/reports";
 import { mountTimelineReports } from "@/services/timeline-host";
 import "@/styles/session-workflow-host.css";
-import { readExecutionSnapshot, type ExecutionSnapshot } from '@/services/agent/execution-store';
+import { clearExecutionSnapshot, readExecutionSnapshot, type ExecutionSnapshot } from '@/services/agent/execution-store';
 import { DesktopPet, emitPet } from "@/components/desktop-pet";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -80,6 +84,7 @@ import type {
   AgentApprovalDecision,
   AgentUserChoiceRequest,
   ChatMessage,
+  ChatSession,
   ChatImage,
   LLMConfig,
   ToolCall,
@@ -150,21 +155,76 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     accountRequest: boolean;
     config: LLMConfig | null;
     cancelled: boolean;
+    settling: boolean;
+    admitted: boolean;
+    admission?: Promise<void>;
+    timelineControlId?: string;
+    timelineGoal?: GoalRef | null;
     cancelFrame?: () => void;
   }>());
   const [runRevision, setRunRevision] = useState(0);
   const mountedRef = useRef(false);
   const notifyRuns = useCallback(() => { if (mountedRef.current) setRunRevision(value => value + 1); }, []);
   const blockedQueues = useRef(new Set<string>());
-  const [pendingMessages, setPendingMessages] = useState<QueuedMessage[]>([]);
+  const [pendingMessages, publishPendingMessages] = useState<QueuedMessage[]>([]);
+  const pendingMessagesRef = useRef<QueuedMessage[]>([]);
+  const setPendingMessages = useCallback((change: QueuedMessage[] | ((items: QueuedMessage[]) => QueuedMessage[])) => {
+    notifyImageAttachmentRootsChanged();
+    const next = typeof change === 'function' ? change(pendingMessagesRef.current) : change;
+    pendingMessagesRef.current = next; publishPendingMessages(next);
+  }, []);
+  const [rollbackTarget, setRollbackTarget] = useState<{ sessionId: string; message: ChatMessage } | null>(null);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [rollbackError, setRollbackError] = useState('');
+  const rollbackLock = useRef(false);
+  const historyReady = useRef(false);
+  const [historyRecoveryError, setHistoryRecoveryError] = useState('');
+  const [historyRecoveryAttempt, setHistoryRecoveryAttempt] = useState(0);
+  const [historyRecovered, setHistoryRecovered] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
   const draftsRef = useRef(drafts);
   const updateDrafts = useCallback((change: (previous: Record<string, ComposerDraft>) => Record<string, ComposerDraft>) => {
     const next = change(draftsRef.current);
+    notifyImageAttachmentRootsChanged();
     draftsRef.current = next;
     setDrafts(next);
   }, []);
   const imageImports = useRef(new Set<string>());
+  const imagePins = useRef(new Set<ImageAttachmentPin>());
+  useEffect(() => {
+    let stopped = false; historyReady.current = false; setHistoryRecovered(false);
+    const recover = async () => {
+      try {
+        if (!useChatStore.persist.hasHydrated()) await new Promise<void>(resolve => {
+          const unsubscribe = useChatStore.persist.onFinishHydration(() => { unsubscribe(); resolve(); });
+          if (useChatStore.persist.hasHydrated()) { unsubscribe(); resolve(); }
+        });
+        await serializeHistory(async () => {
+          const pending = await loadPendingHistoryRestores();
+          if (stopped) return;
+          for (const receipt of pending) {
+            await flushChatStorage();
+            const restored = settledHistorySession(receipt.session);
+            if (!useChatStore.getState().replaceSession(receipt.sessionId, restored)) useChatStore.setState(state => ({ sessions: [{ ...restored, permissionMode: 'read-only' }, ...state.sessions], activeSessionId: state.activeSessionId ?? restored.id }));
+            stopGoalContinuation(receipt.sessionId);
+            await clearExecutionSnapshot(receipt.sessionId);
+            await flushChatStorage();
+            await acknowledgeHistoryRestore({ workspaceRoot: receipt.workspaceRoot, sessionId: receipt.sessionId, checkpointId: receipt.checkpointId });
+            updateDrafts(items => ({ ...items, [receipt.sessionId]: receipt.session.historyDraft ?? EMPTY_DRAFT }));
+          }
+        });
+        if (!stopped) { historyReady.current = true; setHistoryRecovered(true); setHistoryRecoveryError(''); }
+      } catch (error) { if (!stopped) setHistoryRecoveryError(error instanceof Error ? error.message : String(error)); }
+    };
+    void recover();
+    return () => { stopped = true; historyReady.current = false; };
+  }, [historyRecoveryAttempt, updateDrafts]);
+  useEffect(() => startSessionCacheMaintenance(() => ({
+    draftImages: Object.values(draftsRef.current).flatMap(draft => draft.images),
+    queuedImages: pendingMessagesRef.current.flatMap(item => item.images ?? []),
+    busy: !historyReady.current || rollbackLock.current || runs.current.size > 0 || compactions.current.size > 0 || imageImports.current.size > 0,
+  })), []);
+  useEffect(() => () => { for (const pin of imagePins.current) pin.release(); imagePins.current.clear(); }, []);
   const [, setImageImportRevision] = useState(0);
   const draftKey = activeSessionId ?? "";
   const input = drafts[draftKey]?.text ?? "";
@@ -270,11 +330,23 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     const unsubscribe = useChatStore.subscribe((state, previous) => {
       if (state.sessions === previous.sessions) return;
       const ids = new Set(state.sessions.map(item => item.id));
+      const available = new Set(state.sessions.filter(item => item.archivedAt === undefined).map(item => item.id));
       for (const [sid, run] of runs.current) {
-        if (ids.has(sid)) continue;
+        if (available.has(sid)) continue;
         run.cancelled = true; run.cancelFrame?.(); run.handle?.abort();
         runs.current.delete(sid);
         blockedQueues.current.delete(sid);
+      }
+      if (previous.sessions.some(item => item.archivedAt === undefined && !available.has(item.id))) {
+        setPendingMessages(items => items.filter(item => ids.has(item.sessionId)).map(item =>
+          !available.has(item.sessionId) && item.workflowWake ? { ...item, workflowWake: false } : item));
+        for (const item of previous.sessions) {
+          if (available.has(item.id)) continue;
+          if (ids.has(item.id)) { stopGoalContinuation(item.id); blockedQueues.current.add(item.id); }
+          else blockedQueues.current.delete(item.id);
+          workflowReady.current.delete(item.id);
+        }
+        notifyRuns();
       }
       if (state.sessions.length < previous.sessions.length) {
         setPendingMessages(items => items.filter(item => ids.has(item.sessionId)));
@@ -296,17 +368,24 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   useEffect(() => {
     setOpenedDocuments([]); setSelectedPreviewId(null); setWorkspaceTab("start"); setWorkspaceFocused(false); setPreviewVisible(false);
     setConversationView("chat"); setReviewMessageId(null);
+    if (!rollbackLock.current) { setRollbackTarget(null); setRollbackError(''); }
   }, [activeSessionId]);
 
   useEffect(() => { void invoke<string>("default_workspace").then(setDefaultWorkspace).catch(error => toast.error(`读取默认工作区失败：${String(error)}`)); }, []);
   const chooseWorkspace = async () => {
+    if (rollbackLock.current) return;
     if (useChatStore.getState().activeSessionId && runs.current.has(useChatStore.getState().activeSessionId!)) return;
     try {
       const selected = await openDialog({ directory: true, multiple: false, title: "选择会话工作区", ...(workspace ? { defaultPath: workspace } : {}) });
       if (typeof selected !== "string") return;
       const store = useChatStore.getState();
-      const sid = store.activeSessionId ?? store.createSession();
+      const current = store.sessions.find(item => item.id === store.activeSessionId);
+      const oldRoot = current?.workspacePath ?? defaultWorkspace;
+      const normalized = (root: string) => root.replaceAll(String.fromCharCode(92), '/').split('/').filter(Boolean).join('/').toLowerCase();
+      const changingHistoryRoot = current?.messages.some(item => item.historyCheckpointId) && normalized(oldRoot) !== normalized(selected);
+      const sid = changingHistoryRoot ? store.createSession() : store.activeSessionId ?? store.createSession();
       store.setWorkspace(sid, selected);
+      if (changingHistoryRoot) toast.info('已为新工作区创建会话，原会话及回退历史已保留。');
     } catch (error) { toast.error(`选择工作区失败：${String(error)}`); }
   };
 
@@ -315,11 +394,12 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     if (imageImports.current.has(key)) { toast.info("正在导入图片，请稍候"); return false; }
     if (key && !useChatStore.getState().sessions.some(item => item.id === key)) return false;
     imageImports.current.add(key);
+    const pin = pinImageAttachments(); imagePins.current.add(pin);
     setImageImportRevision(value => value + 1);
     try {
       const imported: ChatImage[] = [];
       for (const source of sources) {
-        imported.push(await (typeof source === "string" ? importImagePath(source) : importImageFile(source)));
+        imported.push(await (typeof source === "string" ? importImagePath(source, { pin }) : importImageFile(source, { pin })));
         if (!mountedRef.current || key && !useChatStore.getState().sessions.some(item => item.id === key)) return false;
       }
       if (!mountedRef.current || key && !useChatStore.getState().sessions.some(item => item.id === key)) return false;
@@ -338,6 +418,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       return false;
     } finally {
       imageImports.current.delete(key);
+      pin.release(); imagePins.current.delete(pin);
       if (mountedRef.current) setImageImportRevision(value => value + 1);
     }
   }, [updateDrafts]);
@@ -386,23 +467,29 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     resumeSnapshot?: ExecutionSnapshot;
     source?: "human" | "goal" | "runtime";
     goalRound?: GoalRoundClaim;
+    timelineControlId?: string;
+    timelineGoal?: GoalRef | null;
     onAccepted?: () => void;
+    onSuperseded?: () => void;
+    beforeSession?: ChatSession;
   }) => {
     const text = options.text.trim();
     const files = options.files ?? [];
     const images = options.images ?? [];
-    if (!text && files.length === 0 && images.length === 0) return;
+    if (!historyReady.current || rollbackLock.current || !text && files.length === 0 && images.length === 0) return;
     const store = useChatStore.getState();
     const sid = options.sessionId ?? store.activeSessionId ?? store.createSession(deriveSessionTitle(text));
-    if (runs.current.has(sid) || compactions.current.has(sid) || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
+    if (runs.current.has(sid) || compactions.current.has(sid) || !useChatStore.getState().sessions.some(item => item.id === sid && item.archivedAt === undefined)) return;
     if (options.goalRound && !isGoalRoundClaimCurrent(sid, options.goalRound)) return;
     const releaseActivity = claimSessionActivity(sid, "run");
     if (!releaseActivity) return;
     let finalOutcome: AgentTrace["outcome"] = "error";
+    let superseded = false;
     const timelineToolBase = useChatStore.getState().sessions.find(item => item.id === sid)?.timeline?.toolCount ?? 0;
     // Lock before awaiting configuration: only this conversation becomes busy.
     const run = { status: "正在思考" as string | null, handle: null as ReturnType<typeof startAgentRun> | null,
-      accountRequest: false, config: null as LLMConfig | null, cancelled: false, cancelFrame: () => {} };
+      accountRequest: false, config: null as LLMConfig | null, cancelled: false, settling: false, admitted: false,
+      admission: undefined as Promise<void> | undefined, timelineControlId: options.timelineControlId, timelineGoal: options.timelineGoal, cancelFrame: () => {} };
     runs.current.set(sid, run);
     workflowReady.current.delete(sid);
     blockedQueues.current.add(sid);
@@ -440,26 +527,60 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       await flushChatStorage();
       if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
       const userContent = messageWithFiles(text, files);
+      const beforeSession = useChatStore.getState().sessions.find(item => item.id === sid)!;
+      const runWorkspace = options.resumeSnapshot?.workspaceRoot ?? beforeSession.workspacePath ?? defaultWorkspace;
+      const messageId = crypto.randomUUID();
+      const historyContext = await captureSessionCheckpoint(() => options.beforeSession ?? useChatStore.getState().sessions.find(item => item.id === sid) ?? beforeSession, runWorkspace, messageId, { text, files, images });
+      if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
+      const timeline = useChatStore.getState().sessions.find(item => item.id === sid)?.timeline?.view;
+      const control = timeline?.annotations.find(note => note.id === options.timelineControlId);
+      const goal = getSessionWorkflow(sid).goal;
+      const expectedGoal = run.timelineGoal;
+      if (expectedGoal !== undefined && (expectedGoal === null ? goal !== null : goal?.id !== expectedGoal.id || goal.revision !== expectedGoal.revision)) {
+        superseded = true;
+        options.onSuperseded?.();
+        return;
+      }
+      // A whole-plan Resume is an explicit user action; a discussion or leaf request is not.
+      if (expectedGoal && control?.control?.action === 'resume' && control.target.kind === 'tree' && control.target.tree === timeline?.activeTreeId
+        && goal && goal.phase !== 'complete' && goal.roundsStarted < goal.maxGoalRounds && getGoalActivation(sid) !== 'armed') resumeGoal(sid, goal);
+      const admittedGoal = getSessionWorkflow(sid).goal;
+      run.admitted = true;
       options.onAccepted?.();
       if (visible()) { toLatest(); emitPet({ state: "thinking", bubble: "Thinking..." }); }
       setChatPersistThrottling(true);
-      appendMessage(sid, { role: "user", contextOrigin: options.source === "goal" || options.source === "runtime" ? "runtime" : "user", content: userContent, images: images.length ? images : undefined });
+      appendMessage(sid, { id: messageId, role: "user", contextOrigin: options.source === "goal" || options.source === "runtime" ? "runtime" : "user", content: userContent, images: images.length ? images : undefined, historyCheckpointId: historyContext.checkpointId, historyWorkspaceRoot: runWorkspace, historyBroadChanges: historyContext.broadChanges });
       assistantMsgId = appendMessage(sid, { role: "assistant", content: "", isStreaming: true });
       const sessionSnapshot = useChatStore.getState().sessions.find(item => item.id === sid);
-      const runWorkspace = options.resumeSnapshot?.workspaceRoot ?? sessionSnapshot?.workspacePath ?? defaultWorkspace;
       if (runWorkspace && !sessionSnapshot?.workspacePath) useChatStore.getState().setWorkspace(sid, runWorkspace);
+      await flushChatStorage();
+      const current = useChatStore.getState().sessions.find(item => item.id === sid);
+      const goalChanged = !!current && options.timelineGoal !== undefined && getSessionWorkflow(sid).goal !== admittedGoal;
+      if (run.cancelled || !mountedRef.current || !current || goalChanged || options.goalRound && !isGoalRoundClaimCurrent(sid, options.goalRound)) {
+        superseded = goalChanged;
+        finalOutcome = 'aborted';
+        if (current) updateMessage(sid, assistantMsgId, { isStreaming: false, content: goalChanged ? '时间线启动已被较新的目标操作取消。' : '操作已停止。', activeToolCallId: undefined });
+        return;
+      }
       const history = (sessionSnapshot?.messages ?? []).filter(message => message.id !== assistantMsgId).slice(0, -1);
       recordTimelineActivity(sid, { running: true });
       const handle = startAgentRun({
         config, mode: isPlanMode(getSessionWorkflow(sid)) ? "plan" : "agent", source: options.source ?? "human", goalRound: options.goalRound,
         userInput: userContent, userImages: images, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
         approveSourceEdits: useSettingsStore.getState().approveSourceEdits, unifiedToolApproval: true,
-        onApprovalRequest: request => {
-          if (run.cancelled) return Promise.resolve({ verdict: "reject" as const });
+        onApprovalRequest: (request, signal) => {
+          if (run.cancelled || signal?.aborted) return Promise.resolve({ verdict: "reject" as const });
           run.status = "等待工具执行审批"; notifyRuns();
           return new Promise<AgentApprovalDecision>(resolve => {
             const previous = approvals.current.get(sid); previous?.resolve({ verdict: "reject", reason: "审批已被新请求替代" });
-            approvals.current.set(sid, { request, resolve }); setApprovalRevision(value => value + 1);
+            const cancel = () => {
+              if (approvals.current.get(sid) === pending) { approvals.current.delete(sid); setApprovalRevision(value => value + 1); }
+              pending.resolve({ verdict: 'reject', reason: '所属任务已停止' });
+            };
+            const pending = { request, resolve: (decision: AgentApprovalDecision) => { signal?.removeEventListener('abort', cancel); resolve(decision); } };
+            approvals.current.set(sid, pending); setApprovalRevision(value => value + 1);
+            signal?.addEventListener('abort', cancel, { once: true });
+            if (signal?.aborted) cancel();
           });
         },
         onStatus: status => {
@@ -473,6 +594,9 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
         },
         onAssistantToken: token => { if (acceptingTokens && !run.cancelled) { streamBuffer += token; publishTokens(); } },
         onReasoningToken: token => { if (acceptingTokens && !run.cancelled) { reasoningBuffer += token; publishTokens(); } },
+        onSubagentsChange: runningTrace => {
+          if (assistantMsgId) updateMessage(sid, assistantMsgId, { agentTrace: runningTrace });
+        },
         onToolProgress: (_step, runningTrace, activeToolCallId) => {
           cancelTokenFrame(); streamBuffer = ""; reasoningBuffer = "";
           updateMessage(sid, assistantMsgId!, { content: "", reasoningContent: "", isStreaming: true, agentTrace: runningTrace, activeToolCallId });
@@ -489,6 +613,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
         },
       });
       run.handle = handle;
+      if (run.cancelled) handle.abort();
       notifyRuns();
       const trace = await handle.promise;
       finalOutcome = trace.outcome;
@@ -519,24 +644,37 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
         isStreaming: false, activeToolCallId: undefined });
       if (visible()) { toast.error(message); emitPet({ state: "error", bubble: "Interrupted" }); }
     } finally {
+      run.settling = true;
       acceptingTokens = false; cancelTokenFrame();
       if (!run.cancelled && (finalOutcome === "answer" || finalOutcome === "needs_input")) workflowReady.current.add(sid);
       else workflowReady.current.delete(sid);
-      if (runs.current.get(sid) === run) runs.current.delete(sid);
       settleApproval(sid, { verdict: "reject", reason: "本轮执行已结束" });
-      releaseActivity();
       if (useChatStore.getState().sessions.some(item => item.id === sid)) {
+        if (!run.admitted && run.timelineGoal !== undefined) {
+          const currentGoal = getSessionWorkflow(sid).goal;
+          const expected = run.timelineGoal;
+          if (expected === null ? currentGoal !== null : currentGoal?.id !== expected.id || currentGoal.revision !== expected.revision) {
+            superseded = true;
+            options.onSuperseded?.();
+          }
+        }
         recordTimelineActivity(sid, { running: false });
-        finishGoalRun(sid, run.cancelled ? "aborted" : finalOutcome, options.goalRound);
+        if (!superseded) finishGoalRun(sid, run.cancelled ? "aborted" : finalOutcome, options.goalRound);
       }
-      notifyGoalContinuation();
+      try {
+        await flushChatStorage();
+        const current = useChatStore.getState().sessions.find(item => item.id === sid);
+        if (current) await sealSessionHistory(current);
+      } catch (error) { if (visible()) toast.error(`保存会话历史失败：${error instanceof Error ? error.message : String(error)}`); }
+      if (runs.current.get(sid) === run) runs.current.delete(sid);
+      releaseActivity();
       setChatPersistThrottling(runs.current.size > 0);
-      void flushChatStorage();
+      notifyGoalContinuation();
       notifyRuns();
     }
   }, [resolveLLMConfig, toLatest, appendMessage, updateMessage, defaultWorkspace, notifyRuns]);
 
-  const steerMessages = useCallback((items: QueuedMessage[]) => {
+  const steerMessages = useCallback(async (items: QueuedMessage[]) => {
     if (!items.length) return false;
     const sid = items[0].sessionId;
     const run = runs.current.get(sid);
@@ -549,13 +687,21 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       }
     } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); return false; }
     const correction = items.map(item => messageWithFiles(item.text, item.files)).join("\n\n");
-    if (run?.cancelled || !run?.handle?.steer(correction, () => appendMessage(sid, { role: "user", contextOrigin: "user", content: correction, images: images.length ? images : undefined }), images)) { toast.error("当前暂时无法插话，请稍后重试"); return false; }
+    const beforeSession = useChatStore.getState().sessions.find(item => item.id === sid);
+    if (rollbackLock.current || !beforeSession || run?.cancelled || !run?.handle) return false;
+    try {
+      const messageId = crypto.randomUUID();
+      const root = beforeSession.workspacePath ?? defaultWorkspace;
+      const checkpoint = await captureSessionCheckpoint(() => useChatStore.getState().sessions.find(item => item.id === sid) ?? beforeSession, root, messageId, { text: items.map(item => item.text).join('\n\n'), files: items.flatMap(item => item.files), images });
+      if (run.cancelled || !run.handle.steer(correction, () => appendMessage(sid, { id: messageId, role: 'user', contextOrigin: 'user', content: correction, images: images.length ? images : undefined, historyCheckpointId: checkpoint.checkpointId, historyWorkspaceRoot: root, historyBroadChanges: checkpoint.broadChanges }), images)) return false;
+    } catch (error) { toast.error(String(error instanceof Error ? error.message : error)); return false; }
     const ids = new Set(items.map(item => item.id));
     setPendingMessages(previous => previous.filter(item => !ids.has(item.id)));
     return true;
-  }, [appendMessage]);
+  }, [appendMessage, defaultWorkspace]);
 
   const handleSend = useCallback(async (alternate = false) => {
+    if (!historyReady.current || rollbackLock.current) return;
     const submittedDraft = draftsRef.current[draftKey] ?? EMPTY_DRAFT;
     const text = submittedDraft.text.trim();
     const files = submittedDraft.files;
@@ -573,13 +719,14 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
         if (command === "timeline") { openTimeline(); return; }
         const sid = sessionId ?? createSession();
         if (!body) { setWorkflowDialog({ sessionId: sid, action: command as "goal" | "plan" }); return; }
+        const beforeSession = structuredClone(useChatStore.getState().sessions.find(item => item.id === sid)!);
         if (command === "goal") createGoal(sid, { objective: body }); else enterPlanMode(sid);
-        void runAgentMessage({ text: body, sessionId: sid }); return;
+        void runAgentMessage({ text: body, sessionId: sid, beforeSession }); return;
       }
     }
     if (sessionId && compactions.current.has(sessionId)) { toast.info("正在压缩上下文，请稍后发送"); return; }
     if (!text && files.length === 0 && images.length === 0) {
-      if (alternate && sessionId) steerMessages(pendingMessages.filter(item => item.sessionId === sessionId));
+      if (alternate && sessionId) await steerMessages(pendingMessages.filter(item => item.sessionId === sessionId));
       return;
     }
     if (sessionId && runs.current.has(sessionId)) {
@@ -595,7 +742,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       const preferred = useSettingsStore.getState().busyEnterBehavior;
       const behavior = alternate ? preferred === "queue" ? "steer" : "queue" : preferred;
       const item = { id: crypto.randomUUID(), sessionId, text, files, images };
-      if (behavior !== "steer" || !steerMessages([item])) setPendingMessages(previous => [...previous, item]);
+      if (behavior !== "steer" || !await steerMessages([item])) setPendingMessages(previous => [...previous, item]);
       clearAcceptedDraft(draftKey);
       return;
     }
@@ -610,21 +757,28 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
 
   useEffect(() => {
     const visited = new Set<string>();
-    const ordered = [...pendingMessages.filter(item => item.origin === "workflow"), ...pendingMessages.filter(item => item.origin !== "workflow")];
+    const ordered = [...pendingMessages.filter(item => item.origin === 'workflow' && item.workflowWake),
+      ...pendingMessages.filter(item => item.origin === 'workflow' && !item.workflowWake), ...pendingMessages.filter(item => item.origin !== 'workflow')];
     for (const next of ordered) {
       if (visited.has(next.sessionId)) continue;
       visited.add(next.sessionId);
+      if (!useChatStore.getState().sessions.some(item => item.id === next.sessionId && item.archivedAt === undefined)) continue;
       if (runs.current.has(next.sessionId) || compactions.current.has(next.sessionId) || isSessionBusy(next.sessionId)) continue;
-      if (blockedQueues.current.has(next.sessionId) && !(next.origin === "workflow" && workflowReady.current.has(next.sessionId))) continue;
-      void runAgentMessage({ ...next, onAccepted: () => setPendingMessages(previous => previous.filter(item => item.id !== next.id)) });
+      if (blockedQueues.current.has(next.sessionId) && !(next.origin === "workflow" && (next.workflowWake || workflowReady.current.has(next.sessionId)))) continue;
+      if (next.workflowWake) setPendingMessages(items => items.map(item => item.id === next.id ? { ...item, workflowWake: false } : item));
+      const remove = () => setPendingMessages(previous => previous.filter(item => item.id !== next.id));
+      void runAgentMessage({ ...next, onAccepted: remove, onSuperseded: remove });
     }
   }, [pendingMessages, runRevision, runAgentMessage]);
 
   const sendQueuedMessage = useCallback(async (item: QueuedMessage) => {
-    if (runs.current.has(item.sessionId)) { steerMessages([item]); return; }
+    if (runs.current.has(item.sessionId)) { await steerMessages([item]); return; }
+    const goal = item.origin === 'workflow' ? getSessionWorkflow(item.sessionId).goal : undefined;
+    const timelineGoal = goal === undefined ? item.timelineGoal : goal ? { id: goal.id, revision: goal.revision } : null;
+    if (item.origin === 'workflow') stopGoalContinuation(item.sessionId);
     // The dock action is busy until admission, rather than for the whole run.
     await new Promise<void>(resolve => {
-      void runAgentMessage({ ...item, onAccepted: () => {
+      void runAgentMessage({ ...item, timelineGoal, onSuperseded: () => setPendingMessages(previous => previous.filter(entry => entry.id !== item.id)), onAccepted: () => {
         setPendingMessages(previous => previous.filter(entry => entry.id !== item.id));
         resolve();
       } }).finally(resolve);
@@ -642,6 +796,8 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     if (!sid) return;
     stopGoalContinuation(sid);
     workflowReady.current.delete(sid);
+    setPendingMessages(items => items.some(item => item.sessionId === sid && item.workflowWake)
+      ? items.map(item => item.sessionId === sid ? { ...item, workflowWake: false } : item) : items);
     compactions.current.get(sid)?.abort();
     settleApproval(sid, { verdict: "reject", reason: "用户停止任务" });
     const run = runs.current.get(sid);
@@ -659,14 +815,42 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     hasQueued: sid => pendingMessages.some(item => item.sessionId === sid),
     onError: error => toast.error(`目标续跑已停止：${error instanceof Error ? error.message : String(error)}`),
   });
-  const sendTimelineRequest = (text: string, sid: string) => {
-    if (!useChatStore.getState().sessions.some(item => item.id === sid)) return;
-    if (runs.current.has(sid) || compactions.current.has(sid) || isSessionBusy(sid)) {
-      stopGoalContinuation(sid);
-      setPendingMessages(previous => [...previous, { id: crypto.randomUUID(), sessionId: sid, text, files: [], origin: "workflow" }]);
+  const sendTimelineRequest = async (text: string, sid: string, timelineControlId?: string) => {
+    if (!historyReady.current || rollbackLock.current) throw new Error('会话历史尚未就绪，请稍后重试时间线请求');
+    const current = useChatStore.getState().sessions.find(item => item.id === sid);
+    if (!current) throw new Error('会话已不存在');
+    if (current.archivedAt !== undefined) throw new Error('会话已归档，请先恢复后再执行。');
+    const goal = getSessionWorkflow(sid).goal;
+    const timelineGoal = goal ? { id: goal.id, revision: goal.revision } : null;
+    const activeRun = runs.current.get(sid);
+    if (timelineControlId && activeRun?.timelineControlId === timelineControlId && !activeRun.cancelled && !activeRun.settling) {
+      if (!activeRun.admitted) activeRun.timelineGoal = timelineGoal;
+      await activeRun.admission;
       return;
     }
-    void runAgentMessage({ text, sessionId: sid });
+    if (timelineControlId && pendingMessagesRef.current.some(item => item.sessionId === sid && item.timelineControlId === timelineControlId)) {
+      if (!activeRun || activeRun.cancelled || activeRun.settling) {
+        stopGoalContinuation(sid);
+        setPendingMessages(items => items.map(item => item.sessionId === sid && item.timelineControlId === timelineControlId ? { ...item, timelineGoal, workflowWake: true } : item));
+        notifyRuns();
+      }
+      return;
+    }
+    stopGoalContinuation(sid);
+    if (runs.current.has(sid) || compactions.current.has(sid) || isSessionBusy(sid)) {
+      // A fresh click during cancellation/final persistence authorizes the next run.
+      setPendingMessages(previous => [...previous, { id: crypto.randomUUID(), sessionId: sid, text, files: [], origin: "workflow",
+        workflowWake: activeRun?.cancelled || activeRun?.settling, timelineControlId, timelineGoal }]);
+      return;
+    }
+    const admission = new Promise<void>((resolve, reject) => {
+      let accepted = false;
+      void runAgentMessage({ text, sessionId: sid, timelineControlId, timelineGoal, onAccepted: () => { accepted = true; resolve(); } })
+        .then(() => { if (!accepted) reject(new Error('时间线请求未进入执行，请检查模型配置后重试')); }, reject);
+    });
+    const run = runs.current.get(sid);
+    if (run) run.admission = admission;
+    await admission;
   };
   const openWorkflow = (action: "goal" | "plan") => {
     const sid = useChatStore.getState().activeSessionId ?? createSession();
@@ -677,6 +861,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     timelineRequested.current = sid; setPreviewVisible(false); setTimelineOpen(true);
   };
   const handleCompact = async () => {
+    if (rollbackLock.current) return;
     const sid = useChatStore.getState().activeSessionId;
     if (!sid || runs.current.has(sid) || compactions.current.has(sid)) return;
     const controller = new AbortController(); compactions.current.set(sid, controller); notifyRuns();
@@ -698,6 +883,55 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       await runAgentMessage({ text: '恢复并继续上次中断的任务。', sessionId: sid, resumeSnapshot: snapshot });
     } catch (error) { toast.error('读取执行检查点失败：' + (error instanceof Error ? error.message : String(error))); }
   }, [runAgentMessage]);
+
+  const requestRollback = useCallback((message: ChatMessage) => {
+    const sessionId = useChatStore.getState().activeSessionId;
+    if (!sessionId || !message.historyCheckpointId || rollbackLock.current) return;
+    setRollbackError(''); setRollbackTarget({ sessionId, message });
+  }, []);
+  const confirmRollback = async () => {
+    if (!rollbackTarget || rollbackLock.current) return;
+    const { sessionId, message } = rollbackTarget;
+    if (runs.current.size || compactions.current.size) { setRollbackError('请先等待正在执行的任务完成或停止，再进行回退。'); return; }
+    const current = useChatStore.getState().sessions.find(item => item.id === sessionId);
+    if (useChatStore.getState().activeSessionId !== sessionId || !current?.messages.some(item => item.id === message.id)) { setRollbackTarget(null); return; }
+    const targetIndex = current.messages.findIndex(item => item.id === message.id);
+    const removedRoots = new Set(current.messages.slice(targetIndex).filter(item => item.historyCheckpointId).map(item => (item.historyWorkspaceRoot ?? current.workspacePath ?? '').replaceAll(String.fromCharCode(92), '/').toLowerCase()));
+    if (removedRoots.size > 1) { setRollbackError('后续消息涉及多个工作区，无法作为同一次回退恢复。请先从最近工作区的消息开始回退。'); return; }
+    const releaseActivity = claimSessionActivity(sessionId, 'maintenance');
+    if (!releaseActivity) { setRollbackError('会话正在执行其他操作，请等待完成后再回退。'); return; }
+    rollbackLock.current = true; setRollbackBusy(true); setRollbackError('');
+    stopGoalContinuation(sessionId); blockedQueues.current.add(sessionId);
+    let filesRestored = false;
+    try {
+      await flushChatStorage();
+      const context: HistoryContext = { sessionId, checkpointId: message.historyCheckpointId!, workspaceRoot: message.historyWorkspaceRoot ?? current.workspacePath ?? '' };
+      const result = await restoreSessionHistory(context);
+      filesRestored = true;
+      const historyDraft = result.session.historyDraft;
+      const settled = settledHistorySession(result.session);
+      if (!useChatStore.getState().replaceSession(sessionId, settled)) throw new Error('会话已被删除，代码已恢复；请重新打开会话历史。');
+      await clearExecutionSnapshot(sessionId);
+      await flushChatStorage();
+      await acknowledgeHistoryRestore(context);
+      workflowReady.current.delete(sessionId); settleApproval(sessionId, { verdict: 'reject', reason: '会话已回退' });
+      setPendingMessages(items => items.filter(item => item.sessionId !== sessionId));
+      updateDrafts(items => ({ ...items, [sessionId]: historyDraft ?? EMPTY_DRAFT }));
+      if (useChatStore.getState().activeSessionId === sessionId) {
+        setOpenedDocuments([]); setSelectedPreviewId(null); setPreviewVisible(false); setWorkspaceTab('start');
+        setConversationView('chat'); setReviewMessageId(null); setTimelineOpen(false);
+        setWorkflowDialog({ sessionId: null, action: null }); setHistoryWindow({ sessionId, count: 140 });
+      }
+      setRollbackTarget(null); toast.success(`已回退，恢复 ${result.restoredFiles} 个文件，移除 ${result.deletedFiles} 个新增文件`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (filesRestored) {
+        historyReady.current = false; setHistoryRecovered(false); setRollbackTarget(null);
+        setHistoryRecoveryError(`代码已恢复，会话保存尚未完成：${message}。请重试恢复。`);
+      } else setRollbackError(message);
+    }
+    finally { releaseActivity(); rollbackLock.current = false; setRollbackBusy(false); notifyRuns(); }
+  };
 
   return (
     <DocumentPreviewContext.Provider value={openPreview}>
@@ -731,6 +965,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
             )}
           </header>
 
+          {historyRecoveryError && <div role="alert" className="mx-6 rounded border border-destructive p-3 text-sm">{historyRecoveryError}<button type="button" className="ml-3 underline" onClick={() => setHistoryRecoveryAttempt(value => value + 1)}>重试恢复</button></div>}
           {codeWorkView && Boolean(session?.messages.length) && <div className="conversation-view-tabs" role="tablist" aria-label="会话视图">
             <button type="button" role="tab" aria-selected={conversationView === "chat"} onClick={() => setConversationView("chat")}>对话</button>
             <button type="button" role="tab" aria-selected={conversationView === "trajectory"} onClick={() => setConversationView("trajectory")}>轨迹</button>
@@ -761,7 +996,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
 
               {virtualMessages.items.map((msg, index) => (
                 <Fragment key={msg.id}>
-                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} />
+                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} onRollback={requestRollback} rollbackDisabled={!historyRecovered || rollbackBusy || runs.current.size > 0 || compactions.current.size > 0} />
                   {virtualMessages.offset + index === lastAssistantMessageIndex && (
                     <div className="message-enter chat-pet-row flex justify-start">
                       <DesktopPet placement="chat" />
@@ -783,6 +1018,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
               onEdit={(id, text) => setPendingMessages(previous => previous.map(item => item.id === id ? { ...item, text } : item))} />
             {showLatest && <button type="button" className="chat-jump-latest" onClick={toLatest}><CaretDown size={14} />回到最新</button>}
             <ChatComposer value={input} onChange={setInput} onSend={alternate => void handleSend(alternate)} onStop={handleStop} running={isStreaming} hasQueue={pendingMessages.some(item => item.sessionId === activeSessionId)}
+              sendDisabled={!historyRecovered || rollbackBusy}
               files={attachedFiles} onAttach={() => void handleAttachFile()} onRemove={path => setAttachedFiles(files => files.filter(file => file !== path))}
               images={attachedImages} onAddImages={handleAddImages} onRemoveImage={removeImage} importing={importingImages}
               onNewChat={() => { createSession(); }}
@@ -808,9 +1044,17 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
           />
         )}
         </WorkspacePane>
-        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={text => sendTimelineRequest(text, activeSessionId)} /></aside>}
+        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={(text, controlId) => sendTimelineRequest(text, activeSessionId, controlId)} /></aside>}
         <WorkflowDialogs key={`workflow:${activeSessionId ?? "empty"}`} sessionId={activeSessionId} busy={isStreaming || compacting} action={workflowDialog.sessionId === activeSessionId ? workflowDialog.action : null} onClose={() => setWorkflowDialog(previous => ({ ...previous, action: null }))} onStart={text => { const sid = workflowDialog.sessionId; if (sid) void runAgentMessage({ text, sessionId: sid }); }} />
         <ToolApprovalDialog request={activeSessionId ? approvals.current.get(activeSessionId)?.request ?? null : null} onDecision={decision => { if (activeSessionId) settleApproval(activeSessionId, decision); }} onStop={handleStop} />
+        <SessionRollbackDialog open={rollbackTarget !== null} busy={rollbackBusy} error={rollbackError} warning={rollbackTarget && session ? (() => {
+          const index = session.messages.findIndex(item => item.id === rollbackTarget.message.id);
+          const tail = session.messages.slice(Math.max(0, index));
+          const warnings: string[] = [];
+          if (tail.some(item => item.historyBroadChanges)) warnings.push('后续任务执行过外部命令或工具。回退会恢复其本地受管范围内检测到的改动，其中可能包含执行期间的手动修改；远端操作不在恢复范围内。');
+          if (hasInterruptedHistory(rollbackTarget.sessionId, tail.flatMap(item => item.historyCheckpointId ? [item.historyCheckpointId] : []))) warnings.push('任务曾中断，将按重启时检测到的文件状态校验并回退，可能包含中断期间的本地修改。');
+          return warnings.join(' ');
+        })() : undefined} onCancel={() => { if (!rollbackLock.current) setRollbackTarget(null); }} onConfirm={() => void confirmRollback()} />
       </div>
 
     </DocumentPreviewContext.Provider>
@@ -832,7 +1076,27 @@ function messageWithFiles(text: string, files: string[]): string {
 // ---------------------------------------------------------------------------
 
 const TOOL_LABELS: Record<string, string> = {
+  subagent: "委派子任务",
+  subagent_fork: "分叉子任务",
+  list_agents: "查看子智能体",
+  send_message: "发送协作消息",
+  wait_agent: "等待子任务",
+  cancel_agent: "停止子任务",
   list_workspace_files: "浏览工作区",
+  find_workspace_files: "定位工程文件",
+  search_workspace: "检索工程源码",
+  start_command: "启动后台命令",
+  read_job_output: "读取任务输出",
+  write_job_input: "发送任务输入",
+  list_jobs: "查看后台任务",
+  cancel_job: "停止后台任务",
+  terminal_open: "打开交互终端",
+  terminal_read: "读取终端输出",
+  terminal_write: "发送终端输入",
+  terminal_list: "查看交互终端",
+  terminal_close: "关闭交互终端",
+  preview_batch_edit: "预检批量修改",
+  apply_batch_edit: "批量修改文件",
   scan_easy_language_env: "扫描易语言环境",
   update_plan: "更新计划",
   search_user_modules: "查询模块库",
@@ -891,11 +1155,15 @@ const MessageBubble = memo(function MessageBubble({
   onChoice,
   onReview,
   onResume,
+  onRollback,
+  rollbackDisabled,
 }: {
   message: ChatMessage;
   onChoice: (choice: string, request: AgentUserChoiceRequest) => void;
   onReview: (id: string) => void;
   onResume: () => void;
+  onRollback: (message: ChatMessage) => void;
+  rollbackDisabled: boolean;
 }) {
   const codeWorkView = useSettingsStore(s => s.codeWorkView);
   const changes = useMemo(() => turnChanges(message.agentTrace), [message.agentTrace]);
@@ -906,6 +1174,7 @@ const MessageBubble = memo(function MessageBubble({
 
   return (
     <div
+      data-message-id={message.id}
       className={cn(
         "message-enter flex gap-3",
         isUser ? "justify-end" : "justify-start",
@@ -933,7 +1202,7 @@ const MessageBubble = memo(function MessageBubble({
         )}
 
         {!isUser && trace && <AgentArtifacts trace={trace} />}
-        {!message.isStreaming && displayContent && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} />}
+        {!message.isStreaming && (displayContent || isUser) && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} onRollback={isUser ? () => onRollback(message) : undefined} rollbackDisabled={rollbackDisabled || !message.historyCheckpointId} rollbackUnavailable={!message.historyCheckpointId} />}
         {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={onResume}>从执行检查点恢复</button>}
         {codeWorkView && changes.length > 0 && <button type="button" className="turn-changes-summary" onClick={() => onReview(message.id)}><Code size={14} />{changes.length} 个文件已更改<span>查看本轮改动</span></button>}
 
@@ -950,7 +1219,7 @@ const MessageBubble = memo(function MessageBubble({
   );
 });
 
-function ReplyActions({ text, isUser, timestamp }: { text: string; isUser: boolean; timestamp: number }) {
+function ReplyActions({ text, isUser, timestamp, onRollback, rollbackDisabled, rollbackUnavailable }: { text: string; isUser: boolean; timestamp: number; onRollback?: () => void; rollbackDisabled?: boolean; rollbackUnavailable?: boolean }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -967,6 +1236,7 @@ function ReplyActions({ text, isUser, timestamp }: { text: string; isUser: boole
   return <div className="assistant-actions" data-user={isUser}>
     {isUser && <time dateTime={new Date(timestamp).toISOString()}>{time}</time>}
     <button type="button" className="message-copy" aria-label={copied ? "已复制" : label} onClick={() => void copy()}>{copied ? <Check size={15} /> : <CopySimple size={15} />}<span>{copied ? "已复制" : "复制"}</span></button>
+    {isUser && <button type="button" className="message-copy" aria-label="回退到这条消息之前" disabled={rollbackDisabled} aria-description={rollbackUnavailable ? '这条旧消息没有可回退的历史' : rollbackDisabled ? '请先等待任务完成或停止' : '回退代码和会话到这条消息之前'} onClick={onRollback}><ArrowCounterClockwise size={15} /><span>回退</span></button>}
     {!isUser && <time dateTime={new Date(timestamp).toISOString()}>{time}</time>}
   </div>;
 }

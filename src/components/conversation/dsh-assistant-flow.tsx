@@ -9,6 +9,7 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Brain, CaretDown, CaretUp, Code, FileText, Globe, ListChecks, MagnifyingGlass, PencilSimple, Question, Terminal } from '@phosphor-icons/react';
 import type { ChatMessage, ToolCall, ToolResult } from '@/types/llm';
+import { SubagentPanel } from '@/components/subagent-panel';
 import { assistantFlowNodes, groupAssistantFlow, type AssistantFlowEntry, type ProcessMember } from './assistant-flow-model';
 import { reasoningText } from './reasoning-text';
 import { useDisclosure } from './use-disclosure';
@@ -29,9 +30,10 @@ const LIVE_LABELS: Record<Activity, string> = { thinking: '正在思考', read: 
 /** Upstream tool-category classifier, with EAiCoding tool names at the same boundary. */
 function activity(name: string): Activity {
   if (['read', 'read_file', 'read_image', 'list_workspace_files', 'parse_efile', 'export_efile_to_ecode'].includes(name)) return 'read';
-  if (['write', 'edit', 'apply_patch', 'save_text_file', 'apply_search_replace', 'generate_efile_from_code', 'generate_efile_from_ecode', 'generate_gui_project'].includes(name)) return 'edit';
+  if (['write', 'edit', 'apply_patch', 'save_text_file', 'apply_search_replace', 'apply_batch_edit', 'generate_efile_from_code', 'generate_efile_from_ecode', 'generate_gui_project'].includes(name)) return 'edit';
+  if (['find_workspace_files', 'preview_batch_edit'].includes(name)) return 'search';
   if (name === 'grep' || name === 'glob' || name.includes('search') || name.endsWith('_inspect') || name.startsWith('inspect_')) return name === 'web_search' ? 'web' : 'search';
-  if (['bash', 'pwsh', 'exec_command', 'write_stdin', 'run_command', 'run_tests', 'compile_efile'].includes(name) || name.startsWith('terminal_')) return 'commands';
+  if (['bash', 'pwsh', 'exec_command', 'write_stdin', 'run_command', 'run_tests', 'start_command', 'read_job_output', 'write_job_input', 'list_jobs', 'cancel_job', 'compile_efile'].includes(name) || name.startsWith('terminal_')) return 'commands';
   if (name === 'web_fetch') return 'web';
   if (['todo_write', 'create_goal', 'update_goal', 'get_goal', 'update_plan'].includes(name)) return 'plan';
   if (['ask_user_question', 'request_user_input', 'ask_user_choice'].includes(name)) return 'questions';
@@ -176,5 +178,6 @@ export const DshAssistantFlow = memo(function DshAssistantFlow({ message, render
         {entry.node.text && renderMarkdown(entry.node.text)}
         {entry.node.streaming && <div className="assistant-activity" role="status" aria-label={entry.node.text ? '正在生成回复' : '正在思考'}><span className="assistant-activity-dot" />{!entry.node.text && '正在思考'}</div>}
       </div>)}
+    <SubagentPanel subagents={message.agentTrace?.subagents} />
   </div>;
 });

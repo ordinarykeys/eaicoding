@@ -23,6 +23,7 @@ export interface PlaybackState {
   annotations: readonly Annotation[]
   trees: readonly Tree[]
   now: number
+  running?: boolean
 }
 
 /** Express user intent without editing agent-owned progress optimistically. */
@@ -68,7 +69,7 @@ export function TaskActions({
     latestControl(playback.annotations, target)
   const control = receipt?.control
   const unconfirmed = control?.outcome === null
-  const waiting = receipt !== undefined && unconfirmed && playback.now - receipt.createdAt < CONTROL_WAIT_MS
+  const waiting = receipt !== undefined && unconfirmed && playback.running !== false && playback.now - receipt.createdAt < CONTROL_WAIT_MS
   const retry = unconfirmed || control?.outcome?.status === 'answered'
   const available =
     status !== 'done' && status !== 'retired' && tree.tasks.some(task => task.status !== 'retired')
@@ -86,7 +87,7 @@ export function TaskActions({
       setBusy(false)
     }
   }, [])
-  const action = retry ? control.action : status === 'active' ? 'pause' : 'resume'
+  const action = retry ? control.action : status === 'active' && playback.running !== false ? 'pause' : 'resume'
   const requesting = status !== 'done' && !waiting && !retry
   const text =
     status === 'done'
@@ -98,8 +99,8 @@ export function TaskActions({
           : t(action === 'pause' ? 'pauseTask' : 'resumeTask')
   const label = wholePlan && requesting ? t(action === 'pause' ? 'pausePlan' : 'resumePlan') : text
   const runTask = useCallback(() => {
-    void perform(() => request({ action, tree, ...(task === undefined ? {} : { task }) }))
-  }, [action, perform, request, task, tree])
+    void perform(() => request({ action, tree, ...(task === undefined ? {} : { task }), ...(retry && receipt ? { controlId: receipt.id } : {}) }))
+  }, [action, perform, request, task, tree, retry, receipt?.id])
   const closeMenu = useCallback((): void => { setMenu(false) }, [])
   const toggleMenu = useCallback((): void => { setMenu(!menu) }, [menu])
   const selectPriority = useCallback((id: string): void => {

@@ -2,7 +2,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     fs,
     path::{Component, Path, PathBuf},
     sync::{LazyLock, Mutex},
@@ -10,8 +10,36 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-static CACHE: LazyLock<Mutex<HashMap<String, Value>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const METADATA_CACHE_CAPACITY: usize = 16;
+
+#[derive(Default)]
+struct MetadataCache {
+    // Oldest access first. A small deque keeps eviction and promotion explicit.
+    entries: VecDeque<(String, Value)>,
+}
+
+impl MetadataCache {
+    fn get(&mut self, sha: &str) -> Option<Value> {
+        let index = self.entries.iter().position(|(key, _)| key == sha)?;
+        let entry = self.entries.remove(index)?;
+        let value = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, sha: String, value: Value) {
+        if let Some(index) = self.entries.iter().position(|(key, _)| key == &sha) {
+            self.entries.remove(index);
+        }
+        self.entries.push_back((sha, value));
+        while self.entries.len() > METADATA_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+}
+
+static CACHE: LazyLock<Mutex<MetadataCache>> =
+    LazyLock::new(|| Mutex::new(MetadataCache::default()));
 
 #[derive(Debug, Serialize)]
 pub struct SupportLibraryInspection {
@@ -201,7 +229,6 @@ pub async fn inspect_with_helper(
         .lock()
         .map_err(|_| "metadata cache unavailable")?
         .get(&sha)
-        .cloned()
     {
         return Ok(inspection(&path, sha, raw, query, max_items));
     }
@@ -251,9 +278,6 @@ pub async fn inspect_with_helper(
     }
     enrich(&mut raw);
     let mut cache = CACHE.lock().map_err(|_| "metadata cache unavailable")?;
-    if cache.len() >= 16 {
-        cache.clear();
-    }
     cache.insert(sha.clone(), raw.clone());
     Ok(inspection(&path, sha, raw, query, max_items))
 }
@@ -491,6 +515,38 @@ pub async fn inspect_support_library(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_cache_evicts_only_least_recently_accessed_sha() {
+        let mut cache = MetadataCache::default();
+        for index in 0..METADATA_CACHE_CAPACITY {
+            cache.insert(format!("sha-{index}"), json!({"index": index}));
+        }
+        assert_eq!(cache.get("sha-0").unwrap()["index"], 0);
+        cache.insert("sha-new".into(), json!({"index": 99}));
+        assert_eq!(cache.entries.len(), METADATA_CACHE_CAPACITY);
+        assert!(cache.get("sha-1").is_none());
+        assert_eq!(cache.get("sha-0").unwrap()["index"], 0);
+        for index in 2..METADATA_CACHE_CAPACITY {
+            assert!(cache.get(&format!("sha-{index}")).is_some());
+        }
+    }
+
+    #[test]
+    fn metadata_cache_updates_same_sha_without_evicting_another_library() {
+        let mut cache = MetadataCache::default();
+        for index in 0..METADATA_CACHE_CAPACITY {
+            cache.insert(format!("sha-{index}"), json!(index));
+        }
+        cache.insert("sha-0".into(), json!("updated"));
+        assert_eq!(cache.entries.len(), METADATA_CACHE_CAPACITY);
+        assert_eq!(cache.get("sha-0"), Some(json!("updated")));
+        assert!(cache.get("same-name-different-sha").is_none());
+        for index in 1..METADATA_CACHE_CAPACITY {
+            assert_eq!(cache.get(&format!("sha-{index}")), Some(json!(index)));
+        }
+    }
+
     #[test]
     #[ignore = "EXUI runtime sidecar fixture; run through scripts/test-exui-toolchain.mjs"]
     fn exui_runtime_artifact() {

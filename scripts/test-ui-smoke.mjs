@@ -41,6 +41,8 @@ import { emit } from '@tauri-apps/api/event';
 import { set as idbSet } from 'idb-keyval';
 window.fixturePutModuleIndex = (id, value) => idbSet('eaicoding-user-module:' + id, value);
 import { idbStorage } from '${sourceRoot}/lib/idb-storage';
+import * as historyIdb from 'idb-keyval';
+import { createSessionHistoryFixture } from '${sourceRoot}/../scripts/helpers/session-history-fixture.mjs';
 import '${sourceRoot}/i18n';
 import '${sourceRoot}/index.css';
 import '${sourceRoot}/styles/syntax.css';
@@ -51,6 +53,7 @@ import '${sourceRoot}/styles/composer.css';
 window.isTauri = true;
 window.fixtureEmit = emit;
 window.fixtureIpc = [];
+window.fixtureHistory = createSessionHistoryFixture({ storage: historyIdb });
 window.fixtureRequests = [];
 window.fixtureStreams = new Map();
 window.fixtureEncryptedHeaders = new Map();
@@ -64,6 +67,7 @@ idbStorage.setItem = async (name, value) => {
 };
 mockIPC((cmd, args) => {
   window.fixtureIpc.push(cmd);
+  if (window.fixtureHistory.handles(cmd)) return window.fixtureHistory.invoke(cmd, args);
   if (cmd === 'show_caption_menu') {
     window.fixtureCaptionRequest = { ...args, active: document.activeElement?.getAttribute('aria-label'), start: document.activeElement?.selectionStart, end: document.activeElement?.selectionEnd };
     return new Promise(resolve => { window.fixtureCloseCaption = resolve; });
@@ -177,6 +181,7 @@ mockIPC((cmd, args) => {
   if (cmd === 'write_text_file') { if (window.fixtureWorkflowWrite) window.fixtureWorkflowWrite(args); window.fixtureWrites = [...(window.fixtureWrites ?? []), args]; return { path: args.filePath, bytes: args.content.length }; }
   if (cmd === 'read_text_file_for_agent') {
     window.fixtureReads = [...(window.fixtureReads ?? []), args];
+    if (args.filePath === 'D:/fixture/export.md') return Promise.reject('not_found: fixture export target');
     if (window.fixtureReadFailure) throw new Error('fixture 文件暂时不可读');
     return { path: args.filePath, encoding: 'utf-8', bytes: 100, ...window.fixtureReadResponse };
   }
@@ -249,7 +254,8 @@ const { default: App } = await import('${sourceRoot}/App');
 createRoot(document.getElementById('root')).render(<App />);
 `,
 );
-const productionWorker = (await readdir(path.join(root, "dist/assets"))).find(
+const productionAssets = path.join(root, process.env.EAICODING_DIST_DIR ?? "dist", "assets");
+const productionWorker = (await readdir(productionAssets)).find(
   (name) => /^module-index\.worker-.*\.js$/.test(name),
 );
 if (!productionWorker)
@@ -307,7 +313,7 @@ await build({
   loader: { ".css": "empty" },
   logLevel: "error",
 });
-const builtCss = (await readdir(path.join(root, "dist/assets"))).find((name) =>
+const builtCss = (await readdir(productionAssets)).find((name) =>
   /^index-.*\.css$/.test(name),
 );
 if (!builtCss) throw new Error("Run npm run build before the browser smoke");
@@ -315,9 +321,9 @@ await writeFile(
   path.join(fixture, "style.css"),
   (
     await Promise.all(
-      (await readdir(path.join(root, "dist/assets")))
+      (await readdir(productionAssets))
         .filter((n) => n.endsWith(".css"))
-        .map((n) => readFile(path.join(root, "dist/assets", n), "utf8")),
+        .map((n) => readFile(path.join(productionAssets, n), "utf8")),
     )
   ).join("\n") +
     "\n" +
@@ -332,7 +338,7 @@ const server = createServer(async (req, res) => {
       new URL(req.url, "http://localhost").pathname,
     );
     if (name.startsWith("/production-assets/")) {
-      const target = path.join(root, "dist/assets", path.basename(name));
+      const target = path.join(productionAssets, path.basename(name));
       res.setHeader(
         "Content-Type",
         name.endsWith(".js") ? "text/javascript" : "application/octet-stream",
@@ -2021,6 +2027,7 @@ try {
     1,
   );
   await input.press("Control+Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[aria-label="消息输入框"]')?.value === "");
   assert.equal(await input.inputValue(), "");
   await page.evaluate(async () => {
     await window.fixtureEmitToken("已经过时的答案");
@@ -2094,6 +2101,7 @@ try {
   await queueDock.getByRole("button", { name: "保存排队消息", exact: true }).click();
   await queueDock.getByRole("button", { name: "取消排队消息", exact: true }).nth(2).click();
   await queueDock.getByRole("button", { name: "插话发送排队消息", exact: true }).nth(1).click();
+  await page.waitForFunction(() => document.querySelectorAll("[data-queue-dock] .composer-queue-row").length === 1);
   assert.equal(await queueDock.locator(".composer-queue-row").count(), 1, "only the clicked row is steered");
   assert.match(await queueDock.textContent(), /你好呀/);
   await page.evaluate(async () => {
@@ -2465,6 +2473,7 @@ try {
     return { original, sessionId };
   });
   await page.waitForFunction(() => document.querySelectorAll(".assistant-message-content").length === 140);
+  await page.waitForFunction(() => { const element = document.querySelector(".chat-message-scroll [data-radix-scroll-area-viewport]"); return element && element.scrollHeight - element.clientHeight - element.scrollTop <= 1; });
   assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 0);
   assert.equal(await page.getByText("HISTORY_ROW_141", { exact: true }).count(), 1);
   const earlier = page.getByRole("button", { name: /^加载更早的消息/ });
@@ -2474,13 +2483,17 @@ try {
     await viewport.evaluate(element => { element.scrollTop = 0; });
     await page.getByRole("button", { name: "回到最新", exact: true }).waitFor();
     const anchor = page.getByText("HISTORY_ROW_" + batch.anchor, { exact: true });
+    // The 280ms message-enter transform must settle before measuring an anchor.
+    await anchor.evaluate(async node => { const message = node.closest(".message-enter"); if (message) await Promise.all(message.getAnimations().map(animation => animation.finished)); });
     const before = await anchor.boundingBox();
+    const beforeViewport = await viewport.evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight, client: element.clientHeight }));
     await earlier.click();
     await page.waitForFunction(count => document.querySelectorAll(".assistant-message-content").length === count, batch.count);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const after = await anchor.boundingBox();
-    assert(before && after && Math.abs(after.y - before.y) <= 2, "loading earlier messages preserves the existing message viewport position");
-    historyGeometry.push({ count: batch.count, beforeY: before.y, afterY: after.y });
+    const afterViewport = await viewport.evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight, client: element.clientHeight }));
+    assert(before && after && Math.abs(after.y - before.y) <= 2, "loading earlier messages preserves the existing message viewport position " + JSON.stringify({ batch, before, after, beforeViewport, afterViewport }));
+    historyGeometry.push({ count: batch.count, beforeY: before.y, afterY: after.y, beforeViewport, afterViewport });
   }
   assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 1, "the oldest message is reachable");
   assert.equal(await earlier.count(), 0, "the history control disappears after all messages are loaded");

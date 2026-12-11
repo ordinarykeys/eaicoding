@@ -165,12 +165,42 @@ test('session deletion aborts its automatic stream without resurrecting storage 
   assert.equal(globalThis.timelineHostDb.has('eaicoding-chat-session:' + item.id), false); return { sessionResurrections: 0, pendingTimers: 0 };
 });
 
+test('archiving cancels automatic reports and preserves transcript and report settings', async () => {
+  const item = seed('archived-report', { enabled: true });
+  api.useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id !== item.id ? session : {
+    ...session, messages: session.messages.map(message => ({ ...message, isStreaming: false })),
+  }) }));
+  const original = chat(item.id); mount(); const held = holdStream();
+  api.recordTimelineActivity(item.id, { running: true, at: item.start });
+  const request = await held.entered; assert.equal(intervals.size, 1);
+  api.useChatStore.getState().archiveSession(item.id);
+  await until(() => request.signal.aborted); assert.equal(intervals.size, 0);
+  held.finish(); await tick();
+  assert.equal(reports(item.id).length, 0); assert.equal(chat(item.id), original);
+  assert.equal(api.getTimeline(item.id).settings.reportsEnabled, true);
+  cleanup(); cleanup = undefined; mount(); await tick();
+  assert.equal(intervals.size, 0, 'Archived sessions must not remount a report scheduler');
+  return { archiveTimers: 0, lateReportsSaved: 0, transcriptPreserved: true };
+});
+
 test('unmount aborts a manual stream, unregisters callbacks, and supports a clean remount', async () => {
   const item = seed('unmount'); const dispose = mount(), held = holdStream(); const operation = api.requestTimelineReport(item.id);
   const rejected = assert.rejects(operation, /取消|unmounted|aborted/i), request = await held.entered; dispose(); dispose(); cleanup = undefined; await rejected;
   assert(request.signal.aborted); held.finish(); await tick(); assert.equal(reports(item.id).length, 0); assert.equal(intervals.size, 0);
   await assert.rejects(api.requestTimelineReport(item.id), /unavailable/); assert.equal(chat(item.id), item.original);
   stream = defaultStream; mount(); await api.requestTimelineReport(item.id); assert.equal(reports(item.id).length, 1); return { oldStreamCanceled: true, remountReports: 1 };
+});
+
+test('archiving also cancels manual reports and rejects new requests until restoration', async () => {
+  const item = seed('archived-manual', { evidence: false }); mount();
+  const held = holdStream(); const operation = api.requestTimelineReport(item.id);
+  const rejected = assert.rejects(operation, /取消|changed|aborted/i), request = await held.entered;
+  api.useChatStore.getState().archiveSession(item.id); await rejected; assert(request.signal.aborted);
+  held.finish(); await tick(); assert.equal(reports(item.id).length, 0);
+  await assert.rejects(api.requestTimelineReport(item.id), /已归档/);
+  api.useChatStore.getState().unarchiveSession(item.id); stream = defaultStream;
+  await api.requestTimelineReport(item.id); assert.equal(reports(item.id).length, 1);
+  return { lateManualReports: 0, restoredReports: 1 };
 });
 
 test('provider failures, invalid output, incomplete responses, and unexpected tools never commit reports', async () => {

@@ -7,6 +7,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { X } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { useChatStore } from "@/stores/chat";
+import { flushChatStorage } from "@/stores/chat-storage";
 import { version } from "../../package.json";
 import "@/styles/account.css";
 
@@ -17,6 +18,7 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
   const [update, setUpdate] = useState<{ version: string; url: string } | null>(null);
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
+  const [exiting, setExiting] = useState(false);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const restoreEditor = useRef(() => {});
   const running = useChatStore(s => s.sessions.some(session => session.messages.some(message => message.isStreaming)));
@@ -70,6 +72,13 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
     catch (reason) { toast.error(String(reason)); }
     finally { setExpanded(null); }
   };
+  const exit = async () => {
+    if (exiting) return;
+    setExiting(true); setError("");
+    try { await flushChatStorage(); await invoke("exit_application"); }
+    catch (reason) { const message = `保存会话或退出失败：${String(reason)}`; setError(message); toast.error(message); }
+    finally { setExiting(false); }
+  };
 
   return <>
     <div className="window-caption-menu no-window-drag" role="menubar" aria-label="应用菜单" onDoubleClick={event => event.stopPropagation()}>
@@ -86,9 +95,10 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
         <Dialog.Description>{dialog === "about" ? `EAiCoding · 版本 V${version}` : dialog === "exit" ? (running ? "当前正在运行的任务将会中断。" : "是否退出应用？") : `当前版本 V${version}`}</Dialog.Description>
         {dialog === "about" && <img className="window-about-icon" src="/icon.ico" alt="EAiCoding" />}
         {dialog === "updates" && <p className="window-update-status" role="status">{checking ? "正在检查更新…" : error || (update ? `最新发布版本 ${update.version}` : "")}</p>}
+        {dialog === "exit" && error && <p className="window-update-status" role="alert">{error}</p>}
         <footer><Dialog.Close>{dialog === "exit" ? "取消" : "关闭"}</Dialog.Close>
           {dialog === "updates" && update && <button type="button" className="account-primary" onClick={() => void openUrl(update.url).catch(reason => toast.error(String(reason)))}>查看发布版本</button>}
-          {dialog === "exit" && <button type="button" className="account-primary" onClick={() => void invoke("exit_application").catch(reason => toast.error(String(reason)))}>退出</button>}
+          {dialog === "exit" && <button type="button" className="account-primary" disabled={exiting} onClick={() => void exit()}>{exiting ? "正在保存…" : "退出"}</button>}
         </footer>
       </Dialog.Content></Dialog.Portal>
     </Dialog.Root>

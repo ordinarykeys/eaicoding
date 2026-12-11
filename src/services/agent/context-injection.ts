@@ -156,7 +156,8 @@ export function renderEasyLanguageEnvironment(
   lines.push(probe.sync_source
     ? `本地目录：${probe.sync_source}（已合并到随包环境${probe.sync_finished_at_ms ? `，最近同步 ${new Date(probe.sync_finished_at_ms).toISOString().slice(0, 16).replace("T", " ")}` : ""}）`
     : "本地目录：未设置，当前只有随包环境自带的支持库与模块");
-  lines.push(`源码生成目录：${directories.generateDir?.trim() || "默认（应用数据目录下的 ecode / auto-runs）"}`);
+  lines.push(`源码生成目录：${directories.generateDir?.trim() || "默认（应用数据目录下的 ecode / auto-runs）"}（仅新建程序使用）`);
+  lines.push("已有 .e 回编：默认按原路径原名原位覆盖（可用 Git 恢复）；仅用户明确另存时使用新的输出路径");
   lines.push(`编译输出目录：${directories.compileDir?.trim() || "默认（.e 文件同目录）"}`);
   return lines.join("\n");
 }

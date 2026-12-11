@@ -51,9 +51,9 @@ pub async fn write_text_file(
     encoding: Option<String>,
     expected_hash: Option<String>,
 ) -> Result<WriteTextResult, String> {
-    let _lock = FILE_WRITE_LOCK.lock().await;
+    let _lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
     let path = PathBuf::from(&file_path);
-    let create_new = match tokio::fs::metadata(&path).await {
+    let baseline = match tokio::fs::metadata(&path).await {
         Ok(_) => {
             let expected = expected_hash.ok_or_else(|| {
                 "expected_hash_required: 已有文件覆盖必须提供当前 code_hash".to_string()
@@ -62,39 +62,168 @@ pub async fn write_text_file(
                 .await
                 .map_err(|e| format!("read_current_failed:{}", e))?;
             if code_hash(&current) != expected {
-                return Err("conflict: 源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into());
+                return Err(
+                    "conflict: 源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into(),
+                );
             }
-            false
+            Some(current)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if expected_hash.is_some() {
                 return Err("not_found: expected_hash 指向的已有文件不存在".into());
             }
-            true
+            None
         }
         Err(error) => return Err(format!("read_current_failed:{}", error)),
     };
-    write_text_file_inner(file_path, content, encoding, create_new).await
+    write_text_file_inner(file_path, content, encoding, baseline, _lock.clone()).await
+}
+
+struct TemporaryWritePath(PathBuf);
+
+impl Drop for TemporaryWritePath {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.0) {
+            if metadata.permissions().readonly() {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, permissions);
+            }
+        }
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_target_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+            };
+            #[cfg(not(windows))]
+            let linked = metadata.file_type().is_symlink();
+            if linked || !metadata.is_file() {
+                return Err("write_target_not_regular_file".into());
+            }
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read_current_failed:{error}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_written_file(temp: &Path, target: &Path) -> Result<(), String> {
+    std::fs::rename(temp, target).map_err(|error| format!("commit_file:{error}"))
+}
+
+#[cfg(windows)]
+fn replace_written_file(temp: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(format!("commit_file:{}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+pub(crate) fn atomic_write_bytes_checked(
+    path: &Path,
+    bytes: &[u8],
+    expected_hash: Option<&str>,
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
+    let mut staging = None;
+    for _ in 0..8 {
+        let temp = parent.join(format!(
+            ".eagent-write-{}-{:016x}.tmp",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => {
+                // Own cleanup only after exclusive creation; never remove a colliding path.
+                staging = Some((file, TemporaryWritePath(temp)));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create_temp_failed:{error}")),
+        }
+    }
+    let (mut file, temp) = staging.ok_or("create_temp_failed: 无法分配唯一临时文件")?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("write_temp_failed:{error}"))?;
+    drop(file);
+    before_commit()?;
+    let metadata = write_target_metadata(path)?;
+    match (expected_hash, metadata) {
+        (Some(expected), Some(metadata)) => {
+            let current =
+                std::fs::read(path).map_err(|error| format!("read_current_failed:{error}"))?;
+            if code_hash(&current) != expected {
+                return Err(
+                    "conflict: 源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into(),
+                );
+            }
+            std::fs::set_permissions(&temp.0, metadata.permissions())
+                .map_err(|error| format!("set_temp_permissions_failed:{error}"))?;
+            replace_written_file(&temp.0, path)?;
+        }
+        (None, None) => {
+            // A hard-link commits the complete same-directory file with create_new semantics.
+            // If another writer created the target after the check, this still cannot overwrite it.
+            std::fs::hard_link(&temp.0, path)
+                .map_err(|error| format!("write_conflict_or_failed:{error}"))?;
+        }
+        _ => return Err("conflict: 写入目标已变化，请重新 read_file 后再写入".into()),
+    }
+    let readback = std::fs::read(path).map_err(|error| format!("write_readback_failed:{error}"))?;
+    if code_hash(&readback) != code_hash(bytes) {
+        return Err("write_readback_mismatch: 写入后文件已变化".into());
+    }
+    Ok(())
 }
 
 async fn write_text_file_inner(
     file_path: String,
     content: String,
     encoding: Option<String>,
-    create_new: bool,
+    baseline: Option<Vec<u8>>,
+    write_lock: std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
 ) -> Result<WriteTextResult, String> {
     let path = PathBuf::from(&file_path);
-    // Capture both sides under FILE_WRITE_LOCK; never infer a baseline from a paged read.
-    let before = match tokio::fs::metadata(&path).await {
-        Ok(metadata) if metadata.len() <= 1_048_576 => tokio::fs::read(&path).await.map(Some).ok(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+    // Preserve the exact original baseline validated by the command, including for a paged read.
+    let expected_hash = baseline.as_deref().map(code_hash);
+    let before = match baseline {
+        Some(bytes) if bytes.len() <= 1_048_576 => Some(Some(bytes)),
+        None => Some(None),
         _ => None,
     };
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|err| format!("创建目录失败：{}", err))?;
-    }
 
     let content = normalize_line_endings_for_path(&path, content);
     let bytes = match encoding
@@ -124,14 +253,15 @@ async fn write_text_file_inner(
     } else {
         None
     };
-    use tokio::io::AsyncWriteExt;
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true);
-    if create_new { options.create_new(true); } else { options.truncate(true); }
-    let mut file = options.open(&path).await
-        .map_err(|err| format!("write_conflict_or_failed:{}", err))?;
-    file.write_all(&bytes).await.map_err(|err| format!("写入文件失败：{}", err))?;
-    file.flush().await.map_err(|err| format!("刷新文件失败：{}", err))?;
+    let target = path.clone();
+    // Keep the complete staging/commit/cleanup sequence in one blocking task so dropping the
+    // caller future cannot strand a partial target or a temporary file between async writes.
+    tokio::task::spawn_blocking(move || {
+        let _lock = write_lock;
+        atomic_write_bytes_checked(&target, &bytes, expected_hash.as_deref(), || Ok(()))
+    })
+    .await
+    .map_err(|error| format!("write_task_failed:{error}"))??;
 
     Ok(WriteTextResult {
         path: path.to_string_lossy().to_string(),
@@ -307,7 +437,7 @@ pub async fn apply_text_patch_for_agent(
     expected_hash: String,
     encoding: Option<String>,
 ) -> Result<TextPatchResult, String> {
-    let _lock = FILE_WRITE_LOCK.lock().await;
+    let _lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
     let raw = tokio::fs::read(&file_path)
         .await
         .map_err(|e| format!("读取源码失败：{e}"))?;
@@ -317,8 +447,14 @@ pub async fn apply_text_patch_for_agent(
     let (source, detected_encoding) = decode_source(&raw);
     let content = replace_unique(&source, &search, &replace)?;
     let changed = content != source;
-    let written =
-        write_text_file_inner(file_path, content, encoding.or(Some(detected_encoding)), false).await?;
+    let written = write_text_file_inner(
+        file_path,
+        content,
+        encoding.or(Some(detected_encoding)),
+        Some(raw),
+        _lock.clone(),
+    )
+    .await?;
     let updated = tokio::fs::read(&written.path)
         .await
         .map_err(|e| e.to_string())?;
@@ -335,6 +471,74 @@ pub async fn apply_text_patch_for_agent(
 #[cfg(test)]
 mod source_tests {
     use super::*;
+
+    fn atomic_fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "eaicoding-atomic-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn atomic_write_rechecks_original_hash_and_removes_staging_after_conflict() {
+        let root = atomic_fixture();
+        let path = root.join("source.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let expected = code_hash(b"original");
+        let error = atomic_write_bytes_checked(&path, b"replacement", Some(&expected), || {
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            std::fs::write(&path, b"external edit").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.starts_with("conflict:"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atomic_new_file_commit_never_overwrites_a_racing_creator() {
+        let root = atomic_fixture();
+        let path = root.join("source.txt");
+        assert!(atomic_write_bytes_checked(&path, b"replacement", None, || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            std::fs::write(&path, b"racing creator").unwrap();
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"racing creator");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_commits_full_bytes_and_preserves_target_on_precommit_error() {
+        let root = atomic_fixture();
+        let path = root.join("source.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let expected = code_hash(b"old");
+        assert!(
+            atomic_write_bytes_checked(&path, b"incomplete", Some(&expected), || Err(
+                "injected failure".into()
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let replacement = vec![0x7f; 128 * 1024];
+        atomic_write_bytes_checked(&path, &replacement, Some(&expected), || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn native_mutations_capture_exact_before_and_after() {
         tauri::async_runtime::block_on(async {
@@ -440,15 +644,25 @@ mod source_tests {
     #[test]
     fn existing_file_requires_hash_but_new_file_allows_none() {
         tauri::async_runtime::block_on(async {
-            let existing = std::env::temp_dir().join(format!("eaicoding-existing-{:016x}.txt", rand::random::<u64>()));
+            let existing = std::env::temp_dir().join(format!(
+                "eaicoding-existing-{:016x}.txt",
+                rand::random::<u64>()
+            ));
             let existing_name = existing.to_string_lossy().to_string();
             fs_write(&existing, "keep");
-            assert!(write_text_file(existing_name.clone(), "overwrite".into(), None, None).await.is_err());
+            assert!(
+                write_text_file(existing_name.clone(), "overwrite".into(), None, None)
+                    .await
+                    .is_err()
+            );
             assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
             std::fs::remove_file(&existing).unwrap();
-            let fresh = std::env::temp_dir().join(format!("eaicoding-new-{:016x}.txt", rand::random::<u64>()));
+            let fresh = std::env::temp_dir()
+                .join(format!("eaicoding-new-{:016x}.txt", rand::random::<u64>()));
             let fresh_name = fresh.to_string_lossy().to_string();
-            write_text_file(fresh_name, "created".into(), None, None).await.unwrap();
+            write_text_file(fresh_name, "created".into(), None, None)
+                .await
+                .unwrap();
             assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "created");
             std::fs::remove_file(fresh).unwrap();
         });
@@ -522,7 +736,13 @@ pub async fn copy_user_module_to_local(
             }
         ));
     }
-    if extension == "fne" && source.metadata().map_err(|err| format!("读取 FNE 文件信息失败：{err}"))?.len() > MAX_FNE_BYTES {
+    if extension == "fne"
+        && source
+            .metadata()
+            .map_err(|err| format!("读取 FNE 文件信息失败：{err}"))?
+            .len()
+            > MAX_FNE_BYTES
+    {
         return Err("FNE 支持库超过 128MB，无法扫描".into());
     }
 

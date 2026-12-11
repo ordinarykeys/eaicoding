@@ -83,6 +83,7 @@ export function generateTimelineReports(sessionId: string, summarizer: TimelineS
     if (!initial.settings.reportsEnabled && !options.force) return []
     const session = useChatStore.getState().sessions.find(session => session.id === sessionId)
     if (!session) throw new Error('Unknown Timeline session')
+    if (session.archivedAt !== undefined) throw new Error('会话已归档，请先恢复后再生成时间线报告。')
     const now = options.now ?? Date.now()
     if (!Number.isFinite(now) || now < 0) throw new Error('Invalid report time')
     const settings = initial.settings
@@ -93,9 +94,10 @@ export function generateTimelineReports(sessionId: string, summarizer: TimelineS
     const forwardAbort = () => controller.abort(options.signal?.reason)
     options.signal?.addEventListener('abort', forwardAbort, { once: true })
     if (options.signal?.aborted) forwardAbort()
-    const unsubscribe = subscribeTimeline(sessionId, () => {
-      const current = useChatStore.getState().sessions.find(session => session.id === sessionId)
-      if (!current || JSON.stringify(getTimeline(sessionId).settings) !== settingsKey) controller.abort(new Error('Timeline report settings changed'))
+    const unsubscribe = useChatStore.subscribe((state, previous) => {
+      if (state.sessions === previous.sessions) return
+      const current = state.sessions.find(session => session.id === sessionId)
+      if (!current || current.archivedAt !== undefined || JSON.stringify(getTimeline(sessionId).settings) !== settingsKey) controller.abort(new Error('Timeline report settings changed'))
     })
     const signal = controller.signal
     const results: IntervalReport[] = []

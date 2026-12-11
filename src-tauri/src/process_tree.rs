@@ -5,6 +5,42 @@ pub struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
 unsafe impl Send for ProcessTree {}
 #[cfg(windows)]
 impl ProcessTree {
+    pub fn terminate_and_wait(&self) -> Result<(), String> {
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            if TerminateJobObject(self.0, 127) == 0 {
+                return Err(format!(
+                    "终止子进程树失败：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut status: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                if QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    &mut status as *mut _ as *mut _,
+                    std::mem::size_of_val(&status) as u32,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    return Err(format!(
+                        "读取子进程树状态失败：{}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if status.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("等待子进程树退出超时".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     pub fn attach(pid: u32) -> Result<Self, String> {
         use windows_sys::Win32::{
             Foundation::CloseHandle,
@@ -52,6 +88,9 @@ impl Drop for ProcessTree {
 pub struct ProcessTree;
 #[cfg(not(windows))]
 impl ProcessTree {
+    pub fn terminate_and_wait(&self) -> Result<(), String> {
+        Ok(())
+    }
     pub fn attach(_pid: u32) -> Result<Self, String> {
         Ok(Self)
     }

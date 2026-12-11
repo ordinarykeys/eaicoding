@@ -180,6 +180,57 @@ try {
   assert.equal(parseAnalyzeBuild.nativeCalls.find(call => call.command === 'generate_efile_from_ecode').args.outputPath, autonomyOutput);
   assert(parseAnalyzeBuild.trace.steps.slice(0, -1).every(step => step.toolResults.every(result => result.ok)));
   console.log('PASS failed-tool final, explicit read/analysis and parse/analyze/save/build preserve model choices without baseline substitution');
+
+  seedSession('timeline-repeat-failure');
+  let timelineRequests = 0;
+  mockIPC((command, args) => {
+    if (command !== 'llm_proxy_stream') assert.fail('Timeline metadata reached native work: ' + command);
+    timelineRequests++;
+    const prompt = args.request.body.messages.find(message => message.role === 'system').content;
+    assert(!prompt.includes('复杂任务用 update_plan'), 'The model must receive one planning policy');
+    assert(!prompt.includes('Use update_plan for the existing execution checklist'), 'Goal guidance must not reintroduce a duplicate plan');
+    if (timelineRequests > 5) return nativeModelReply({ text: 'UNEXPECTED_EXTRA_TIMELINE_REQUEST' });
+    const read = timelineRequests % 2 === 0;
+    const parameters = timelineRequests === 3 ? { limit: 12, tree: 'missing-tree' } : { tree: 'missing-tree', limit: 12 };
+    return nativeModelReply({ toolCalls: [call(read ? 'timeline_read' : 'timeline_pull', read ? {} : parameters, 'timeline-repeat-' + timelineRequests)] });
+  }, { shouldMockEvents: true });
+  try {
+    const trace = await api.startAgentRun({ config, userInput: '继续修复当前任务并验证结果', history: [], sessionId: 'timeline-repeat-failure' }).promise;
+    assert.equal(trace.outcome, 'error'); assert.equal(timelineRequests, 5);
+    assert.equal(trace.toolCallCount, 5); assert.equal(trace.steps.flatMap(step => step.toolResults).filter(result => !result.ok).length, 3);
+    assert.match(trace.finalAnswer, /timeline_pull.*相同.*失败调用/); assert.match(trace.finalAnswer, /Unknown task tree/);
+    const saved = JSON.parse(globalThis.fixtureIdb.get('eaicoding-agent-execution:timeline-repeat-failure'));
+    assert.equal(saved.state, 'interrupted'); assert.equal(saved.trace.toolCallCount, 5);
+  } finally { clearMocks(); }
+  seedSession('timeline-corrected-failure');
+  const badTimelineCall = index => ({ toolCalls: [call('timeline_pull', { tree: 'missing-tree', limit: 12 }, 'timeline-corrected-' + index)] });
+  const correctedTimeline = await runNativeScenario({
+    name: 'Timeline failures reset after concrete metadata progress', input: '继续任务并修正计划参数', options: { sessionId: 'timeline-corrected-failure' },
+    turns: [badTimelineCall(1), badTimelineCall(2), { toolCalls: [call('timeline_tree', { action: 'start', title: 'Corrected plan' }, 'timeline-corrected-tree')] }, badTimelineCall(3), badTimelineCall(4), { text: '已保留新计划，记录了无法读取的旧任务树。' }],
+    expectedTools: ['timeline_pull', 'timeline_pull', 'timeline_tree', 'timeline_pull', 'timeline_pull'],
+  });
+  assert.equal(correctedTimeline.trace.steps[2].toolResults[0].ok, true);
+  console.log('PASS Timeline repeated errors stop after three identical failures despite interleaved reads, while concrete progress permits later retries');
+  seedSession('timeline-steering-recovery');
+  let steeredTimelineRequests = 0, timelineSteeringAccepted = false;
+  mockIPC((command, args) => {
+    if (command !== 'llm_proxy_stream') assert.fail('Timeline steering reached native work: ' + command);
+    steeredTimelineRequests++;
+    if (steeredTimelineRequests <= 3) return nativeModelReply(badTimelineCall('steer-' + steeredTimelineRequests));
+    assert(args.request.body.messages.some(message => message.role === 'user' && message.content.includes('USE_SELECTED_TIMELINE_TREE')), 'Accepted steering must reach the next model request');
+    if (steeredTimelineRequests === 4) return nativeModelReply({ toolCalls: [call('timeline_pull', {}, 'timeline-steer-corrected')] });
+    return nativeModelReply({ text: '已按新指令使用当前任务树继续。' });
+  }, { shouldMockEvents: true });
+  try {
+    const handle = api.startAgentRun({ config, userInput: '修复现有任务', history: [], sessionId: 'timeline-steering-recovery', onStep: step => {
+      if (step.index === 3) timelineSteeringAccepted = handle.steer('USE_SELECTED_TIMELINE_TREE：请省略 tree 并继续当前任务。');
+    } });
+    const trace = await handle.promise;
+    assert.equal(timelineSteeringAccepted, true); assert.equal(steeredTimelineRequests, 5); assert.equal(trace.outcome, 'answer');
+    assert.equal(trace.finalAnswer, '已按新指令使用当前任务树继续。');
+    assert.equal(trace.steps[3].toolResults[0].ok, true);
+    console.log('PASS a user correction accepted during the third failed Timeline call takes precedence and resets its failure streak');
+  } finally { clearMocks(); }
   const migrate = api.useSettingsStore.persist.getOptions().migrate;
   for (const [oldModel, expected] of [['deepseek-chat', 'deepseek-flash'], ['deepseek-reasoner', 'deepseek-v4-pro'], ['deepseek-v4-flash', 'deepseek-flash'], ['deepseek-v4-pro', 'deepseek-v4-pro']]) {
     const migrated = migrate({ profiles: [{ id: 'old', provider: 'deepseek', baseUrl: 'https://proxy.example/v1', apiKeyEncrypted: 'KEEP_KEY', model: oldModel, maxTokens: 4096, temperature: 0.3, models: [{ id: 'obsolete' }] }], activeProfileId: 'old', theme: 'dark' }, 5);
@@ -994,6 +1045,120 @@ try {
   }
   console.log('PASS provider normal/always policies cover every HTTP error beyond five retries, configurable limits and cancellation across legacy, SDK and native routes');
 
+  // These fixtures enter the real SDK/native adapters; no provider or fold helper is replaced.
+  const turnChainHistory = count => [
+    { id: 'turn-chain-user', role: 'user', contextOrigin: 'user', content: 'Read the fixture source files.', timestamp: 1 },
+    ...Array.from({ length: count }, (_, index) => {
+      const id = 'turn-chain-call-' + index;
+      const toolCall = { id, name: 'read_file', arguments: { file_path: 'D:/fixture/turn-chain/source-' + index + '.txt' } };
+      const text = 'turn-chain-step-' + index;
+      return [
+        { id: 'turn-chain-assistant-' + index, role: 'assistant', content: text, toolCalls: [toolCall], timestamp: index + 2,
+          providerMessage: { role: 'assistant', content: [{ type: 'text', text }, { type: 'toolCall', ...toolCall }], api: 'openai-completions', provider: 'fixture', model: config.model, stopReason: 'toolUse', timestamp: index + 2,
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } },
+        { id: 'turn-chain-result-' + index, role: 'tool', toolCallId: id, toolName: 'read_file', content: JSON.stringify({ ok: true, content: 'turn-chain-result-' + index }), timestamp: index + 2 },
+      ];
+    }).flat(),
+  ];
+  const turnLimitScenario = async ({ route, name, history = turnChainHistory(4), errors = ['session_turn_limit_exceeded'], enabled = true, always = false, partial, cancel = false, contextWindow = 1_000_000 }) => {
+    const requests = [], statuses = [], tokens = [], reasoning = [];
+    const before = JSON.stringify(history);
+    let handle;
+    mockIPC(async (cmd, args) => {
+      if (cmd === 'cancel_agent_task') return null;
+      if (cmd !== (route === 'native' ? 'model_runtime_run' : 'llm_proxy_stream')) throw new Error('unexpected turn-limit fixture work: ' + cmd);
+      requests.push(structuredClone(route === 'native' ? args.input.context.messages : args.request.body.messages));
+      const failure = errors[requests.length - 1];
+      const errorFacts = typeof failure === 'string' ? { message: failure } : failure;
+      if (route === 'native') {
+        if (partial && requests.length === 1) await emit('model-runtime-event', { requestId: args.requestId, event: { type: partial === 'text' ? 'text_delta' : 'thinking_delta', delta: 'DELIVERED_' + partial } });
+        if (cancel) handle.abort();
+        if (failure) return { failure: { status: 400, ...errorFacts } };
+        await emit('model-runtime-event', { requestId: args.requestId, event: { type: 'text_delta', delta: 'Turn limit recovered.' } });
+        await emit('model-runtime-event', { requestId: args.requestId, event: { type: 'done', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Turn limit recovered.' }] } } });
+        return { completed: true };
+      }
+      const requestId = args.request.requestId;
+      await emit('llm-proxy-stream-start', { requestId, status: failure ? 400 : 200, statusText: 'Fixture', headers: { 'content-type': failure ? 'application/json' : 'text/event-stream' } });
+      if (cancel) handle.abort();
+      if (failure) return { status: 400, statusText: 'Fixture', text: JSON.stringify({ error: errorFacts }) };
+      const answer = sse([{ choices: [{ index: 0, delta: { content: 'Turn limit recovered.' }, finish_reason: 'stop' }] }]);
+      await emit('llm-proxy-stream-chunk', { requestId, text: answer.text });
+      return answer;
+    }, { shouldMockEvents: true });
+    const mockInvoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = (cmd, args, options) => mockInvoke(cmd, cmd === 'plugin:event|unlisten' ? { ...args, id: args.eventId } : args, options);
+    try {
+      handle = api.startAgentRun({ config: { ...config, provider: 'fixture', profileId: 'fixture-route', ...(route === 'native' ? { protocol: 'pi-ai' } : {}), contextWindow, maxTokens: 128_000, foldHistoryForTurnLimit: enabled, retryPolicy: { mode: always ? 'always' : 'normal', maxRetries: 0, backoff: quickBackoff } },
+        mode: 'read-only', userInput: 'Inspect the retained fixture observations.', history, sessionId: null, signal: AbortSignal.timeout(5000),
+        onStatus: status => statuses.push(status), onAssistantToken: token => tokens.push(token), onReasoningToken: token => reasoning.push(token) });
+      const trace = await handle.promise;
+      assert.equal(JSON.stringify(history), before, name + ': provider recovery must not rewrite original history');
+      assert(!trace.replacementHistory?.some(message => message.id.startsWith('__turn_fold_archive__:')), name + ': archive must stay out of durable history');
+      if (trace.outcome === 'answer') assert.equal(trace.finalAnswer, 'Turn limit recovered.', name);
+      return { trace, requests, statuses, tokens, reasoning };
+    } finally { clearMocks(); }
+  };
+  const assistantCount = messages => messages.filter(message => message.role === 'assistant').length;
+  for (const route of ['sdk', 'native']) {
+    const foldedChain = await turnLimitScenario({ route, name: 'one-user SDK tool history', history: turnChainHistory(100), errors: [] });
+    assert.equal(foldedChain.trace.outcome, 'answer', foldedChain.trace.finalAnswer);
+    assert.equal(foldedChain.requests.length, 1);
+    assert.equal(assistantCount(foldedChain.requests[0]), 12, route + ': keep a complete twelve-turn tail of the single-user tool chain');
+    assert(JSON.stringify(foldedChain.requests[0]).includes('[Archived conversation:'));
+    assert(JSON.stringify(foldedChain.requests[0]).includes('turn-chain-result-0'));
+    const retainedCalls = foldedChain.requests[0].filter(message => message.role === 'assistant').flatMap(message => message.tool_calls?.map(call => call.id) ?? message.content.filter(part => part.type === 'toolCall').map(part => part.id));
+    const retainedResults = foldedChain.requests[0].filter(message => message.role === 'tool' || message.role === 'toolResult').map(message => message.tool_call_id ?? message.toolCallId);
+    assert.equal(retainedCalls.length, 12); assert.deepEqual(retainedResults, retainedCalls, route + ': no orphaned tool calls or results');
+    for (const message of ['session_turn_limit_exceeded', 'reached 96 model turns', '已回复96轮', 'turn limit exceeded']) {
+      const recovered = await turnLimitScenario({ route, name: 'below proactive threshold: ' + message, errors: [message] });
+      assert.equal(recovered.trace.outcome, 'answer', route + '/' + message + ': ' + recovered.trace.finalAnswer);
+      assert.equal(recovered.requests.length, 2, route + '/' + message);
+      assert.deepEqual(recovered.requests.map(assistantCount), [4, 0]);
+      assert(JSON.stringify(recovered.requests[1]).includes('[Archived conversation:'));
+      assert(JSON.stringify(recovered.requests[1]).includes('turn-chain-result-3'));
+    }
+    const codeOnly = await turnLimitScenario({ route, name: 'structured provider error code', errors: [{ code: 'session_turn_limit_exceeded', message: 'Limit reached' }] });
+    assert.equal(codeOnly.trace.outcome, 'answer', route + ': ' + codeOnly.trace.finalAnswer);
+    assert.equal(codeOnly.requests.length, 2); assert.deepEqual(codeOnly.requests.map(assistantCount), [4, 0]);
+    const proactiveRecovery = await turnLimitScenario({ route, name: 'proactive fold then upstream limit', history: turnChainHistory(100) });
+    assert.equal(proactiveRecovery.trace.outcome, 'answer', proactiveRecovery.trace.finalAnswer);
+    assert.equal(proactiveRecovery.requests.length, 2);
+    assert.deepEqual(proactiveRecovery.requests.map(assistantCount), [12, 0], route + ': retry must force beyond the proactive tail');
+    const repeated = await turnLimitScenario({ route, name: 'always policy still bounded', always: true, errors: ['session_turn_limit_exceeded', 'session_turn_limit_exceeded'] });
+    assert.equal(repeated.trace.outcome, 'error', repeated.trace.finalAnswer);
+    assert.equal(repeated.requests.length, 2, route + ': even always policy must stop after one forced recovery');
+    assert.deepEqual(repeated.requests.map(assistantCount), [4, 0]);
+    const disabledRetry = await turnLimitScenario({ route, name: 'disabled folding preserves always retries', enabled: false, always: true });
+    assert.equal(disabledRetry.trace.outcome, 'answer', disabledRetry.trace.finalAnswer);
+    assert.equal(disabledRetry.requests.length, 2); assert.deepEqual(disabledRetry.requests.map(assistantCount), [4, 4]);
+    assert(disabledRetry.requests.every(messages => !JSON.stringify(messages).includes('[Archived conversation:')));
+    assert(!disabledRetry.statuses.some(status => /轮数兼容|正在重新整理历史/.test(status)), route + ': disabled folding must leave provider retry policy intact');
+    for (const scenario of [
+      { name: 'disabled', enabled: false },
+      { name: 'unrelated 400', errors: ['invalid request: unsupported temperature'] },
+      { name: 'already zero assistant turns', history: [], always: true },
+      { name: 'incomplete tool group', history: turnChainHistory(4).filter(message => message.id !== 'turn-chain-result-0'), always: true },
+      // Compact SDK replay text fits; the readable public history archive does not.
+      { name: 'archive exceeds budget', contextWindow: 64_000, always: true, history: turnChainHistory(4).map(message => message.role === 'assistant' ? { ...message, content: 'x'.repeat(80_000) } : message) },
+      { name: 'cancelled', cancel: true, always: true },
+    ]) {
+      const stopped = await turnLimitScenario({ route, ...scenario });
+      assert.equal(stopped.requests.length, 1, route + '/' + scenario.name + ': must not replay a failed request');
+      assert.equal(stopped.trace.outcome, scenario.cancel ? 'aborted' : 'error', stopped.trace.finalAnswer);
+      if (scenario.name === 'archive exceeds budget') assert(stopped.statuses.some(status => status.includes('上下文预算')), route + ': must actually reach the folded request budget check');
+    }
+    // Native events deliver these callbacks before the structured request failure.
+    // The SDK rejects the 400 envelope before exposing deltas, so it is not a delivery fixture.
+    if (route === 'native') for (const partial of ['text', 'thinking']) {
+      const stopped = await turnLimitScenario({ route, name: 'already delivered ' + partial, partial });
+      assert.equal(stopped.requests.length, 1, partial + ': delivered output must prevent forced replay');
+      assert.equal(stopped.trace.outcome, 'error', stopped.trace.finalAnswer);
+      assert.equal((partial === 'text' ? stopped.tokens : stopped.reasoning).join(''), 'DELIVERED_' + partial);
+    }
+  }
+  console.log('PASS real SDK/native turn-limit requests: one-user replay history, proactive and forced folds, bounded always recovery, disabled/unrelated errors, incomplete tools, delivered output and cancellation');
+
   let allLimitAttempts = 0;
   mockIPC(cmd => {
     if (cmd !== 'llm_proxy_stream') throw new Error(cmd);
@@ -1026,19 +1191,27 @@ try {
   const historyWithImage = [{ id: 'image-history-user', role: 'user', contextOrigin: 'user', content: 'Earlier diagram', images: [image], timestamp: 1 }];
   assert.deepEqual(api.shapeHistoryForLLM(historyWithImage)[0].images, [image]);
   const foldWithImage = foldHistory.map((message, i) => i === 0 ? { ...message, images: [image] } : message);
-  assert.equal(api.foldHistoryForTurnLimit(foldWithImage, { maxAssistantTurns: 90, keepRecentAssistantTurns: 12 }).folded, false, 'history folding cannot silently turn images into text');
-  for (const history of [[], historyWithImage]) {
+  const foldedImageHistory = api.foldHistoryForTurnLimit(foldWithImage, { maxAssistantTurns: 90, keepRecentAssistantTurns: 12 });
+  assert.equal(foldedImageHistory.folded, true);
+  const archivedImages = foldedImageHistory.messages.filter(message => message.id.startsWith('__turn_fold_archive__:')).flatMap(message => message.images ?? []);
+  assert.equal(archivedImages.length, 1); assert.strictEqual(archivedImages[0], image, 'folding must preserve the original image reference on its archive');
+  assert.strictEqual(foldWithImage[0].images[0], image, 'image projection must not rewrite original history');
+  for (const history of [[], historyWithImage, foldWithImage]) {
     let requests = 0;
     mockIPC(async (cmd, args) => {
       if (cmd !== 'llm_proxy_stream') throw new Error(cmd); requests++;
       const images = args.request.body.messages.filter(message => Array.isArray(message.content)).flatMap(message => message.content).filter(part => part.type === 'image_url');
-      assert.equal(images.length, history.length + 1);
+      assert.equal(images.length, history.filter(message => message.images?.length).length + 1);
       assert(images.every(part => part.image_url.url.endsWith(Buffer.from(imageData).toString('base64'))));
+      if (history === foldWithImage) {
+        assert.equal(args.request.body.messages.filter(message => message.role === 'assistant').length, 12);
+        assert(JSON.stringify(args.request.body.messages).includes('[Archived conversation:'));
+      }
       if (requests === 1) return { status: 503, statusText: 'Busy', headers: { 'retry-after-ms': '1' }, text: '<html>busy</html>' };
       return response('Inspected the diagram.');
     }, { shouldMockEvents: true });
-    const scope = history.length ? 'image-history-fixture' : 'image-new-fixture'; seedSession(scope);
-    const trace = await api.startAgentRun({ config: imageConfig, userInput: 'Inspect the attached diagram.', userImages: [image], history, sessionId: scope, mode: 'read-only' }).promise;
+    const scope = history === foldWithImage ? 'image-folded-fixture' : history.length ? 'image-history-fixture' : 'image-new-fixture'; seedSession(scope);
+    const trace = await api.startAgentRun({ config: { ...imageConfig, contextWindow: 1_000_000, maxTokens: 128_000, foldHistoryForTurnLimit: true }, userInput: 'Inspect the attached diagram.', userImages: [image], history, sessionId: scope, mode: 'read-only' }).promise;
     assert.equal(trace.outcome, 'answer', trace.finalAnswer); assert.equal(requests, 2);
     clearMocks();
   }

@@ -110,10 +110,13 @@ pub fn prepare_runtime(input: &Value) -> Result<(), String> {
                 calls: HashMap::new(),
             },
         );
+        crate::agent_terminal::open_scope(id)?;
         return Ok(());
     }
     if operation == "scope.close" {
         scopes.remove(id);
+        drop(scopes);
+        crate::agent_terminal::close_scope(id)?;
         return Ok(());
     }
     let scope = scopes.get_mut(id).ok_or("原生权限作用域已失效")?;
@@ -124,6 +127,8 @@ pub fn prepare_runtime(input: &Value) -> Result<(), String> {
                 scope.mode = mode;
                 scope.revision += 1;
                 scope.calls.clear();
+                crate::agent_terminal::close_scope(id)?;
+                crate::agent_terminal::open_scope(id)?;
             }
         }
         "scope.call.open" => {
@@ -178,6 +183,15 @@ pub fn prepare_runtime(input: &Value) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn reset_terminals() -> Result<(), String> {
+    let scopes = SCOPES.lock().map_err(|_| "权限表无法锁定")?;
+    for id in scopes.keys() {
+        crate::agent_terminal::close_scope(id)?;
+        crate::agent_terminal::open_scope(id)?;
+    }
+    Ok(())
+}
+
 const READ_COMMANDS: &[&str] = &[
     "summarize_ecode_project_for_agent",
     "read_project_snapshot",
@@ -204,6 +218,12 @@ const WRITE_COMMANDS: &[&str] = &[
 ];
 pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
     let Some(permission) = payload.get("agentPermission") else {
+        if command.starts_with("agent_terminal_") {
+            return Err("Agent终端需要有效调用许可".into());
+        }
+        if matches!(command, "read_window_controls_for_agent" | "edit_window_controls_for_agent") {
+            return Err("窗口控件工具需要有效调用许可".into());
+        }
         return Ok(());
     };
     let scopes = SCOPES.lock().map_err(|_| "权限表无法锁定")?;
@@ -216,6 +236,133 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
         .ok_or("原生调用权限已失效")?;
     if call.revision != scope.revision {
         return Err("权限已改变，原调用许可失效".into());
+    }
+    if command == "read_window_controls_for_agent" || command == "edit_window_controls_for_agent" {
+        let path = Path::new(field(payload, "filePath")?);
+        let approved_path = Path::new(field(&call.arguments, "path")?);
+        if !path.is_absolute() || !approved_path.is_absolute() || canonical(path)? != canonical(approved_path)? {
+            return Err("窗口控件文件与调用许可不匹配".into());
+        }
+        if command == "read_window_controls_for_agent" {
+            if call.tool != "read_window_controls"
+                || payload["selector"] != call.arguments["selector"]
+                || payload["offset"].as_u64().unwrap_or(0) != call.arguments["offset"].as_u64().unwrap_or(0)
+                || payload["limit"].as_u64().unwrap_or(100) != call.arguments["limit"].as_u64().unwrap_or(100)
+            {
+                return Err("窗口读取参数与调用许可不匹配".into());
+            }
+            return Ok(());
+        }
+        let preview = call.tool == "preview_window_control_edit";
+        let dry_run = payload["dryRun"].as_bool().ok_or("缺少窗口编辑 dryRun")?;
+        if (!preview && call.tool != "edit_window_controls")
+            || (preview && !dry_run)
+            || (!preview && call.arguments["dry_run"].as_bool().unwrap_or(false) != dry_run)
+            || payload["expectedHash"] != call.arguments["expected_hash"]
+            || payload["operations"] != call.arguments["operations"]
+        {
+            return Err("窗口编辑参数与调用许可不匹配".into());
+        }
+        if !dry_run {
+            if scope.mode == Mode::ReadOnly || call.read_only {
+                return Err("只读模式禁止修改窗口控件".into());
+            }
+            let target = canonical(path)?;
+            if !call.paths.contains(&target) {
+                return Err("窗口编辑目标与调用许可不匹配".into());
+            }
+            if scope.mode == Mode::WorkspaceWrite && !inside(&target, &scope.root) && !call.approved {
+                return Err("本次窗口编辑超出工作区，需要用户批准".into());
+            }
+        }
+        return Ok(());
+    }
+    if command == "apply_batch_edit_for_agent" {
+        let preview = call.tool == "preview_batch_edit";
+        let dry_run = payload["dryRun"].as_bool().unwrap_or(false);
+        if (!preview && call.tool != "apply_batch_edit")
+            || (preview && !dry_run)
+            || call.arguments["edits"] != payload["edits"]
+            || (!preview && call.arguments["dry_run"].as_bool().unwrap_or(false) != dry_run)
+        {
+            return Err("批量编辑参数与调用许可不匹配".into());
+        }
+        if !preview && (scope.mode == Mode::ReadOnly || call.read_only) {
+            return Err("只读模式禁止批量编辑".into());
+        }
+        let edits = payload["edits"].as_array().ok_or("缺少批量编辑清单")?;
+        for edit in edits {
+            for key in ["path", "destination"] {
+                let Some(value) = edit.get(key).filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                let path = Path::new(value.as_str().ok_or("批量编辑路径无效")?);
+                if !path.is_absolute() {
+                    return Err("权限调用需要绝对文件路径".into());
+                }
+                let target = canonical(path)?;
+                if !preview && !call.paths.contains(&target) {
+                    return Err("批量编辑目标与调用许可不匹配".into());
+                }
+                if !preview
+                    && scope.mode == Mode::WorkspaceWrite
+                    && !inside(&target, &scope.root)
+                    && !call.approved
+                {
+                    return Err("本次写入超出工作区，需要用户批准".into());
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Some(tool) = command
+        .strip_prefix("agent_")
+        .filter(|tool| tool.starts_with("terminal_"))
+    {
+        if call.tool != tool || payload["scopeId"] != permission["scopeId"] {
+            return Err("终端作用域或工具许可不匹配".into());
+        }
+        let fields: &[(&str, &str)] = match tool {
+            "terminal_open" => &[
+                ("executable", "executable"),
+                ("args", "args"),
+                ("cwd", "cwd"),
+                ("cols", "cols"),
+                ("rows", "rows"),
+            ],
+            "terminal_read" => &[
+                ("terminalId", "terminal_id"),
+                ("offset", "offset"),
+                ("limit", "limit"),
+            ],
+            "terminal_write" => &[("terminalId", "terminal_id"), ("data", "data")],
+            "terminal_close" => &[("terminalId", "terminal_id")],
+            "terminal_list" => &[],
+            _ => return Err("未知Agent终端操作".into()),
+        };
+        for (native, model) in fields {
+            if payload[*native] != call.arguments[*model] {
+                return Err(format!("终端参数与调用许可不匹配：{model}"));
+            }
+        }
+        if tool == "terminal_open"
+            && canonical(Path::new(field(payload, "workspaceRoot")?))? != scope.root
+        {
+            return Err("终端工作区与作用域不匹配".into());
+        }
+        if ["terminal_read", "terminal_list"].contains(&tool) {
+            return Ok(());
+        }
+        if scope.mode == Mode::ReadOnly || call.read_only {
+            return Err("只读模式禁止终端写操作".into());
+        }
+        if tool != "terminal_close"
+            && scope.mode == Mode::WorkspaceWrite
+            && !(call.approved && call.unconfined)
+        {
+            return Err("本次终端操作需要用户批准".into());
+        }
+        return Ok(());
     }
     if READ_COMMANDS.contains(&command) {
         return Ok(());
@@ -255,6 +402,204 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct ToolScope {
+        id: String,
+        root: PathBuf,
+    }
+    impl ToolScope {
+        fn new(mode: &str) -> Self {
+            let id = format!("agent-tool-permission-{:016x}", rand::random::<u64>());
+            let root = std::env::temp_dir().join(&id);
+            std::fs::create_dir(&root).unwrap();
+            prepare_runtime(&json!({"operation":"scope.open","scopeId":id,"workspaceRoot":root,"permissionMode":mode})).unwrap();
+            Self { id, root }
+        }
+        fn call(
+            &self,
+            id: &str,
+            tool: &str,
+            arguments: Value,
+            read_only: bool,
+            unconfined: bool,
+            paths: Value,
+        ) {
+            prepare_runtime(&json!({"operation":"scope.call.open","scopeId":self.id,"callId":id,"toolName":tool,"arguments":arguments,"readOnly":read_only,"unconfined":unconfined,"paths":paths})).unwrap();
+        }
+        fn permission(&self, call: &str) -> Value {
+            json!({"scopeId":self.id,"callId":call})
+        }
+    }
+    impl Drop for ToolScope {
+        fn drop(&mut self) {
+            let _ = prepare_runtime(&json!({"operation":"scope.close","scopeId":self.id}));
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    #[test]
+    fn batch_permissions_bind_every_edit_and_move_destination() {
+        let scope = ToolScope::new("workspace-write");
+        let source = scope.root.join("a.txt");
+        let destination = scope.root.join("b.txt");
+        let edits = json!([{"path":source,"operation":"move","expected_hash":"a".repeat(64),"destination":destination}]);
+        scope.call(
+            "batch",
+            "apply_batch_edit",
+            json!({"edits":edits}),
+            false,
+            false,
+            json!([{"path":source,"write":true},{"path":destination,"write":true}]),
+        );
+        let payload =
+            json!({"agentPermission":scope.permission("batch"),"edits":edits,"dryRun":false});
+        check_invoke("apply_batch_edit_for_agent", &payload).unwrap();
+        for key in ["path", "destination", "expected_hash", "operation"] {
+            let mut changed = payload.clone();
+            changed["edits"][0][key] = json!("different");
+            assert!(check_invoke("apply_batch_edit_for_agent", &changed).is_err());
+        }
+        scope.call(
+            "missing-destination",
+            "apply_batch_edit",
+            json!({"edits":edits}),
+            false,
+            false,
+            json!([{"path":source,"write":true}]),
+        );
+        let mut missing = payload.clone();
+        missing["agentPermission"] = scope.permission("missing-destination");
+        assert!(check_invoke("apply_batch_edit_for_agent", &missing).is_err());
+        let mut changed = payload.clone();
+        changed["dryRun"] = json!(true);
+        assert!(check_invoke("apply_batch_edit_for_agent", &changed).is_err());
+    }
+    #[test]
+    fn batch_preview_is_readonly_and_cannot_turn_into_commit() {
+        let scope = ToolScope::new("read-only");
+        let edits =
+            json!([{"path":scope.root.join("new.txt"),"operation":"create","content":"preview"}]);
+        scope.call(
+            "preview",
+            "preview_batch_edit",
+            json!({"edits":edits}),
+            true,
+            false,
+            json!([]),
+        );
+        let mut payload =
+            json!({"agentPermission":scope.permission("preview"),"edits":edits,"dryRun":true});
+        check_invoke("apply_batch_edit_for_agent", &payload).unwrap();
+        payload["dryRun"] = json!(false);
+        assert!(check_invoke("apply_batch_edit_for_agent", &payload).is_err());
+    }
+    #[test]
+    fn terminal_calls_require_exact_scope_fields_and_current_approval() {
+        let scope = ToolScope::new("workspace-write");
+        let args = json!({"executable":"powershell.exe","args":["-NoProfile"],"cols":80});
+        scope.call(
+            "open",
+            "terminal_open",
+            args.clone(),
+            false,
+            true,
+            json!([]),
+        );
+        let payload = json!({"agentPermission":scope.permission("open"),"scopeId":scope.id,"workspaceRoot":scope.root,"executable":"powershell.exe","args":["-NoProfile"],"cwd":null,"cols":80,"rows":null});
+        assert!(check_invoke("agent_terminal_open", &payload).is_err());
+        prepare_runtime(&json!({"operation":"scope.call.approve","scopeId":scope.id,"callId":"open","toolName":"terminal_open","arguments":args})).unwrap();
+        check_invoke("agent_terminal_open", &payload).unwrap();
+        for (key, value) in [
+            ("scopeId", json!("foreign")),
+            ("cols", json!(90)),
+            ("workspaceRoot", json!(std::env::temp_dir())),
+        ] {
+            let mut changed = payload.clone();
+            changed[key] = value;
+            assert!(check_invoke("agent_terminal_open", &changed).is_err());
+        }
+        assert!(check_invoke("agent_terminal_list", &json!({"scopeId":scope.id})).is_err());
+        scope.call(
+            "read",
+            "terminal_read",
+            json!({"terminal_id":"opaque","limit":32}),
+            true,
+            false,
+            json!([]),
+        );
+        check_invoke("agent_terminal_read", &json!({"agentPermission":scope.permission("read"),"scopeId":scope.id,"terminalId":"opaque","offset":null,"limit":32})).unwrap();
+        prepare_runtime(
+            &json!({"operation":"scope.update","scopeId":scope.id,"permissionMode":"read-only"}),
+        )
+        .unwrap();
+        assert!(check_invoke("agent_terminal_open", &payload).is_err());
+        scope.call("list", "terminal_list", json!({}), true, false, json!([]));
+        check_invoke(
+            "agent_terminal_list",
+            &json!({"agentPermission":scope.permission("list"),"scopeId":scope.id}),
+        )
+        .unwrap();
+    }
+    #[test]
+    fn window_edit_permissions_bind_the_entire_plan_in_every_mode() {
+        for mode in ["workspace-write", "danger-full-access"] {
+            let scope = ToolScope::new(mode);
+            let source = scope.root.join("window.xml");
+            let operations = json!([{"op":"delete","target":{"name":"B"}}]);
+            let args = json!({"path":source,"expected_hash":"a".repeat(64),"operations":operations});
+            scope.call("edit", "edit_window_controls", args.clone(), false, false, json!([{"path":source,"write":true}]));
+            let payload = json!({"agentPermission":scope.permission("edit"),"filePath":source,"expectedHash":"a".repeat(64),"operations":operations,"dryRun":false});
+            check_invoke("edit_window_controls_for_agent", &payload).unwrap();
+            for (key,value) in [
+                ("filePath", json!(scope.root.join("other.xml"))),
+                ("expectedHash", json!("b".repeat(64))),
+                ("operations", json!([{"op":"delete","target":{"name":"other"}}])),
+                ("dryRun", json!(true)),
+            ] {
+                let mut changed = payload.clone(); changed[key] = value;
+                assert!(check_invoke("edit_window_controls_for_agent", &changed).is_err(), "{key}");
+            }
+            scope.call("unplanned", "edit_window_controls", args, false, false, json!([]));
+            let mut no_path = payload.clone(); no_path["agentPermission"] = scope.permission("unplanned");
+            assert!(check_invoke("edit_window_controls_for_agent", &no_path).is_err());
+            prepare_runtime(&json!({"operation":"scope.update","scopeId":scope.id,"permissionMode":"read-only"})).unwrap();
+            assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
+        }
+    }
+
+    #[test]
+    fn window_preview_and_read_cannot_be_reused_for_a_write() {
+        for command in ["read_window_controls_for_agent", "edit_window_controls_for_agent"] {
+            assert!(check_invoke(command, &json!({})).is_err());
+        }
+        let scope = ToolScope::new("read-only");
+        let source = scope.root.join("window.xml");
+        let operations = json!([{"op":"delete","target":{"name":"B"}}]);
+        let args = json!({"path":source,"expected_hash":"a".repeat(64),"operations":operations});
+        scope.call("preview", "preview_window_control_edit", args, true, false, json!([]));
+        let mut payload = json!({"agentPermission":scope.permission("preview"),"filePath":source,"expectedHash":"a".repeat(64),"operations":operations,"dryRun":true});
+        check_invoke("edit_window_controls_for_agent", &payload).unwrap();
+        payload["dryRun"] = json!(false);
+        assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
+        scope.call("read", "read_window_controls", json!({"path":source}), true, false, json!([]));
+        let read = json!({"agentPermission":scope.permission("read"),"filePath":source,"selector":null,"offset":0,"limit":100});
+        check_invoke("read_window_controls_for_agent", &read).unwrap();
+        let mut changed = read.clone(); changed["selector"] = json!({"name":"other"});
+        assert!(check_invoke("read_window_controls_for_agent", &changed).is_err());
+        payload["agentPermission"] = scope.permission("read");
+        assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
+    }
+
+    #[test]
+    fn external_window_write_requires_the_same_approved_plan() {
+        let scope = ToolScope::new("workspace-write");
+        let source = scope.root.parent().unwrap().join(format!("{}.xml",scope.id));
+        let args = json!({"path":source,"expected_hash":"a".repeat(64),"operations":[{"op":"delete","target":{"name":"B"}}]});
+        scope.call("external", "edit_window_controls", args.clone(), false, false, json!([{"path":source,"write":true}]));
+        let payload = json!({"agentPermission":scope.permission("external"),"filePath":source,"expectedHash":args["expected_hash"],"operations":args["operations"],"dryRun":false});
+        assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
+        prepare_runtime(&json!({"operation":"scope.call.approve","scopeId":scope.id,"callId":"external","toolName":"edit_window_controls","arguments":args})).unwrap();
+        check_invoke("edit_window_controls_for_agent", &payload).unwrap();
+    }
+
     #[test]
     fn native_scope_revision_and_arguments_are_enforced() {
         let temp = std::env::current_dir().unwrap().join(format!(
@@ -301,7 +646,10 @@ mod tests {
         assert!(prepare_runtime(&json!({"operation":"scope.call.approve","scopeId":scope,"callId":"one","toolName":"save_text_file","arguments":args})).is_err());
         prepare_runtime(&json!({"operation":"scope.close","scopeId":scope})).unwrap();
         assert!(!SCOPES.lock().unwrap().contains_key(scope));
-        assert_eq!(check_invoke("read_text_file_for_agent", &payload).unwrap_err(), "原生权限作用域已失效");
+        assert_eq!(
+            check_invoke("read_text_file_for_agent", &payload).unwrap_err(),
+            "原生权限作用域已失效"
+        );
         prepare_runtime(&json!({"operation":"scope.close","scopeId":scope})).unwrap();
         std::fs::remove_dir_all(temp).unwrap();
     }

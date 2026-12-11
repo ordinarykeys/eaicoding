@@ -7,15 +7,28 @@ export interface ExecutionSnapshot {
   journal: Record<string, { call: ToolCall; state: 'started' | 'completed'; result?: ToolResult }>;
 }
 const key = (id: string) => 'eaicoding-agent-execution:' + id;
+const pending = new Map<string, Promise<void>>();
+function serialize(sessionId: string, action: () => Promise<void>): Promise<void> {
+  const operation = (pending.get(sessionId) ?? Promise.resolve()).catch(() => {}).then(action);
+  pending.set(sessionId, operation);
+  void operation.then(() => { if (pending.get(sessionId) === operation) pending.delete(sessionId); },
+    () => { if (pending.get(sessionId) === operation) pending.delete(sessionId); });
+  return operation;
+}
 export async function readExecutionSnapshot(sessionId: string): Promise<ExecutionSnapshot | null> {
+  await pending.get(sessionId);
   const text = await idbStorage.getItem(key(sessionId));
   if (!text) return null;
   const snapshot = JSON.parse(text) as ExecutionSnapshot;
   if (snapshot.version !== 1 || snapshot.sessionId !== sessionId || !Array.isArray(snapshot.conversation) || !snapshot.trace || !snapshot.journal) throw new Error('执行检查点格式无效，请保留当前文件后重新开始任务');
   return snapshot;
 }
-export const writeExecutionSnapshot = (snapshot: ExecutionSnapshot) => idbStorage.setItem(key(snapshot.sessionId), JSON.stringify({ ...snapshot, updatedAt: Date.now() }));
-export const clearExecutionSnapshot = (sessionId: string) => idbStorage.removeItem(key(sessionId));
+export function writeExecutionSnapshot(snapshot: ExecutionSnapshot): Promise<void> {
+  const sessionId = snapshot.sessionId;
+  const value = JSON.stringify({ ...snapshot, updatedAt: Date.now() });
+  return serialize(sessionId, async () => { await idbStorage.setItem(key(sessionId), value); });
+}
+export const clearExecutionSnapshot = (sessionId: string) => serialize(sessionId, async () => { await idbStorage.removeItem(key(sessionId)); });
 export function repairToolResults(messages: ChatMessage[], journal: ExecutionSnapshot['journal'] = {}, unknownIfMissing = false): ChatMessage[] {
   const conversation = structuredClone(messages);
   for (let index = 0; index < conversation.length; index++) {
