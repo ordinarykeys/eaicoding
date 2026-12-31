@@ -16,7 +16,6 @@ import { useSettingsStore } from "@/stores/settings";
 import type { JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
 import { enrichJingyiItemsWithDocs } from "@/services/agent/knowledge/jingyi-docs";
 import { semanticSearchJingyiModule } from "@/services/agent/knowledge/jingyi-vector-search";
-import { searchUserModules } from "@/services/knowledge/module-search";
 import { splitFields as splitECodeFields } from "@/services/knowledge/module-parser";
 import { analyzeECodeProjectContent, buildECodeContextPack } from "./ecode-analysis";
 import type { ECodeProjectImpact } from "./ecode-impact";
@@ -445,34 +444,26 @@ function uniqueOrdered<T>(items: T[]): T[] {
   return [...new Set(items)];
 }
 
-function splitCjkNgrams(text: string, min = 2, max = 6): string[] {
-  const grams: string[] = [];
-  const chars = [...text];
-  for (let size = min; size <= max; size += 1) {
-    if (chars.length < size) break;
-    for (let index = 0; index <= chars.length - size; index += 1) {
-      grams.push(chars.slice(index, index + size).join(""));
-    }
-  }
-  return grams;
-}
+let jingyiSegmenter: Intl.Segmenter | undefined;
 
 function segmentCjkText(text: string): string[] {
-  if (!/[\u4e00-\u9fff]/.test(text)) return [];
-  const grams = splitCjkNgrams(text, 2, 4);
-  const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
-    ? new Intl.Segmenter("zh", { granularity: "word" })
-    : null;
-  if (!segmenter) return grams;
-
-  const words = [...segmenter.segment(text)]
-    .filter((segment) => segment.isWordLike)
-    .map((segment) => segment.segment.trim().toLowerCase())
-    .filter((segment) => segment.length >= 2);
-  return uniqueOrdered([...words, ...grams]);
+  const words: string[] = [];
+  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+    jingyiSegmenter ??= new Intl.Segmenter("zh", { granularity: "word" });
+    for (const part of jingyiSegmenter.segment(text)) {
+      if (part.isWordLike && part.segment.length >= 2) words.push(part.segment);
+    }
+  }
+  // The caller only passes BMP Chinese characters, so slices preserve code points.
+  for (let size = 2; size <= 4; size += 1) {
+    for (let i = 0; i + size <= text.length; i += 1) {
+      words.push(text.slice(i, i + size));
+    }
+  }
+  return words;
 }
 
-function tokenizeJingyiText(text: string): string[] {
+function tokenizeJingyiText(text: string, segments?: Map<string, string[]>): string[] {
   const normalized = normalizeSearchText(text);
   const tokens: string[] = [];
 
@@ -483,8 +474,15 @@ function tokenizeJingyiText(text: string): string[] {
 
   for (const match of normalized.matchAll(/[\u4e00-\u9fff]+/g)) {
     const segment = match[0];
-    if (segment.length >= 2) tokens.push(segment);
-    tokens.push(...segmentCjkText(segment));
+    if (segment.length < 2) continue;
+    tokens.push(segment);
+    if (segment.length === 2) continue;
+    let words = segments?.get(segment);
+    if (!words) {
+      words = segmentCjkText(segment);
+      segments?.set(segment, words);
+    }
+    for (const word of words) tokens.push(word);
   }
 
   for (const piece of normalized.split(/[\s,，;；/|、_()（）:："'“”<>《》[\]【】{}]+/)) {
@@ -530,6 +528,12 @@ function jingyiSearchText(item: JingyiSearchItem): string {
 }
 
 function scoreJingyiItem(item: JingyiSearchItem, query: string, tokens: string[]): number {
+  const normalizedQuery = normalizeSearchText(query);
+  const text = jingyiItemEvidenceText(item);
+  // The combined text omits empty parameter fields, so check spaced phrases against the originals.
+  if (!text.includes(normalizedQuery) && !/\s/.test(normalizedQuery) && !tokens.some((term) => text.includes(term))) {
+    return 0;
+  }
   const name = normalizeSearchText(item.name);
   const description = normalizeSearchText(item.description);
   const category = normalizeSearchText(item.category);
@@ -542,7 +546,6 @@ function scoreJingyiItem(item: JingyiSearchItem, query: string, tokens: string[]
       .join(" "),
   );
   const haystack = `${name} ${description} ${category} ${className} ${returnType} ${signature} ${paramText}`;
-  const normalizedQuery = normalizeSearchText(query);
 
   let score = 0;
   if (name === normalizedQuery) score += 100;
@@ -556,21 +559,29 @@ function scoreJingyiItem(item: JingyiSearchItem, query: string, tokens: string[]
   if (paramText.includes(normalizedQuery)) score += 18;
 
   for (const token of tokens) {
-    if (!token) continue;
+    if (!token || !haystack.includes(token)) continue;
     if (name === token) score += 35;
     else if (name.includes(token)) score += 18;
     else if (returnType === token) score += 22;
     else if (className === token) score += item.category === "类" ? 8 : 22;
     else if (className.includes(token)) score += item.category === "类" ? 4 : 10;
     else if (signature.includes(token) || paramText.includes(token)) score += 10;
-    else if (haystack.includes(token)) score += 6;
+    else score += 6;
   }
 
   return score;
 }
 
+// The raw and enriched corpus have different parameter text even for the same API.
+const jingyiEvidence = new WeakMap<JingyiSearchItem, string>();
+
 function jingyiItemEvidenceText(item: JingyiSearchItem): string {
-  return normalizeSearchText(jingyiSearchText(item));
+  let text = jingyiEvidence.get(item);
+  if (text === undefined) {
+    text = normalizeSearchText(jingyiSearchText(item));
+    jingyiEvidence.set(item, text);
+  }
+  return text;
 }
 
 function queryAsciiAnchors(query: string): string[] {
@@ -581,8 +592,7 @@ function queryAsciiAnchors(query: string): string[] {
   );
 }
 
-function scoreJingyiAnchorAlignment(item: JingyiSearchItem, query: string): number {
-  const anchors = queryAsciiAnchors(query);
+function scoreJingyiAnchorAlignment(item: JingyiSearchItem, anchors: string[]): number {
   if (anchors.length === 0) return 0;
   const evidence = jingyiItemEvidenceText(item);
   let hits = 0;
@@ -640,12 +650,11 @@ function filterJingyiTokensByCorpus(
   return uniqueOrdered(filtered).slice(0, 60);
 }
 
-function jingyiFieldHitScore(text: string, token: string): number {
-  const normalized = normalizeSearchText(text);
+function jingyiFieldHitScore(normalized: string, token: string): number {
   if (!normalized || !token) return 0;
-  if (normalized === token) return 3;
-  if (normalized.startsWith(token)) return 2;
-  return normalized.includes(token) ? 1 : 0;
+  const at = normalized.indexOf(token);
+  if (at !== 0) return at < 0 ? 0 : 1;
+  return normalized.length === token.length ? 3 : 2;
 }
 
 function splitJingyiApiNameParts(item: JingyiSearchItem): string[] {
@@ -659,10 +668,19 @@ function splitJingyiApiNameParts(item: JingyiSearchItem): string[] {
   );
 }
 
+function jingyiFunctionalQuery(query: string, tokens: string[]) {
+  return {
+    query,
+    terms: meaningfulJingyiQueryTokens(tokens),
+    anchors: queryAsciiAnchors(query),
+    exactCommandQuery: isExactJingyiCommandQuery(query),
+  };
+}
+
 function scoreJingyiFunctionalCandidate(
   item: JingyiSearchItem,
-  query: string,
-  tokens: string[],
+  { query, terms, anchors, exactCommandQuery }: ReturnType<typeof jingyiFunctionalQuery>,
+  minCoverage = 0,
 ): {
   item: JingyiSearchItem;
   score: number;
@@ -670,51 +688,60 @@ function scoreJingyiFunctionalCandidate(
   nameHits: number;
   detailHits: number;
 } {
-  const terms = meaningfulJingyiQueryTokens(tokens);
+  const evidence = jingyiItemEvidenceText(item);
+  // Query and feedback terms are whitespace-free; a miss rules out every scored field.
+  const hits = terms.filter((term) => evidence.includes(term));
+  if (hits.length < minCoverage) return { item, score: 0, coverage: 0, nameHits: 0, detailHits: 0 };
+  const name = normalizeSearchText(item.name);
+  const className = normalizeSearchText(item.class_name);
+  const returnType = normalizeSearchText(item.return_type);
+  const description = normalizeSearchText(item.description);
+  const signature = normalizeSearchText(item.signature);
   const paramText = item.params
     .map((param) => `${param.name} ${param.type} ${param.attributes ?? ""} ${param.description ?? ""}`)
     .join(" ");
-  const detailText = [
+  const params = normalizeSearchText(paramText);
+  const detailText = normalizeSearchText([
     item.description,
     item.signature,
     item.return_type,
     item.class_name,
     paramText,
-  ].join(" ");
+  ].join(" "));
 
   let nameHits = 0;
   let detailHits = 0;
   let weightedHits = 0;
   const matchedTerms = new Set<string>();
 
-  for (const token of terms) {
-    const nameHit = jingyiFieldHitScore(item.name, token);
-    const classHit = jingyiFieldHitScore(item.class_name, token);
-    const returnHit = jingyiFieldHitScore(item.return_type, token);
+  for (const token of hits) {
+    const nameHit = jingyiFieldHitScore(name, token);
+    // All other fields are part of detailText. Most terms miss both.
+    const detail = jingyiFieldHitScore(detailText, token);
+    if (!nameHit && !detail) continue;
+    const classHit = jingyiFieldHitScore(className, token);
+    const returnHit = jingyiFieldHitScore(returnType, token);
     const detailHit = Math.max(
-      jingyiFieldHitScore(item.description, token),
-      jingyiFieldHitScore(item.signature, token),
-      jingyiFieldHitScore(paramText, token),
-      jingyiFieldHitScore(detailText, token),
+      jingyiFieldHitScore(description, token),
+      jingyiFieldHitScore(signature, token),
+      jingyiFieldHitScore(params, token),
+      detail,
     );
-
-    if (nameHit > 0 || classHit > 0 || returnHit > 0 || detailHit > 0) {
-      matchedTerms.add(token);
-    }
+    matchedTerms.add(token);
     nameHits += nameHit;
     detailHits += detailHit + classHit + returnHit;
     weightedHits += nameHit * 16 + detailHit * 10 + classHit * 5 + returnHit * 4;
   }
 
   const coverage = matchedTerms.size;
+  if (coverage < minCoverage) return { item, score: 0, coverage, nameHits, detailHits };
   const coverageRatio = terms.length > 0 ? coverage / terms.length : 0;
-  const exactCommandQuery = isExactJingyiCommandQuery(query);
   let score =
     weightedHits +
     coverageRatio * 36 +
-    scoreJingyiItem(item, query, terms) * 0.04 +
+    scoreJingyiItem(item, query, hits) * 0.04 +
     categoryPrior(item, exactCommandQuery) +
-    scoreJingyiAnchorAlignment(item, query);
+    scoreJingyiAnchorAlignment(item, anchors);
 
   if (item.category === "子程序") score += 10;
   if (item.category === "全局变量" && item.return_type.startsWith("类_")) score += 6;
@@ -722,14 +749,14 @@ function scoreJingyiFunctionalCandidate(
 
   const namespace = deriveJingyiNamespace(item);
   if (namespace) {
-    score += scoreJingyiNamespaceAgainstQuery(namespace, query, tokens) * 2;
+    score += scoreJingyiNamespaceAgainstQuery(namespace, query, terms) * 2;
   }
 
   const namePartText = item.name.split(/[_\s]+/).join(" ");
   const classPartText = item.class_name.split(/[_\s]+/).join(" ");
-  const structuredText = `${namePartText} ${classPartText} ${item.return_type} ${paramText}`;
+  const structuredText = normalizeSearchText(`${namePartText} ${classPartText} ${item.return_type} ${paramText}`);
   let structuredTermHits = 0;
-  for (const token of terms) {
+  for (const token of hits) {
     if (!token) continue;
     const hit = jingyiFieldHitScore(structuredText, token);
     if (hit > 0) structuredTermHits += hit;
@@ -743,6 +770,11 @@ function scoreJingyiFunctionalCandidate(
   return { item, score, coverage, nameHits, detailHits };
 }
 
+function scoreJingyiFamily(items: JingyiSearchItem[], query: string, tokens: string[]): number {
+  const search = jingyiFunctionalQuery(query, tokens);
+  return items.reduce((total, item) => total + scoreJingyiFunctionalCandidate(item, search).score, 0);
+}
+
 function rankJingyiFunctionalCandidates(
   items: JingyiSearchItem[],
   query: string,
@@ -750,18 +782,11 @@ function rankJingyiFunctionalCandidates(
   limit: number,
   mode: "strict" | "relaxed" = "strict",
 ): JingyiSearchItem[] {
-  const terms = meaningfulJingyiQueryTokens(tokens);
-  const minCoverage = Math.min(2, Math.max(1, terms.length));
+  const search = jingyiFunctionalQuery(query, tokens);
+  const minCoverage = mode === "relaxed" || search.exactCommandQuery || search.terms.length <= 1 ? 1 : 2;
   return items
-    .map((item) => scoreJingyiFunctionalCandidate(item, query, tokens))
-    .filter((entry) => {
-      if (entry.score <= 0) return false;
-      if (isExactJingyiCommandQuery(query)) return entry.coverage > 0;
-      if (mode === "relaxed") {
-        return entry.coverage > 0 || entry.nameHits > 0 || entry.detailHits > 0;
-      }
-      return entry.coverage >= minCoverage || (terms.length <= 1 && entry.coverage > 0);
-    })
+    .map((item) => scoreJingyiFunctionalCandidate(item, search, minCoverage))
+    .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name, "zh-CN"))
     .slice(0, limit)
     .map((entry) => entry.item);
@@ -769,8 +794,9 @@ function rankJingyiFunctionalCandidates(
 
 function shouldExpandJingyiFamily(seed: JingyiSearchItem, query: string, tokens: string[]): boolean {
   if (isExactJingyiCommandQuery(query)) return true;
-  const terms = meaningfulJingyiQueryTokens(tokens);
-  const scored = scoreJingyiFunctionalCandidate(seed, query, tokens);
+  const search = jingyiFunctionalQuery(query, tokens);
+  const { terms } = search;
+  const scored = scoreJingyiFunctionalCandidate(seed, search);
   const minCoverage = Math.min(2, Math.max(1, terms.length));
 
   if (scored.coverage >= minCoverage) return true;
@@ -778,11 +804,25 @@ function shouldExpandJingyiFamily(seed: JingyiSearchItem, query: string, tokens:
   return scored.nameHits > 0 && scored.detailHits > 0;
 }
 
+function groupJingyiItems(items: JingyiSearchItem[], key: (item: JingyiSearchItem) => string | null) {
+  const groups = new Map<string, JingyiSearchItem[]>();
+  for (const item of items) {
+    const name = key(item);
+    if (!name) continue;
+    const group = groups.get(name);
+    if (group) group.push(item);
+    else groups.set(name, [item]);
+  }
+  return groups;
+}
+
 interface JingyiLexicalIndex {
   items: JingyiSearchItem[];
+  byClass: Map<string, JingyiSearchItem[]>;
+  byNamespace: Map<string, JingyiSearchItem[]>;
   docs: Array<{
     item: JingyiSearchItem;
-    tokenCounts: Map<string, number>;
+    tokens: Set<string>;
     length: number;
   }>;
   documentFrequency: Map<string, number>;
@@ -795,28 +835,22 @@ async function getJingyiLexicalIndex(rawItems: JingyiSearchItem[]): Promise<Jing
   if (!lexicalIndexPromise) {
     lexicalIndexPromise = (async () => {
       const items = await enrichJingyiItemsWithDocs(rawItems);
-      const docs = items.map((item) => {
-        const tokens = tokenizeJingyiText(jingyiSearchText(item));
-        const tokenCounts = new Map<string, number>();
-        for (const token of tokens) {
-          tokenCounts.set(token, (tokenCounts.get(token) ?? 0) + 1);
-        }
-        return {
-          item,
-          tokenCounts,
-          length: tokens.length || 1,
-        };
-      });
+      const segments = new Map<string, string[]>();
       const documentFrequency = new Map<string, number>();
-      for (const doc of docs) {
-        for (const token of doc.tokenCounts.keys()) {
+      const docs = items.map((item) => {
+        // Tokenization already emits distinct terms, so each has a frequency of one.
+        const tokens = new Set(tokenizeJingyiText(jingyiItemEvidenceText(item), segments));
+        for (const token of tokens) {
           documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
         }
-      }
+        return { item, tokens, length: tokens.size || 1 };
+      });
       const averageLength =
         docs.reduce((total, doc) => total + doc.length, 0) / Math.max(1, docs.length);
       return {
         items,
+        byClass: groupJingyiItems(items, (item) => item.class_name),
+        byNamespace: groupJingyiItems(items, deriveJingyiNamespace),
         docs,
         documentFrequency,
         averageLength,
@@ -831,20 +865,16 @@ function scoreJingyiBm25(
   queryTokens: string[],
   index: JingyiLexicalIndex,
 ): number {
-  const effectiveTokens = queryTokens;
-  if (effectiveTokens.length === 0) return 0;
   const k1 = 1.4;
   const b = 0.75;
   const totalDocs = Math.max(1, index.docs.length);
   let score = 0;
-  for (const token of uniqueOrdered(effectiveTokens)) {
-    const tf = doc.tokenCounts.get(token) ?? 0;
-    if (tf <= 0) continue;
+  const denominator = 1 + k1 * (1 - b + b * (doc.length / Math.max(1, index.averageLength)));
+  for (const token of queryTokens) {
+    if (!doc.tokens.has(token)) continue;
     const df = index.documentFrequency.get(token) ?? 0;
     const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
-    const denominator =
-      tf + k1 * (1 - b + b * (doc.length / Math.max(1, index.averageLength)));
-    score += idf * ((tf * (k1 + 1)) / denominator);
+    score += idf * ((k1 + 1) / denominator);
   }
   return score;
 }
@@ -872,15 +902,17 @@ function rankJingyiLexicalMatches(
   structured: number;
 }> {
   const exactCommandQuery = isExactJingyiCommandQuery(query);
+  const anchors = queryAsciiAnchors(query);
+  const uniqueTokens = uniqueOrdered(tokens);
   return index.docs
     .map((doc) => {
       const structured = scoreJingyiItem(doc.item, query, tokens);
-      const bm25 = scoreJingyiBm25(doc, tokens, index);
+      const bm25 = scoreJingyiBm25(doc, uniqueTokens, index);
       const score =
         structured +
         bm25 * 8 +
         categoryPrior(doc.item, exactCommandQuery) +
-        scoreJingyiAnchorAlignment(doc.item, query);
+        scoreJingyiAnchorAlignment(doc.item, anchors);
       return {
         item: doc.item,
         score,
@@ -912,20 +944,20 @@ function rerankJingyiCandidates(
   relatedKeys: Set<string>,
   rrfScores: Map<string, number>,
 ): JingyiSearchItem[] {
-  const exactCommandQuery = isExactJingyiCommandQuery(query);
+  const search = jingyiFunctionalQuery(query, tokens);
   const candidates = uniqueJingyiItems(items);
   return candidates
     .map((item) => {
       const key = jingyiItemKey(item);
-      const functional = scoreJingyiFunctionalCandidate(item, query, tokens);
+      const functional = scoreJingyiFunctionalCandidate(item, search);
       const score =
         (rrfScores.get(key) ?? 0) * 1000 +
         scoreJingyiItem(item, query, tokens) * 0.03 +
         functional.score * 0.35 +
         functional.coverage * 4 +
         (relatedKeys.has(key) ? 20 : 0) +
-        categoryPrior(item, exactCommandQuery) +
-        scoreJingyiAnchorAlignment(item, query) +
+        categoryPrior(item, search.exactCommandQuery) +
+        scoreJingyiAnchorAlignment(item, search.anchors) +
         scoreJingyiGraphCentrality(item, candidates);
       return { item, score };
     })
@@ -1129,11 +1161,20 @@ function isExpandableJingyiApiItem(item: JingyiSearchItem): boolean {
   );
 }
 
+function jingyiNamespace(name: string): string | null {
+  const split = name.indexOf("_");
+  if (split < 2) return null;
+  const namespace = name.slice(0, split).trim();
+  return namespace.length >= 2 ? namespace : null;
+}
+
 function deriveJingyiNamespace(item: JingyiSearchItem): string | null {
-  const clean = item.name.trim();
-  if (!clean.includes("_")) return null;
-  const namespace = clean.split("_")[0]?.trim();
-  return namespace && namespace.length >= 2 ? namespace : null;
+  return jingyiNamespace(item.name);
+}
+
+function jingyiFamilyPool(index: JingyiLexicalIndex, family: string) {
+  const namespace = jingyiNamespace(family);
+  return namespace ? (index.byNamespace.get(namespace) ?? []) : index.items;
 }
 
 function scoreJingyiNamespaceAgainstQuery(namespace: string, query: string, tokens: string[]): number {
@@ -1145,7 +1186,7 @@ function scoreJingyiNamespaceAgainstQuery(namespace: string, query: string, toke
   if (normalizedQuery === normalizedNamespace) score += 12;
   else if (normalizedQuery.includes(normalizedNamespace)) score += 8;
 
-  for (const token of meaningfulJingyiQueryTokens(tokens)) {
+  for (const token of tokens) {
     if (!token) continue;
     if (token === normalizedNamespace) score += 10;
     else if (token.includes(normalizedNamespace)) score += 7;
@@ -1156,31 +1197,29 @@ function scoreJingyiNamespaceAgainstQuery(namespace: string, query: string, toke
 }
 
 function collectQueryMatchedJingyiNamespaces(
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
 ): string[] {
   if (isExactJingyiCommandQuery(query)) return [];
 
+  const terms = meaningfulJingyiQueryTokens(tokens);
   const scores = new Map<string, number>();
-  for (const item of allItems) {
-    if (!isExpandableJingyiApiItem(item)) continue;
-    const namespace = deriveJingyiNamespace(item);
-    if (!namespace) continue;
-    const score = scoreJingyiNamespaceAgainstQuery(namespace, query, tokens);
-    if (score <= 0) continue;
-    scores.set(namespace, Math.max(scores.get(namespace) ?? 0, score));
+  for (const [namespace, items] of index.byNamespace) {
+    if (!items.some(isExpandableJingyiApiItem)) continue;
+    scores.set(namespace, scoreJingyiNamespaceAgainstQuery(namespace, query, terms));
   }
 
   return [...scores.entries()]
+    .filter(([, score]) => score > 0)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
     .slice(0, limit)
     .map(([namespace]) => namespace);
 }
 
 function buildNamespaceJingyiImplementationGroups(
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
@@ -1196,11 +1235,9 @@ function buildNamespaceJingyiImplementationGroups(
     items: JingyiSearchItem[];
   }> = [];
 
-  const namespaces = collectQueryMatchedJingyiNamespaces(allItems, query, tokens, 4);
+  const namespaces = collectQueryMatchedJingyiNamespaces(index, query, tokens, 4);
   for (const namespace of namespaces) {
-    const familyItems = allItems.filter((item) =>
-      isExpandableJingyiApiItem(item) && deriveJingyiNamespace(item) === namespace,
-    );
+    const familyItems = (index.byNamespace.get(namespace) ?? []).filter(isExpandableJingyiApiItem);
     const candidates = rankJingyiFunctionalCandidates(
       familyItems,
       query,
@@ -1210,10 +1247,7 @@ function buildNamespaceJingyiImplementationGroups(
     );
     if (candidates.length < 2) continue;
 
-    const familyScore = candidates.reduce(
-      (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-      0,
-    );
+    const familyScore = scoreJingyiFamily(candidates, query, tokens);
     groups.push({
       family: `${namespace}_*`,
       score: familyScore,
@@ -1269,14 +1303,14 @@ function selectJingyiKeyParams(
   if (item.params.length <= limit) return item.params;
 
   const terms = meaningfulJingyiQueryTokens(tokens);
-  const queryTokens = tokenizeJingyiText(query);
+  const queryTokens = uniqueOrdered([...terms, ...tokenizeJingyiText(query)]);
   const scored = item.params.map((param, index) => {
-    const text = `${param.name} ${param.type} ${param.attributes ?? ""} ${param.description ?? ""}`;
+    const text = normalizeSearchText(`${param.name} ${param.type} ${param.attributes ?? ""} ${param.description ?? ""}`);
     let score = 0;
-    for (const token of uniqueOrdered([...terms, ...queryTokens])) {
+    for (const token of queryTokens) {
       if (!token) continue;
       score += jingyiFieldHitScore(text, token) * 5;
-      if (token.length >= 3 && normalizeSearchText(text).includes(token)) score += 2;
+      if (token.length >= 3 && text.includes(token)) score += 2;
     }
     if (!param.attributes?.includes("可空")) score += 1.5;
     score += Math.max(0, 1 - index * 0.05);
@@ -1302,7 +1336,7 @@ function selectJingyiKeyParams(
 
 function buildFunctionalJingyiImplementationGroups(
   seeds: JingyiSearchItem[],
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
@@ -1325,7 +1359,7 @@ function buildFunctionalJingyiImplementationGroups(
       seenFamilies.add(family);
 
       const candidates = rankJingyiFunctionalCandidates(
-        allItems.filter((item) => {
+        jingyiFamilyPool(index, family).filter((item) => {
           if (!isExpandableJingyiApiItem(item)) return false;
           return isInJingyiFamily(item, family);
         }),
@@ -1336,10 +1370,7 @@ function buildFunctionalJingyiImplementationGroups(
 
       if (candidates.length < 2) continue;
 
-      const familyScore = candidates.reduce(
-        (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-        0,
-      );
+      const familyScore = scoreJingyiFamily(candidates, query, tokens);
       groups.push({
         family,
         score: familyScore,
@@ -1397,11 +1428,12 @@ function scoreRelatedJingyiGroup(
   tokens: string[],
   rrfScores: Map<string, number>,
 ): number {
+  const search = jingyiFunctionalQuery(query, tokens);
   const itemScores = group.items.map((item) => {
     const key = jingyiItemKey(item);
     return (
-      scoreJingyiFunctionalCandidate(item, query, tokens).score +
-      scoreJingyiAnchorAlignment(item, query) +
+      scoreJingyiFunctionalCandidate(item, search).score +
+      scoreJingyiAnchorAlignment(item, search.anchors) +
       (rrfScores.get(key) ?? 0) * 800
     );
   });
@@ -1491,7 +1523,7 @@ function scoreJingyiWorkflowItem(
   const emptyShapePenalty = item.params.length === 0 && item.return_type === "无返回值" ? -12 : 0;
 
   return (
-    scoreJingyiFunctionalCandidate(item, query, tokens).score * 0.32 +
+    scoreJingyiFunctionalCandidate(item, jingyiFunctionalQuery(query, tokens)).score * 0.32 +
     (rrfScores.get(key) ?? 0) * 700 +
     scoreJingyiGraphCentrality(item, [item]) +
     categoryScore +
@@ -1681,7 +1713,7 @@ function rankRelatedJingyiGroups(
 
 function buildRelatedJingyiImplementationGroups(
   seeds: JingyiSearchItem[],
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
@@ -1706,7 +1738,7 @@ function buildRelatedJingyiImplementationGroups(
       if (!seenFamilies.has(family)) {
         seenFamilies.add(family);
         const candidates = rankJingyiWorkflowItems(
-          [seed, ...allItems.filter((item) => item.class_name === seed.class_name)],
+          [seed, ...(index.byClass.get(seed.class_name) ?? [])],
           family,
           query,
           tokens,
@@ -1714,10 +1746,7 @@ function buildRelatedJingyiImplementationGroups(
         ).slice(0, Math.max(2, Math.min(limit, 10)));
 
         if (candidates.length >= 2) {
-          const familyScore = candidates.reduce(
-            (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-            0,
-          );
+          const familyScore = scoreJingyiFamily(candidates, query, tokens);
           groups.push({
             family,
             score: familyScore,
@@ -1735,7 +1764,7 @@ function buildRelatedJingyiImplementationGroups(
         seenFamilies.add(family);
         const className = seed.return_type;
         const candidates = rankJingyiWorkflowItems(
-          [seed, ...allItems.filter((item) => item.class_name === className)],
+          [seed, ...(index.byClass.get(className) ?? [])],
           family,
           query,
           tokens,
@@ -1743,10 +1772,7 @@ function buildRelatedJingyiImplementationGroups(
         ).slice(0, Math.max(2, Math.min(limit, 10)));
 
         if (candidates.length >= 2) {
-          const familyScore = candidates.reduce(
-            (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-            0,
-          );
+          const familyScore = scoreJingyiFamily(candidates, query, tokens);
           groups.push({
             family,
             score: familyScore,
@@ -1763,7 +1789,7 @@ function buildRelatedJingyiImplementationGroups(
       seenFamilies.add(family);
 
       const candidates = rankJingyiFunctionalCandidates(
-        allItems.filter((item) => item.category === seed.category && isInJingyiFamily(item, family)),
+        jingyiFamilyPool(index, family).filter((item) => item.category === seed.category && isInJingyiFamily(item, family)),
         query,
         tokens,
         Math.max(2, Math.min(limit, 8)),
@@ -1771,10 +1797,7 @@ function buildRelatedJingyiImplementationGroups(
 
       if (candidates.length < 2) continue;
 
-      const familyScore = candidates.reduce(
-        (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-        0,
-      );
+      const familyScore = scoreJingyiFamily(candidates, query, tokens);
       groups.push({
         family,
         score: familyScore,
@@ -2428,18 +2451,18 @@ export async function searchJingyiKnowledge(query: string, limit = 8, signal?: A
     ...feedbackMatches,
   ];
   const rawRelatedGroups = [
-    ...buildNamespaceJingyiImplementationGroups(allItems, query, expandedCandidateTokens, safeLimit),
+    ...buildNamespaceJingyiImplementationGroups(lexicalIndex, query, expandedCandidateTokens, safeLimit),
     ...buildCapabilityJingyiImplementationGroups(allItems, query, expandedCandidateTokens, safeLimit),
     ...buildFunctionalJingyiImplementationGroups(
       expandedSeedItems,
-      allItems,
+      lexicalIndex,
       query,
       expandedCandidateTokens,
       safeLimit,
     ),
     ...buildRelatedJingyiImplementationGroups(
       expandedSeedItems,
-      allItems,
+      lexicalIndex,
       query,
       expandedCandidateTokens,
       safeLimit,
@@ -2790,6 +2813,7 @@ const searchUserModulesTool: RegisteredTool = {
     const limit = Math.max(1, Math.min(typeof args.limit === "number" ? args.limit : 10, 25));
     const moduleNames = readStringArray(args, "module_names");
     const moduleIds = readStringArray(args, "module_ids");
+    const { searchUserModules } = await import("@/services/knowledge/module-search");
     const result = await searchUserModules(query, {
       limit,
       moduleNames: moduleNames.length > 0 ? moduleNames : undefined,

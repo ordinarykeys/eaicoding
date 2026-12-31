@@ -93,7 +93,7 @@ const chatStorage: typeof splitChatJsonStorage = {
 
 export const useChatStore = create<ChatState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       sessions: [],
       workspaces: [],
       activeSessionId: null,
@@ -230,19 +230,21 @@ export const useChatStore = create<ChatState>()(
       },
 
       updateMessage: (sessionId, messageId, patch) =>
-        set((s) => ({
-          sessions: s.sessions.map((sess) =>
-            sess.id === sessionId
-              ? {
-                  ...sess,
-                  messages: sess.messages.map((m) =>
-                    m.id === messageId ? { ...m, ...patch } : m,
-                  ),
-                  updatedAt: Date.now(),
-                }
-              : sess,
-          ),
-        })),
+        set((s) => {
+          const index = s.sessions.findIndex((session) => session.id === sessionId);
+          if (index < 0) return s;
+          const session = s.sessions[index];
+          // Streaming usually updates the last message, even in very long histories.
+          let at = session.messages.length - 1;
+          while (at >= 0 && session.messages[at].id !== messageId) at--;
+          if (at < 0) return s;
+
+          const messages = session.messages.slice();
+          messages[at] = { ...messages[at], ...patch };
+          const sessions = s.sessions.slice();
+          sessions[index] = { ...session, messages, updatedAt: Date.now() };
+          return { sessions };
+        }),
 
       deleteMessage: (sessionId, messageId) =>
         set((s) => ({
@@ -254,19 +256,7 @@ export const useChatStore = create<ChatState>()(
         })),
 
       setAgentTrace: (sessionId, messageId, trace) =>
-        set((s) => ({
-          sessions: s.sessions.map((sess) =>
-            sess.id === sessionId
-              ? {
-                  ...sess,
-                  messages: sess.messages.map((m) =>
-                    m.id === messageId ? { ...m, agentTrace: trace } : m,
-                  ),
-                  updatedAt: Date.now(),
-                }
-              : sess,
-          ),
-        })),
+        get().updateMessage(sessionId, messageId, { agentTrace: trace }),
     }),
     {
       name: "eaicoding-chat",

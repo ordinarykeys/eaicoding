@@ -8,7 +8,6 @@ import { startSessionCacheMaintenance } from '@/services/session-maintenance';
 import { assertModelImageInput } from "@/services/llm/image-content";
 import { TrajectoryView } from "@/components/trajectory-view";
 import { TurnReview } from "@/components/turn-review";
-import { McpAppViewer } from "@/components/mcp-app-viewer";
 import { turnChanges } from "@/lib/turn-changes";
 import { ProjectDelivery } from "@/components/project-delivery";
 import "@/styles/code-work.css";
@@ -19,7 +18,9 @@ import { copyText } from "@/lib/clipboard";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Fragment,
+  lazy,
   memo,
+  Suspense,
   useRef,
   useEffect,
   useLayoutEffect,
@@ -60,15 +61,13 @@ import { isWorkspaceDeletionInProgress, useChatStore, useActiveSession } from "@
 import { getDefaultWorkspace } from "@/services/default-workspace";
 import { flushChatStorage, setChatPersistThrottling, waitForChatHydration } from "@/stores/chat-storage";
 import { useSettingsStore } from "@/stores/settings";
-import { startAgentRun } from "@/services/agent/runner";
+import type { AgentRunHandle } from "@/services/agent/runner";
 import { createSubagentRecoveryPrompt } from '@/services/agent/subagents';
 import { WorkflowDialogs, WorkflowStatus } from "@/components/workflow";
-import { TimelineProgress, TimelinePanel } from "@/components/timeline";
 import { ModelConnectionStatus } from "@/components/model-connection-status";
 import { ToolApprovalDialog } from "@/components/tool-approval";
 import { SessionRollbackDialog } from '@/components/session-rollback-dialog';
 import { acknowledgeHistoryRestore, captureSessionCheckpoint, hasInterruptedHistory, loadPendingHistoryRestores, restoreSessionHistory, sealSessionHistory, serializeHistory, settledHistorySession, type HistoryContext } from '@/services/session-history';
-import { compactSession } from "@/services/agent/manual-compaction";
 import { claimSessionActivity, isSessionBusy } from "@/services/agent/session-activity";
 import { finishGoalRun, getSessionWorkflow, getGoalActivation, isPlanMode, isGoalRoundClaimCurrent, stopGoalContinuation, resumeGoal, createGoal, enterPlanMode } from "@/services/workflow/session";
 import type { GoalRef, GoalRoundClaim } from "@/services/workflow/types";
@@ -99,6 +98,10 @@ import type {
 } from "@/types/llm";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+
+const McpAppViewer = lazy(() => import("@/components/mcp-app-viewer").then(m => ({ default: m.McpAppViewer })));
+const TimelineProgress = lazy(() => import("@/components/timeline").then(m => ({ default: m.TimelineProgress })));
+const TimelinePanel = lazy(() => import("@/components/timeline").then(m => ({ default: m.TimelinePanel })));
 
 // ---------------------------------------------------------------------------
 // Top-level component
@@ -159,7 +162,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   // A run and its inbox belong to one conversation, including while hidden.
   const runs = useRef(new Map<string, {
     status: string | null;
-    handle: ReturnType<typeof startAgentRun> | null;
+    handle: AgentRunHandle | null;
     accountRequest: boolean;
     config: LLMConfig | null;
     cancelled: boolean;
@@ -511,7 +514,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     let superseded = false;
     const timelineToolBase = useChatStore.getState().sessions.find(item => item.id === sid)?.timeline?.toolCount ?? 0;
     // Lock before awaiting configuration: only this conversation becomes busy.
-    const run = { status: options.readOnlyCheck ? "只读检查工程 · 正在思考" : "正在思考" as string | null, handle: null as ReturnType<typeof startAgentRun> | null,
+    const run = { status: options.readOnlyCheck ? "只读检查工程 · 正在思考" : "正在思考" as string | null, handle: null as AgentRunHandle | null,
       accountRequest: false, config: null as LLMConfig | null, cancelled: false, settling: false, admitted: false,
       admission: undefined as Promise<void> | undefined, timelineControlId: options.timelineControlId, timelineGoal: options.timelineGoal, cancelFrame: () => {} };
     runs.current.set(sid, run);
@@ -548,7 +551,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
       validateImageBatch(images);
       assertModelImageInput(config, images);
       run.config = config;
-      await flushChatStorage();
+      const [{ startAgentRun }] = await Promise.all([import("@/services/agent/runner"), flushChatStorage()]);
       if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
       const userContent = messageWithFiles(text, files);
       const beforeSession = useChatStore.getState().sessions.find(item => item.id === sid)!;
@@ -908,6 +911,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     const controller = new AbortController(); compactions.current.set(sid, controller); notifyRuns();
     try {
       const config = await resolveLLMConfig(); if (!config) throw new Error("请先配置模型");
+      const { compactSession } = await import("@/services/agent/manual-compaction");
       await compactSession(sid, config, { signal: controller.signal, onStatus: text => { if (useChatStore.getState().activeSessionId === sid) toast.loading(text, { id: `compact:${sid}` }); } });
       toast.success("上下文已压缩", { id: `compact:${sid}` });
     } catch (error) { toast.error(controller.signal.aborted ? "上下文压缩已取消" : String(error instanceof Error ? error.message : error), { id: `compact:${sid}` }); }
@@ -1091,7 +1095,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
           <div className="chat-composer-host relative shrink-0">
             <div className="session-workflow-strip">
               <WorkflowStatus sessionId={activeSessionId} onOpen={openWorkflow} onContinue={() => { if (activeSessionId) void runAgentMessage({ text: "继续当前目标，核对当前状态后完成剩余工作。", sessionId: activeSessionId }); }} />
-              {activeSessionId && <TimelineProgress sessionId={activeSessionId} onOpen={() => { setPreviewVisible(false); setTimelineOpen(value => !value); }} />}
+              {activeSessionId && session?.timeline?.view.activeTreeId && <Suspense fallback={null}><TimelineProgress sessionId={activeSessionId} onOpen={() => { setPreviewVisible(false); setTimelineOpen(value => !value); }} /></Suspense>}
               {compacting && <div className="session-compaction-status" role="status"><span>正在压缩上下文…</span><button type="button" onClick={() => { if (activeSessionId) compactions.current.get(activeSessionId)?.abort(); }}>取消压缩</button></div>}
             </div>
             <QueueDock key={activeSessionId} items={pendingMessages.filter(item => item.sessionId === activeSessionId)} running={isStreaming}
@@ -1126,7 +1130,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
           />
         )}
         </WorkspacePane>
-        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={(text, controlId) => sendTimelineRequest(text, activeSessionId, controlId)} /></aside>}
+        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><Suspense fallback={null}><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={(text, controlId) => sendTimelineRequest(text, activeSessionId, controlId)} /></Suspense></aside>}
         <WorkflowDialogs key={`workflow:${activeSessionId ?? "empty"}`} sessionId={activeSessionId} busy={isStreaming || compacting} action={workflowDialog.sessionId === activeSessionId ? workflowDialog.action : null} onClose={() => setWorkflowDialog(previous => ({ ...previous, action: null }))} onStart={text => { const sid = workflowDialog.sessionId; if (sid) void runAgentMessage({ text, sessionId: sid }); }} />
         <ToolApprovalDialog request={activeSessionId ? approvals.current.get(activeSessionId)?.request ?? null : null} onDecision={decision => { if (activeSessionId) settleApproval(activeSessionId, decision); }} onStop={handleStop} />
         <SessionRollbackDialog open={rollbackTarget !== null} busy={rollbackBusy} error={rollbackError} warning={rollbackTarget && session ? (() => {
@@ -1641,7 +1645,7 @@ const ToolCallRow = memo(function ToolCallRow({ call, result, running, active }:
         ? <button type="button" className="agent-tool-file" onClick={() => openPreview(preview)}>{summary}</button>
         : <button type="button" className="agent-tool-summary" onClick={() => setOpen(value => !value)}>{summary}</button>}</>}
       <span className="agent-tool-state">{state === "running" ? "执行中" : state === "queued" ? "等待执行" : state === "failed" ? "失败" : state === "stopped" ? "未完成" : ""}</span>
-      {result?.ok && result.mcpApp && Array.isArray(mcpAppResult) && <McpAppViewer descriptor={result.mcpApp} call={call} result={result} />}
+      {result?.ok && result.mcpApp && Array.isArray(mcpAppResult) && <Suspense fallback={null}><McpAppViewer descriptor={result.mcpApp} call={call} result={result} /></Suspense>}
     </div>
     {failed && <div className="agent-tool-error" role="status">{error || "执行失败，展开查看详情。"}</div>}
     {open && <div className="agent-tool-details">

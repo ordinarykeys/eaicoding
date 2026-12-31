@@ -1,7 +1,11 @@
-import { get, set, del } from "idb-keyval";
+import * as idb from "idb-keyval";
 import type { StateStorage } from "zustand/middleware";
 
-export const idbStorage: StateStorage = {
+const { get, set, del, getMany, setMany } = idb;
+
+export const idbStorage: StateStorage & { getMany?: typeof getMany; setMany?: typeof setMany } = {
+  getMany,
+  setMany,
   getItem: async (name: string): Promise<string | null> => {
     const value = await get<string>(name);
     if (value !== undefined) return value;

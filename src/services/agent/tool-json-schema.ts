@@ -4,19 +4,18 @@ export function toolJsonSchema(value: unknown, forModel = false): unknown {
   const source = value as Record<string, unknown>;
   const result: Record<string, unknown> = { ...source };
   delete result.nullable;
-  for (const key of ['properties', 'patternProperties', 'definitions', '$defs']) {
-    const entries = source[key];
-    if (entries && typeof entries === 'object' && !Array.isArray(entries)) {
-      result[key] = Object.fromEntries(Object.entries(entries).map(([name, schema]) => [name, toolJsonSchema(schema, forModel)]));
+  for (const key of Object.keys(result)) {
+    const child = result[key];
+    if (!child || typeof child !== 'object') continue;
+    if (['properties', 'patternProperties', 'definitions', '$defs'].includes(key)) {
+      if (Array.isArray(child)) continue;
+      const schemas: Record<string, unknown> = { ...child };
+      for (const name of Object.keys(schemas)) schemas[name] = toolJsonSchema(schemas[name], forModel);
+      result[key] = schemas;
+    } else if (['items', 'additionalItems', 'additionalProperties', 'not', 'if', 'then', 'else', 'contains'].includes(key)
+      || (Array.isArray(child) && ['anyOf', 'oneOf', 'allOf'].includes(key))) {
+      result[key] = Array.isArray(child) ? child.map(schema => toolJsonSchema(schema, forModel)) : toolJsonSchema(child, forModel);
     }
-  }
-  for (const key of ['anyOf', 'oneOf', 'allOf']) {
-    if (Array.isArray(source[key])) result[key] = source[key].map(schema => toolJsonSchema(schema, forModel));
-  }
-  for (const key of ['items', 'additionalItems', 'additionalProperties', 'not', 'if', 'then', 'else', 'contains']) {
-    if (key in source) result[key] = Array.isArray(source[key])
-      ? source[key].map(schema => toolJsonSchema(schema, forModel))
-      : toolJsonSchema(source[key], forModel);
   }
   // Model APIs accept homogeneous arrays; execution still validates each tuple position.
   if (forModel && Array.isArray(result.items)) {

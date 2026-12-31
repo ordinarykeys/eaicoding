@@ -177,6 +177,42 @@ test('request breakdown estimates each real request component independently of p
   return { inputTokens: baseline.inputTokens, breakdown: baseline.breakdown, changedComponents: ['system', 'tool schema', 'history', 'provider replay'] };
 });
 
+test('normalized tool schemas transform nested schema fields but leave literal data intact', async () => {
+  const field = { type: 'string', nullable: true };
+  const parameters = {
+    type: 'object', properties: { label: { oneOf: [field, { type: 'integer' }] } },
+    $defs: { list: { type: 'array', items: field } },
+    default: { nullable: true }, enum: [{ nullable: true }], additionalProperties: false,
+  };
+  const before = copy(parameters);
+  const request = api.piContext([], config, { tools: [{ ...readTool, parameters }] });
+  const schema = request.messages[0].toolsAdded[0].parameters;
+  const union = { anyOf: [{ type: 'string' }, { type: 'null' }] };
+  assert.deepEqual(schema.properties.label.oneOf, [union, { type: 'integer' }]);
+  assert.deepEqual(schema.$defs.list.items, union);
+  assert.deepEqual(schema.default, before.default); assert.deepEqual(schema.enum, before.enum);
+  assert.equal(schema.additionalProperties, false); assert.deepEqual(parameters, before);
+  return { nullableFields: 2, inputUnchanged: true };
+});
+
+test('mixed text fast path matches the complete normalized transcript including images and tool calls', async () => {
+  const image = { id: 'inline', width: 10, height: 20, name: 'fixture.png', mimeType: 'image/png' };
+  const history = [
+    message('sys-a', 'system', 'First'), message('u', 'user', '中文😀'), message('a', 'assistant', ''),
+    message('sys-b', 'system', 'Second'), message('picture', 'user', 'See attached', { images: [image] }),
+    ...cycle('mixed'), message('latest', 'user', 'Continue'),
+  ];
+  const wire = api.piContext(history, config, { tools }).messages;
+  assert.equal(wire[0].content, 'First\n\nSecond');
+  assert.deepEqual(wire.map(m => m.role), ['system', 'user', 'assistant', 'user', 'assistant', 'toolResult', 'user']);
+  const expected = wire.reduce((total, m) => total + api.estimateMessageTokens(m) + 4, 0);
+  assert.equal(api.estimateAgentRequestTokens(history, config, tools), expected);
+  const budget = await api.compactAgentContext(history, config, tools, traceOf());
+  assert.equal(budget.inputTokens, expected);
+  assert.equal(assertBreakdown(history, config, tools, budget), expected);
+  return { wireMessages: wire.length, inputTokens: expected };
+});
+
 test('request breakdown handles empty requests and normalized explicit system precedence', async () => {
   const selected = { ...config, systemPrompt: blob('Unused fallback prompt', 3500) };
   const empty = await api.compactAgentContext([], config, [], traceOf());
@@ -389,6 +425,27 @@ test('8k windows compact multiple small older groups within summary request limi
   assert(requests.length > 0); assert.equal(memoryOf(history).length, 1); assertPaired(history);
   for (const request of requests) assert(request.inputTokens + request.maxTokens < smallConfig.contextWindow);
   return { summaryCalls: requests.length, inputTokens: assertFits(history, smallConfig, budget), contextWindow: smallConfig.contextWindow };
+});
+
+test('summary batches match full JSON accounting including escapes and complete tool groups', async () => {
+  const groups = Array.from({ length: 18 }, (_, i) => cycle('escaped-' + i, { text: '中文\n\t\0"\\😀'.repeat(12 + i) }));
+  const history = [...groups.flat(), message('keep', 'user', 'Latest turn')];
+  const shape = ({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }) =>
+    ({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef });
+  let cursor = 0;
+  const budget = await api.compactAgentContext(history, smallConfig, [], traceOf(), { force: true, summarize: async (batch, maxTokens) => {
+    const expected = cursor ? [batch[0]] : [];
+    if (cursor) assert.equal(batch[0].id, 'agent_compacted_memory');
+    while (cursor < groups.length) {
+      const input = api.estimateTextTokens(JSON.stringify([...expected, ...groups[cursor]].map(shape)));
+      if (input + 4096 + 2048 + maxTokens > smallConfig.contextWindow) break;
+      expected.push(...groups[cursor++]);
+    }
+    assert.deepEqual(batch, expected);
+    return 'Carry forward the previous observations.';
+  } });
+  assert.equal(cursor, groups.length); assert(budget.summaryCalls > 1);
+  return { summaryCalls: budget.summaryCalls, completeGroups: cursor };
 });
 
 test('small-window core batches run through the real summary helper with a synthetic provider', async () => {

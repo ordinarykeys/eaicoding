@@ -67,6 +67,167 @@ test('500ms coalescing performs no serialization or deep message clones before f
   return { tokens: 90, historicalMessages: 432, serializedSessions: 1, throttleMs: 500 };
 });
 
+test('stream history reuse keeps exact JSON across edits, retries and a changed message count', async () => {
+  api.setChatPersistThrottling(true);
+  const { messages, ...metadata } = session('stream', '旧记录 ]},"abc"\n');
+  const key = sessionKey(metadata.id);
+  const tail = { ...messages[0], id: 'tail', isStreaming: true };
+  const stringify = JSON.stringify;
+  const flush = async (history, content) => {
+    const value = { ...metadata, title: '标题 ' + content, messages: [...history, { ...tail, content }] };
+    await api.splitChatJsonStorage.setItem(CHAT, envelope([value]));
+    await api.flushChatStorage();
+    assert.equal(fixture.storage.get(key), stringify(value));
+  };
+  await flush(messages, 'first');
+  const spy = spyJson();
+  try {
+    await flush(messages, '续写\n" ]}');
+    assert(!spy.values.some(value => value?.messages?.length || (Array.isArray(value) && value[0]?.id === messages[0].id)),
+      'unchanged history should not be serialized again');
+  } finally { spy.restore(); }
+  const edited = [{ ...messages[0], content: 'edited', images: [{ data: 'image' }] }];
+  const before = fixture.storage.get(key);
+  failure = { key, error: new Error('stream write failed') };
+  await assert.rejects(flush(edited, 'retry'), /stream write failed/);
+  assert.equal(fixture.storage.get(key), before);
+  await flush(edited, 'retry');
+  await flush([...edited, { ...tail, id: 'extra', isStreaming: false }], 'appended');
+  await flush([], 'truncated');
+});
+
+test('successive stream flushes reuse only an unchanged committed index', async () => {
+  const two = session('two');
+  const flush = async (content, active = 'one') => {
+    await api.splitChatJsonStorage.setItem(CHAT, envelope([session('one', content), two], active));
+    await api.flushChatStorage();
+  };
+  api.setChatPersistThrottling(true);
+  await flush('a');
+  const before = fixture.stats.transactions;
+  await flush('b');
+  assert.equal(fixture.stats.transactions - before, 1, 'only the updated session is written');
+  assert.equal(raw(sessionKey('one')).messages[0].content, 'b');
+  await flush('c', 'two');
+  assert.equal(raw(INDEX).activeSessionId, two.id);
+  api.setChatPersistThrottling(false);
+  const after = fixture.stats.transactions;
+  await flush('d', 'two');
+  assert.equal(fixture.stats.transactions - after, 2, 'after streaming, read the durable index again');
+});
+
+test('stream and trace patches preserve other sessions, earlier snapshots, and late updates', async () => {
+  const store = api.useChatStore;
+  const first = session('stable'), live = session('live'), tail = session('tail').messages[0];
+  live.messages.push(tail);
+  await store.setState({ sessions: [first, live], activeSessionId: live.id, workspaces: [] });
+  api.setChatPersistThrottling(true);
+  store.getState().updateMessage(live.id, tail.id, { content: 'token' });
+  const afterToken = store.getState().sessions;
+  assert.equal(afterToken[0], first); assert.notEqual(afterToken[1], live);
+  assert.equal(afterToken[1].messages[0], live.messages[0]); assert.equal(tail.content, 'tail');
+  store.getState().setAgentTrace(live.id, live.messages[0].id, checkpoint(live.id).trace);
+  assert.equal(afterToken[1].messages[0].agentTrace, undefined);
+  assert.equal(store.getState().sessions[1].messages[1], afterToken[1].messages[1]);
+  await api.flushChatStorage();
+  const saved = raw(sessionKey(live.id));
+  assert.equal(saved.messages[0].agentTrace.goal, 'fixture'); assert.equal(saved.messages[1].content, 'token');
+});
+
+test('batch writes commit before the index, retry on abort, and skip unchanged sessions', async () => {
+  const sessions = Array.from({ length: 70 }, (_, i) => session('batch-' + i));
+  const save = () => api.splitChatJsonStorage.setItem(CHAT, envelope(sessions));
+  const gate = block('set', sessionKey(sessions[35].id));
+  const pending = save();
+  await gate.entered;
+  fixture.failNext('put');
+  gate.release();
+  await assert.rejects(pending, /Injected IndexedDB put failure/);
+  assert.equal(raw(INDEX), null);
+  assert.deepEqual(raw(sessionKey(sessions[31].id)), sessions[31]);
+  assert.equal(raw(sessionKey(sessions[32].id)), null);
+  const start = fixture.stats.transactions;
+  await save();
+  const transactions = fixture.stats.transactions - start;
+  assert.equal(transactions, 4, 'read index, retry two uncommitted batches, then commit index');
+  assert.deepEqual(raw(INDEX).sessionIds, sessions.map(s => s.id));
+  for (const s of sessions) assert.deepEqual(raw(sessionKey(s.id)), s);
+  const before = fixture.stats.transactions;
+  await save();
+  assert.equal(fixture.stats.transactions - before, 1, 'read only the index');
+  return { sessions: sessions.length, transactions };
+});
+
+test('index commit failure leaves retired sessions reachable until a successful retry', async () => {
+  const previous = session('previous'), next = session('next');
+  await api.splitChatJsonStorage.setItem(CHAT, envelope([previous]));
+  const replacement = envelope([next]);
+  failure = { key: INDEX, error: new Error('index write failed') };
+  await assert.rejects(api.splitChatJsonStorage.setItem(CHAT, replacement), /index write failed/);
+  assert.deepEqual(raw(INDEX).sessionIds, [previous.id]);
+  assert.deepEqual(raw(sessionKey(previous.id)), previous, 'the prior index must still reference an intact session');
+  assert.deepEqual(raw(sessionKey(next.id)), next, 'the unindexed replacement can be retried');
+  await api.splitChatJsonStorage.setItem(CHAT, replacement);
+  assert.deepEqual(raw(INDEX).sessionIds, [next.id]);
+  assert.equal(raw(sessionKey(previous.id)), null);
+  assert.deepEqual(raw(sessionKey(next.id)), next);
+});
+
+test('retired-session cleanup resumes from its durable index marker', async () => {
+  const previous = session('cleanup-previous'), next = session('cleanup-next');
+  await api.splitChatJsonStorage.setItem(CHAT, envelope([previous]));
+  failure = { key: sessionKey(previous.id), error: new Error('retired session cleanup failed') };
+  await assert.rejects(api.splitChatJsonStorage.setItem(CHAT, envelope([next])), /retired session cleanup failed/);
+  assert.deepEqual(raw(INDEX).sessionIds, [next.id, previous.id]);
+  assert.deepEqual(raw(INDEX).cleanupSessionIds, [previous.id]);
+  assert.deepEqual(raw(sessionKey(previous.id)), previous);
+  const loaded = await api.splitChatJsonStorage.getItem(CHAT);
+  assert.deepEqual(loaded.state.sessions.map(value => value.id), [next.id, previous.id], 'failed retirement must stay recoverable after reload');
+  assert.deepEqual(raw(INDEX).cleanupSessionIds, [previous.id]);
+  await api.splitChatJsonStorage.setItem(CHAT, envelope([next]));
+  assert.equal(raw(sessionKey(previous.id)), null);
+  assert.equal(raw(INDEX).cleanupSessionIds, undefined);
+});
+
+test('hydration reuses stored bytes and snapshots the full session once', async () => {
+  const value = session('hydrated');
+  value.messages.push(...session('later').messages);
+  const key = sessionKey(value.id);
+  await api.splitChatJsonStorage.setItem(CHAT, envelope([value]));
+  const spy = spyJson(), clone = structuredClone;
+  let loaded, sessions = 0, messages = 0;
+  globalThis.structuredClone = item => {
+    if (item?.messages) sessions++;
+    if (item?.role) messages++;
+    return clone(item);
+  };
+  try {
+    loaded = await api.splitChatJsonStorage.getItem(CHAT);
+    assert.equal(spy.values.length, 0, 'avoid serializing history again during startup');
+    assert.equal(sessions, 1);
+    calls.length = 0;
+    await api.splitChatJsonStorage.setItem(CHAT, envelope([{ ...loaded.state.sessions[0] }]));
+    assert.equal(calls.filter(c => c.op === 'set').length, 0);
+    assert.equal(messages, 0, 'hydration also warms the message cache');
+  } finally { spy.restore(); globalThis.structuredClone = clone; }
+  const original = loaded.state.sessions[0];
+  original.messages[0].content = 'updated'; original.updatedAt++;
+  await api.splitChatJsonStorage.setItem(CHAT, loaded);
+  assert.equal(raw(key).messages[0].content, 'updated');
+});
+
+test('split hydration batches transactions in index order, skipping missing records and migrating legacy keys', async () => {
+  const ids = Array.from({ length: 70 }, (_, i) => 'batch-' + i);
+  fixture.storage.set(INDEX, JSON.stringify({ sessionIds: ids, activeSessionId: ids[2], workspaces: [] }));
+  for (const id of ids.slice(2)) fixture.storage.set(sessionKey(id), JSON.stringify(session(id)));
+  local.set(sessionKey(ids[1]), JSON.stringify(session(ids[1])));
+  const before = fixture.stats.transactions;
+  const loaded = await api.splitChatJsonStorage.getItem(CHAT);
+  assert.deepEqual(loaded.state.sessions.map(value => value.id), ids.slice(1));
+  assert.equal(local.has(sessionKey(ids[1])), false); assert.equal(raw(sessionKey(ids[1])).id, ids[1]);
+  assert.ok(fixture.stats.transactions - before < 10, 'avoid one read transaction per session');
+});
+
 test('setItem captures wrapper, arrays and nested mutable data before its first await', async () => {
   const original = session('immutable', 'before'); original.messages[0].agentTrace = checkpoint('immutable').trace;
   const value = envelope([original], original.id, ['D:/workspace']); const gate = block('get', INDEX);
@@ -154,7 +315,7 @@ test('legacy localStorage migration restores interrupted tasks and commits sessi
   local.set(CHAT, JSON.stringify({ state: { sessions: [interrupted, session('second')], activeSessionId: 'second' }, version: 1 }));
   const loaded = await api.splitChatJsonStorage.getItem(CHAT); assert.equal(loaded.version, 3); assert.equal(loaded.state.activeSessionId, 'second'); assert.deepEqual(loaded.state.sessions.map(value => value.id), ['legacy', 'second']);
   const message = loaded.state.sessions[0].messages[0]; assert.equal(message.isStreaming, false); assert.equal(message.activeToolCallId, undefined); assert.match(message.content, /上次执行已中断/); assert.equal(message.agentTrace.outcome, 'aborted');
-  const writes = calls.filter(call => call.op === 'set').map(call => call.key); assert(writes.indexOf(sessionKey('legacy')) < writes.indexOf(INDEX)); assert(writes.indexOf(sessionKey('second')) < writes.indexOf(INDEX));
+  const writes = calls.filter(call => call.op === 'set').map(call => call.key); assert.deepEqual(writes, [sessionKey('legacy'), sessionKey('second'), INDEX]);
   assert.equal(fixture.storage.has(CHAT), false); assert.equal(local.has(CHAT), false);
   const restored = JSON.parse(await api.splitChatStorage.getItem(CHAT)); assert.equal(restored.version, 3); assert.deepEqual(restored.state.sessions.map(value => value.id), ['legacy', 'second']);
   calls.length = 0; await api.splitChatJsonStorage.setItem(CHAT, loaded); assert.equal(calls.filter(call => call.op === 'set').length, 0, 'Hydration warms dirty dedup');
@@ -319,8 +480,17 @@ try {
   api = await import(pathToFileURL(path.join(temp, 'fixture.mjs')).href); await api.useSettingsStore.persist.rehydrate(); await api.useChatStore.persist.rehydrate(); await api.flushChatStorage(); await turn();
   const production = { ...api.idbStorage };
   api.idbStorage.getItem = async key => { const gate = getGate?.key === key ? getGate : null; if (gate) { getGate = null; gate.entered.resolve(); await gate.released.promise; } return production.getItem(key); };
-  api.idbStorage.setItem = async (key, value) => { calls.push({ op: 'set', key }); const gate = setGate?.key === key ? setGate : null; if (gate) { setGate = null; gate.entered.resolve(); await gate.released.promise; } if (failure?.key === key) { const error = failure.error; failure = null; throw error; } await production.setItem(key, value); };
-  api.idbStorage.removeItem = async key => { calls.push({ op: 'remove', key }); await production.removeItem(key); };
+  const beforeSet = async key => { calls.push({ op: 'set', key }); const gate = setGate?.key === key ? setGate : null; if (gate) { setGate = null; gate.entered.resolve(); await gate.released.promise; } if (failure?.key === key) { const error = failure.error; failure = null; throw error; } };
+  api.idbStorage.setItem = async (key, value) => { await beforeSet(key); await production.setItem(key, value); };
+  api.idbStorage.setMany = async entries => {
+    for (const [key] of entries) await beforeSet(key);
+    await production.setMany(entries);
+  };
+  api.idbStorage.removeItem = async key => {
+    calls.push({ op: 'remove', key });
+    if (failure?.key === key) { const error = failure.error; failure = null; throw error; }
+    await production.removeItem(key);
+  };
   globalThis.setTimeout = (callback, ms, ...args) => { if (ms !== 500) return nativeTimers.setTimeout(callback, ms, ...args); const id = ++timerId; timers.set(id, () => callback(...args)); return id; };
   globalThis.clearTimeout = id => { if (!timers.delete(id)) nativeTimers.clearTimeout(id); };
   for (const item of tests) { await reset(); const detail = await item.run(); passed++; console.log('PASS ' + item.name + (detail ? ' ' + JSON.stringify(detail) : '')); }

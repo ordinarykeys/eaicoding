@@ -175,23 +175,18 @@ fn load_items() -> Result<(String, Vec<JingyiItem>), String> {
     Ok((module, flatten_items(raw)))
 }
 
-/// Parsed knowledge base plus per-item param tokens, built once per process.
-/// Parsing the 2.4MB embedded JSON and tokenizing every item on every search
-/// call dominated query latency before this cache existed.
+/// Parsed knowledge and query-independent scoring fields, built once per process.
 struct KnowledgeCache {
     module: String,
-    items: Vec<JingyiItem>,
-    param_tokens: Vec<Vec<String>>,
+    items: Vec<IndexedItem>,
 }
 
 static KNOWLEDGE: std::sync::LazyLock<Result<KnowledgeCache, String>> =
     std::sync::LazyLock::new(|| {
         let (module, items) = load_items()?;
-        let param_tokens = items.iter().map(param_name_tokens).collect();
         Ok(KnowledgeCache {
             module,
-            items,
-            param_tokens,
+            items: items.into_iter().map(IndexedItem::new).collect(),
         })
     });
 
@@ -242,7 +237,8 @@ fn push_cjk_tokens(text: &str, out: &mut Vec<String>) {
         out.push(text.to_string());
     }
     for size in 2..=4 {
-        if chars.len() < size {
+        // The whole string was already emitted above.
+        if chars.len() <= size {
             break;
         }
         for start in 0..=(chars.len() - size) {
@@ -253,31 +249,28 @@ fn push_cjk_tokens(text: &str, out: &mut Vec<String>) {
 
 fn dedupe(items: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        let clean = item.trim().to_string();
-        if clean.len() < 2 || !seen.insert(clean.clone()) {
-            continue;
-        }
-        out.push(clean);
-    }
-    out
+    items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| item.len() >= 2 && seen.insert(*item))
+        .map(str::to_string)
+        .collect()
 }
 
-fn param_name_tokens(item: &JingyiItem) -> Vec<String> {
-    dedupe(
-        item.params
-            .iter()
-            .flat_map(|param| tokenize(&param.name))
-            .collect(),
-    )
+fn param_names(item: &JingyiItem) -> String {
+    item.params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-fn expand_query_terms(tokens: &[String], param_tokens: &[Vec<String>]) -> Vec<String> {
+fn expand_query_terms(tokens: &[String], items: &[IndexedItem]) -> Vec<String> {
     let token_set = tokens.iter().cloned().collect::<HashSet<_>>();
     let mut votes: HashMap<String, f64> = HashMap::new();
 
-    for item_tokens in param_tokens {
+    for item in items {
+        let item_tokens = &item.param_tokens;
         if item_tokens.is_empty() {
             continue;
         }
@@ -311,34 +304,28 @@ fn expand_query_terms(tokens: &[String], param_tokens: &[Vec<String>]) -> Vec<St
     expanded
 }
 
-fn item_text(item: &JingyiItem) -> String {
-    format!(
-        "{} {} {} {} {} {} {} {}",
-        item.name,
-        item.category,
-        item.class_name,
-        item.return_type,
-        item.signature,
-        item.description,
-        capability_alias_text(item),
+fn item_field_texts(item: &JingyiItem) -> [String; 8] {
+    [
+        item.name.to_lowercase(),
+        item.class_name.to_lowercase(),
+        item.category.to_lowercase(),
+        item.return_type.to_lowercase(),
+        item.signature.to_lowercase(),
+        item.description.to_lowercase(),
+        capability_alias_text(item).to_lowercase(),
         item.params
             .iter()
             .map(|param| format!("{} {}", param.name, param.param_type))
             .collect::<Vec<_>>()
             .join(" ")
-    )
-    .to_lowercase()
+            .to_lowercase(),
+    ]
 }
 
 fn capability_alias_text(item: &JingyiItem) -> String {
     let name = item.name.to_lowercase();
     let class_name = item.class_name.to_lowercase();
-    let params = item
-        .params
-        .iter()
-        .map(|param| param.name.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let params = param_names(item).to_lowercase();
     let mut aliases: Vec<&str> = Vec::new();
 
     let has_url_or_address = params.contains("网址") || params.contains("地址");
@@ -426,25 +413,37 @@ fn capability_alias_text(item: &JingyiItem) -> String {
     dedupe(aliases.into_iter().map(str::to_string).collect()).join(" ")
 }
 
-fn item_field_texts(item: &JingyiItem) -> Vec<(&'static str, String)> {
-    vec![
-        ("name", item.name.to_lowercase()),
-        ("class", item.class_name.to_lowercase()),
-        ("category", item.category.to_lowercase()),
-        ("return", item.return_type.to_lowercase()),
-        ("signature", item.signature.to_lowercase()),
-        ("description", item.description.to_lowercase()),
-        ("capability", capability_alias_text(item).to_lowercase()),
-        (
-            "params",
-            item.params
-                .iter()
-                .map(|param| format!("{} {}", param.name, param.param_type))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase(),
-        ),
-    ]
+struct IndexedItem {
+    item: JingyiItem,
+    fields: [std::ops::Range<usize>; 8],
+    text: String,
+    param_names: String,
+    param_tokens: Vec<String>,
+    role_bonus: f64,
+}
+
+impl IndexedItem {
+    fn new(item: JingyiItem) -> Self {
+        let names = param_names(&item);
+        let fields = item_field_texts(&item);
+        // Tokens never contain spaces, so a miss here rules out all eight fields.
+        let text = fields.join(" ");
+        let mut start = 0;
+        let fields = fields.map(|field| {
+            let end = start + field.len();
+            let range = start..end;
+            start = end + 1;
+            range
+        });
+        Self {
+            text,
+            fields,
+            param_names: names.to_lowercase(),
+            param_tokens: tokenize(&names),
+            role_bonus: item_structural_role_bonus(&item),
+            item,
+        }
+    }
 }
 
 fn token_match_score(token: &str, field: &str, weight: f64) -> f64 {
@@ -477,57 +476,50 @@ fn item_key(item: &JingyiItem) -> String {
     )
 }
 
-fn score_item(item: &JingyiItem, query: &str, tokens: &[String]) -> f64 {
-    let q = query.trim().to_lowercase();
-    let fields = item_field_texts(item);
-    let full_text = item_text(item);
+fn score_item(index: &IndexedItem, q: &str, tokens: &[String]) -> f64 {
+    let item = &index.item;
+    let [name, class, category, returns, signature, description, capability, params] = index
+        .fields
+        .each_ref()
+        .map(|range| &index.text[range.clone()]);
     let mut score = 0.0;
 
-    if item.name.to_lowercase() == q {
+    if name == q {
         score += 160.0;
-    } else if item.name.to_lowercase().starts_with(&q) {
+    } else if name.starts_with(q) {
         score += 90.0;
-    } else if item.name.to_lowercase().contains(&q) {
+    } else if name.contains(q) {
         score += 55.0;
     }
-    if !item.class_name.is_empty() && item.class_name.to_lowercase() == q {
+    if !class.is_empty() && class == q {
         score += 110.0;
-    } else if !item.class_name.is_empty() && item.class_name.to_lowercase().contains(&q) {
+    } else if !class.is_empty() && class.contains(q) {
         score += 35.0;
     }
 
+    let mut matched_tokens = 0;
+    let mut matched_param_tokens = 0;
     for token in tokens {
-        for (field_name, field_text) in &fields {
-            let weight = match *field_name {
-                "name" => 18.0,
-                "class" => 12.0,
-                "signature" => 10.0,
-                "params" => 11.0,
-                "capability" => 14.0,
-                "description" => 5.5,
-                "return" => 4.5,
-                _ => 3.0,
-            };
-            score += token_match_score(token, field_text, weight);
+        if !index.text.contains(token) {
+            continue;
+        }
+        score += token_match_score(token, name, 18.0);
+        score += token_match_score(token, class, 12.0);
+        score += token_match_score(token, category, 3.0);
+        score += token_match_score(token, returns, 4.5);
+        score += token_match_score(token, signature, 10.0);
+        score += token_match_score(token, description, 5.5);
+        score += token_match_score(token, capability, 14.0);
+        score += token_match_score(token, params, 11.0);
+        matched_tokens += 1;
+        if index.param_names.contains(token) {
+            matched_param_tokens += 1;
         }
     }
-
-    let matched_tokens = tokens
-        .iter()
-        .filter(|token| full_text.contains(token.as_str()))
-        .count();
     if matched_tokens > 1 {
         score += (matched_tokens as f64).powf(1.35) * 12.0;
     }
 
-    let matched_param_tokens = tokens
-        .iter()
-        .filter(|token| {
-            item.params
-                .iter()
-                .any(|param| param.name.to_lowercase().contains(token.as_str()))
-        })
-        .count();
     if matched_param_tokens > 1 {
         score += (matched_param_tokens as f64).powf(1.45) * 24.0;
     }
@@ -538,7 +530,7 @@ fn score_item(item: &JingyiItem, query: &str, tokens: &[String]) -> f64 {
     if item.category == "全局变量" || item.category == "常量" {
         score -= 8.0;
     }
-    score += item_structural_role_bonus(item);
+    score += index.role_bonus;
     score
 }
 
@@ -607,21 +599,19 @@ fn route_capability_key(route: &JingyiRoute) -> String {
 }
 
 fn is_main_http_item(item: &JingyiItem) -> bool {
-    let text = item_text(item);
-    let params = item
-        .params
-        .iter()
-        .map(|param| param.name.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let has_url_or_address = params.contains("网址") || params.contains("地址");
-    let has_request_shape = params.contains("访问方式")
+    let params = param_names(item).to_lowercase();
+    if !params.contains("网址") && !params.contains("地址") {
+        return false;
+    }
+    params.contains("访问方式")
         || params.contains("提交信息")
         || params.contains("协议头")
         || params.contains("cookies")
-        || text.contains("xmlhttp")
-        || text.contains("发送请求");
-    has_url_or_address && has_request_shape
+        || {
+            item_field_texts(item)
+                .iter()
+                .any(|text| text.contains("xmlhttp") || text.contains("发送请求"))
+        }
 }
 
 fn is_helper_builder_item(item: &JingyiItem) -> bool {
@@ -635,12 +625,7 @@ fn is_helper_builder_item(item: &JingyiItem) -> bool {
 
 fn is_main_thread_item(item: &JingyiItem) -> bool {
     let name = item.name.to_lowercase();
-    let params = item
-        .params
-        .iter()
-        .map(|param| param.name.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let params = param_names(item).to_lowercase();
     let has_target_proc = params.contains("要启动的子程序")
         || params.contains("欲执行的子程序")
         || params.contains("子程序指针");
@@ -706,27 +691,17 @@ fn diversify_routes(scored_routes: Vec<(f64, JingyiRoute)>, limit: usize) -> Vec
     selected.into_iter().map(|(_, route)| route).collect()
 }
 
-fn build_routes(
-    items: &[JingyiItem],
-    query: &str,
-    tokens: &[String],
-    limit: usize,
-) -> Vec<JingyiRoute> {
-    // Score each item exactly once; sorting on cached scores avoids the
-    // O(N log N) repeated score_item calls a sort_by comparator would make.
+fn build_routes(items: &[(f64, &JingyiItem)], limit: usize) -> Vec<JingyiRoute> {
+    // Group in global score order; per-family candidates are already sorted.
     let mut by_family: HashMap<String, Vec<(f64, &JingyiItem)>> = HashMap::new();
-    for item in items {
+    for &(score, item) in items {
         if let Some(family) = family_for(item) {
-            by_family
-                .entry(family)
-                .or_default()
-                .push((score_item(item, query, tokens), item));
+            by_family.entry(family).or_default().push((score, item));
         }
     }
 
     let mut routes = Vec::new();
-    for (family, mut family_items) in by_family {
-        family_items.sort_by(|a, b| cmp_score(a.0, b.0));
+    for (family, family_items) in by_family {
         let score = family_items
             .iter()
             .take(5)
@@ -793,14 +768,11 @@ pub async fn search_jingyi_module_rust(
     let cache = knowledge()?;
     let (module, items) = (cache.module.clone(), &cache.items);
     let query_tokens = tokenize(&query);
-    let tokens = expand_query_terms(&query_tokens, &cache.param_tokens);
+    let tokens = expand_query_terms(&query_tokens, items);
+    let normalized = query.trim().to_lowercase();
     let mut scored = items
         .iter()
-        .cloned()
-        .map(|item| {
-            let score = score_item(&item, &query, &tokens);
-            (score, item)
-        })
+        .map(|index| (score_item(index, &normalized, &tokens), &index.item))
         .filter(|(score, _)| *score > 0.0)
         .collect::<Vec<_>>();
     scored.sort_by(|a, b| cmp_score(a.0, b.0).then_with(|| a.1.name.cmp(&b.1.name)));
@@ -809,7 +781,7 @@ pub async fn search_jingyi_module_rust(
     let mut matches = Vec::new();
     let mut lexical_hits = Vec::new();
     for (score, item) in scored {
-        if !seen.insert(item_key(&item)) {
+        if !seen.insert(item_key(item)) {
             continue;
         }
         if lexical_hits.len() < safe_limit {
@@ -818,14 +790,18 @@ pub async fn search_jingyi_module_rust(
                 item: item.clone(),
             });
         }
-        matches.push(item);
+        matches.push((score, item));
         if matches.len() >= safe_limit * 10 {
             break;
         }
     }
 
-    let routes = build_routes(&matches, &query, &tokens, 8);
-    let final_matches = matches.into_iter().take(safe_limit).collect::<Vec<_>>();
+    let routes = build_routes(&matches, 8);
+    let final_matches = matches
+        .into_iter()
+        .take(safe_limit)
+        .map(|(_, item)| item.clone())
+        .collect::<Vec<_>>();
 
     Ok(JingyiSearchResult {
         module,
@@ -892,6 +868,28 @@ mod tests {
         needles
             .iter()
             .all(|needle| items.iter().any(|item| item.contains(needle)))
+    }
+
+    #[test]
+    fn indexed_scoring_preserves_field_weights_and_parameter_boundaries() {
+        let entry = IndexedItem::new(JingyiItem {
+            name: "工具_FOO".into(),
+            category: "子程序".into(),
+            class_name: String::new(),
+            return_type: "无返回值".into(),
+            signature: "无返回值 工具_FOO（FOO: 文本型，网址: 文本型）".into(),
+            description: String::new(),
+            params: ["FOO", "网址"]
+                .into_iter()
+                .map(|name| JingyiParam {
+                    name: name.into(),
+                    param_type: "文本型".into(),
+                })
+                .collect(),
+        });
+        assert_eq!(entry.param_tokens, ["foo", "网址"]);
+        let score = score_item(&entry, "foo 网址", &entry.param_tokens);
+        assert_eq!((score * 100.0).round(), 21976.0);
     }
 
     #[test]
