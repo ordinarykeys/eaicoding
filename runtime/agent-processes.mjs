@@ -145,7 +145,8 @@ function ensureWindowsLauncher() {
       helper.stderr.setEncoding('utf8').on('data',text=>{if(stderr.length<4096)stderr+=text.slice(0,4096-stderr.length);});
       helper.once('error',error=>finish(error));
       helper.once('close',code=>finish(code===0?null:fail('Windows 启动器构建失败'+(stderr?': '+stderr.trim():''),'PROCESS_START_FAILED')));
-      timer=setTimeout(()=>{helper.kill('SIGKILL'); finish(fail('Windows 启动器构建超时','PROCESS_START_FAILED'));},30_000);
+      // A cold Add-Type compile can exceed 30s on loaded Windows hosted runners.
+      timer=setTimeout(()=>{helper.kill('SIGKILL'); finish(fail('Windows 启动器构建超时','PROCESS_START_FAILED'));},90_000);
     }).catch(error=>{windowsLauncherPromise=undefined; throw error;});
   }
   return windowsLauncherPromise;
