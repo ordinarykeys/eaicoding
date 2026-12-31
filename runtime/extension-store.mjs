@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { lstat, realpath, readdir, readFile, writeFile, mkdir, mkdtemp, rename, rm, copyFile, chmod } from 'node:fs/promises';
+import { lstat, readdir, readFile, writeFile, mkdir, mkdtemp, rename, rm, copyFile, chmod } from 'node:fs/promises';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { validateRuntimeSettings } from './extension-settings.mjs';
@@ -35,7 +35,10 @@ async function safePath(file, allowMissing = false) {
   if (parent !== target) await safePath(parent, allowMissing);
   try {
     const info = await lstat(target);
-    if (info.isSymbolicLink() || !same(await realpath(target), target)) throw new Error('不允许符号链接或 junction：' + target);
+    // lstat marks both symlinks and Windows directory junctions. realpath string
+    // equality is not a safe link test on Windows because valid 8.3 aliases such
+    // as RUNNER~1 resolve to a different, long spelling without being reparse points.
+    if (info.isSymbolicLink()) throw new Error('不允许符号链接或 junction：' + target);
     return info;
   } catch (error) { if (allowMissing && absent(error)) return null; throw error; }
 }
