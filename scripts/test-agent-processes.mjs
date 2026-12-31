@@ -49,13 +49,15 @@ try {
   if (process.platform === 'win32') await test('cold starts handle cancellation, timeout and early stdin independently', () => fixture({}, async jobs => {
     const code = 'process.stdout.write("ran");';
     const starting = start(jobs, 'cold-cancel', code);
-    const expiring = start(jobs, 'cold-timeout', code, { timeoutMs: 1 });
+    const expiring = start(jobs, 'cold-timeout', 'process.stdin.resume();', { timeoutMs: 1 });
     const other = start(jobs, 'cold-input', code);
     const cancelling = jobs.cancel('cold-cancel', jobs.list('cold-cancel').jobs[0].jobId);
     await assert.rejects(jobs.write('cold-input', { jobId: jobs.list('cold-input').jobs[0].jobId, input: 'early' }), { code: 'PROCESS_STDIN_NOT_READY' });
-    const [started, cancelled, timed, running] = await Promise.all([starting, cancelling, expiring, other]);
+    const [started, cancelled, timedStart, running] = await Promise.all([starting, cancelling, expiring, other]);
+    const timed = await jobs.wait('cold-timeout', timedStart.jobId);
     assert.deepEqual(started, cancelled); assert.equal(cancelled.status, 'cancelled'); assert.equal(timed.status, 'timed_out');
-    for (const job of [cancelled, timed]) { assert.equal(job.pid, null); assert.equal(job.outputChars, 0); }
+    assert.equal(cancelled.pid, null); assert.equal(cancelled.outputChars, 0);
+    assert(timed.pid > 0); assert.equal(timed.outputChars, 0);
     assert.equal((await collect(jobs, 'cold-input', running.jobId)).stdout, 'ran');
   }));
 

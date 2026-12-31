@@ -11,6 +11,7 @@ const DEFAULT_LIMITS = Object.freeze({
   maxCommandBytes: 65_536, defaultTimeoutMs: 120_000, maxTimeoutMs: 600_000,
   maxWaitMs: 30_000, maxPendingReads: 16,
 });
+const STARTUP_TIMEOUT_MS = 90_000;
 
 // This module manages lifetimes only. The caller must check executable allowlists,
 // cwd grants and approvals before start/write; a cwd is not a process sandbox.
@@ -293,7 +294,7 @@ export class ProcessJobs {
       job.error ||= error.message;
       job.ready.reject(error);
     }
-    clearTimeout(job.timer); job.startSignal?.removeEventListener('abort', job.onAbort);
+    clearTimeout(job.startupTimer); clearTimeout(job.timer); job.startSignal?.removeEventListener('abort', job.onAbort);
     if (job.child) {
       try { await this.#cleanupTree(job); } catch (error) { job.error ||= error.message; }
     }
@@ -324,7 +325,8 @@ export class ProcessJobs {
     scope.jobs.set(job.jobId, job); this.#active++; this.#count++;
     job.onAbort = () => { void this.#stop(job, 'cancelled').catch(() => {}); };
     signal?.addEventListener('abort', job.onAbort, { once: true });
-    job.timer = setTimeout(() => { void this.#stop(job, 'timeout').catch(() => {}); }, timeout);
+    // Bound launcher compilation / target spawn independently from command runtime.
+    job.startupTimer = setTimeout(() => { void this.#stop(job, 'timeout').catch(() => {}); }, STARTUP_TIMEOUT_MS);
     try {
       let launcherPath;
       if (job.launcherManaged) {
@@ -389,6 +391,11 @@ export class ProcessJobs {
       child[stream].on('error', error => { job.error ||= error.message; });
     }
     try { await job.ready.promise; } catch (error) { await job.done.promise; throw error; }
+    // Timeout budgets describe target-process execution. PowerShell Add-Type and
+    // CreateProcess/job assignment are startup overhead and can be slow on a cold,
+    // loaded Windows runner. Launcher compilation has its own bounded timeout.
+    clearTimeout(job.startupTimer);
+    if (!job.finished && !job.stopReason) job.timer = setTimeout(() => { void this.#stop(job, 'timeout').catch(() => {}); }, timeout);
     if (job.stopReason) await job.done.promise;
     if (signal?.aborted) { await this.#stop(job, 'cancelled'); signal.throwIfAborted(); }
     if (scope.closing || this.#closed) { await this.#stop(job, 'cancelled'); throw fail('后台任务作用域已关闭', 'PROCESS_SCOPE_CLOSED'); }
