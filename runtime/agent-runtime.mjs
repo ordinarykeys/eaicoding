@@ -4,7 +4,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { discoverSkills } from './extension-store.mjs';
-import { ProcessJobs } from './agent-processes.mjs';
+import { ProcessJobs, WINDOWS_POWERSHELL } from './agent-processes.mjs';
 import { WorkspaceSearch } from './workspace-search.mjs';
 import { validateRuntimeSettings } from './extension-settings.mjs';
 export { validateRuntimeSettings } from './extension-settings.mjs';
@@ -177,7 +177,7 @@ export class AgentRuntime {
     if (process.platform === 'win32' && /[.]cmd$/i.test(executable)) {
       const payload = Buffer.from(JSON.stringify({ exe: executable, args })).toString('base64');
       const script = `$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json; & $p.exe @($p.args); exit $LASTEXITCODE`;
-      exe = 'powershell.exe'; args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+      exe = WINDOWS_POWERSHELL; args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
     }
     const options = { cwd, signal: input.signal, timeoutMs: Math.min(600_000, Math.max(1000, input.timeoutMs || 120_000)) };
     if (this.scope(input) !== scope || scope.revision !== revision || executionRevision !== this.executionRevision) throw new Error('命令权限或配置已改变，请重新执行');

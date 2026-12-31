@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { unlinkSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -28,6 +30,138 @@ function scopeKey(scopeId) {
   return scopeId;
 }
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
+
+export const WINDOWS_POWERSHELL = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+
+// The target must join the kill-on-close job before executing any user code.
+const WINDOWS_PROCESS_LAUNCHER_SOURCE = String.raw`
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class EaiProcessLauncher {
+    [StructLayout(LayoutKind.Sequential)] public struct BasicLimit {
+        public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit;
+        public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct IoCounters {
+        public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+        public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct ExtendedLimit {
+        public BasicLimit BasicLimitInformation; public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct StartupInfo {
+        public uint cb; public string reserved; public string desktop; public string title;
+        public uint x; public uint y; public uint xSize; public uint ySize; public uint xChars; public uint yChars;
+        public uint fill; public uint flags; public ushort showWindow; public ushort reserved2; public IntPtr reservedPtr;
+        public IntPtr stdin; public IntPtr stdout; public IntPtr stderr;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct ProcessInfo { public IntPtr process; public IntPtr thread; public uint processId; public uint threadId; }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimit info, uint length);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessW(string app, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string cwd, ref StartupInfo startup, out ProcessInfo info);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr GetStdHandle(int kind);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    const uint CREATE_SUSPENDED=0x00000004, CREATE_NO_WINDOW=0x08000000, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=0x2000;
+    const uint INFINITE=0xffffffff, WAIT_OBJECT_0=0, STARTF_USESTDHANDLES=0x100, HANDLE_FLAG_INHERIT=1;
+    static void Close(IntPtr handle) { if(handle!=IntPtr.Zero && handle!=new IntPtr(-1)) CloseHandle(handle); }
+    static string ResolveExecutable(string name) {
+        if (Path.GetFileName(name) != name) return Path.GetFullPath(name);
+        var files = Path.HasExtension(name) ? new[]{name} : new[]{name+".com", name+".exe"};
+        foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')) {
+            string dir = entry.Trim('"');
+            if (!Path.IsPathRooted(dir)) continue;
+            foreach (string file in files) {
+                string candidate = Path.Combine(dir, file);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        throw new Win32Exception(2, "Executable not found");
+    }
+    public static int Run(string executable) {
+        var startup=new StartupInfo(); startup.cb=(uint)Marshal.SizeOf(typeof(StartupInfo)); startup.flags=STARTF_USESTDHANDLES;
+        startup.stdin=GetStdHandle(-10); startup.stdout=GetStdHandle(-11); startup.stderr=GetStdHandle(-12);
+        foreach(IntPtr handle in new[]{startup.stdin,startup.stdout,startup.stderr}) if(handle!=IntPtr.Zero && handle!=new IntPtr(-1)) SetHandleInformation(handle,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT);
+        var info=new ProcessInfo(); IntPtr job=IntPtr.Zero;
+        try {
+            job=CreateJobObjectW(IntPtr.Zero,null); if(job==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(),"CreateJobObject");
+            var limits=new ExtendedLimit(); limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if(!SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(ExtendedLimit)))) throw new Win32Exception(Marshal.GetLastWin32Error(),"SetInformationJobObject");
+            if(!CreateProcessW(executable,new StringBuilder(Environment.CommandLine),IntPtr.Zero,IntPtr.Zero,true,CREATE_SUSPENDED|CREATE_NO_WINDOW,IntPtr.Zero,null,ref startup,out info)) throw new Win32Exception(Marshal.GetLastWin32Error(),"CreateProcess");
+            if(!AssignProcessToJobObject(job,info.process)) throw new Win32Exception(Marshal.GetLastWin32Error(),"AssignProcessToJobObject");
+            byte[] marker=Encoding.ASCII.GetBytes("\u001eEAIPID:"+info.processId+"\u001f\n"); var stream=Console.OpenStandardOutput(); stream.Write(marker,0,marker.Length); stream.Flush();
+            if(ResumeThread(info.thread)==0xffffffff) throw new Win32Exception(Marshal.GetLastWin32Error(),"ResumeThread");
+            if(WaitForSingleObject(info.process,INFINITE)!=WAIT_OBJECT_0) throw new Win32Exception(Marshal.GetLastWin32Error(),"WaitForSingleObject");
+            uint code; if(!GetExitCodeProcess(info.process,out code)) throw new Win32Exception(Marshal.GetLastWin32Error(),"GetExitCodeProcess");
+            return unchecked((int)code);
+        } catch {
+            if(job!=IntPtr.Zero) TerminateJobObject(job,127);
+            if(info.process!=IntPtr.Zero) { TerminateProcess(info.process,127); WaitForSingleObject(info.process,5000); }
+            throw;
+        } finally { Close(info.thread); Close(info.process); Close(job); }
+    }
+    public static int Main() {
+        try {
+            string target = Environment.GetEnvironmentVariable("EAICODING_PROCESS_TARGET");
+            Environment.SetEnvironmentVariable("EAICODING_PROCESS_TARGET", null);
+            if (String.IsNullOrEmpty(target)) throw new ArgumentException("Missing executable");
+            return Run(ResolveExecutable(target));
+        } catch(Exception error) {
+            var native=error.GetBaseException() as Win32Exception;
+            int code=native==null?0:native.NativeErrorCode;
+            byte[] marker=Encoding.ASCII.GetBytes("\u001eEAIERR:"+code+"\u001f\n"); var stream=Console.OpenStandardOutput(); stream.Write(marker,0,marker.Length); stream.Flush();
+            Console.Error.WriteLine(error.GetBaseException().Message); return 127;
+        }
+    }
+}`;
+let windowsLauncherPath;
+let windowsLauncherPromise;
+function windowsCompileScript(outputPath) {
+  const source=Buffer.from(WINDOWS_PROCESS_LAUNCHER_SOURCE,'utf8').toString('base64');
+  const output=Buffer.from(outputPath,'utf8').toString('base64');
+  return "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $source=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"+source+"')); $output=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"+output+"')); [void](Add-Type -TypeDefinition $source -OutputAssembly $output -OutputType ConsoleApplication)";
+}
+function ensureWindowsLauncher() {
+  if (windowsLauncherPath) return windowsLauncherPath;
+  if (!windowsLauncherPromise) {
+    const executable=path.join(os.tmpdir(),'eaicoding-process-launcher-'+randomUUID()+'.exe');
+    const script=windowsCompileScript(executable);
+    windowsLauncherPromise=new Promise((resolve,reject)=>{
+      let helper,timer,stderr='',settled=false;
+      const finish=error=>{if(settled)return; settled=true; clearTimeout(timer); if(error){try{unlinkSync(executable);}catch{} reject(error);} else {windowsLauncherPath=executable; process.once('exit',()=>{try{unlinkSync(executable);}catch{}}); resolve(executable);}};
+      try { helper=spawn(WINDOWS_POWERSHELL,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{env:safeEnvironment(),windowsHide:true,stdio:['ignore','ignore','pipe']}); }
+      catch(error) { finish(error); return; }
+      helper.stderr.setEncoding('utf8').on('data',text=>{if(stderr.length<4096)stderr+=text.slice(0,4096-stderr.length);});
+      helper.once('error',error=>finish(error));
+      helper.once('close',code=>finish(code===0?null:fail('Windows 启动器构建失败'+(stderr?': '+stderr.trim():''),'PROCESS_START_FAILED')));
+      timer=setTimeout(()=>{helper.kill('SIGKILL'); finish(fail('Windows 启动器构建超时','PROCESS_START_FAILED'));},30_000);
+    }).catch(error=>{windowsLauncherPromise=undefined; throw error;});
+  }
+  return windowsLauncherPromise;
+}
+function spawnProcess(executable, args, options, launcherPath) {
+  if (process.platform !== 'win32') return spawn(executable, args, options);
+  // Let libuv quote the target command exactly once. The launcher inherits cwd
+  // and forwards the raw command line, without adding its own path or arguments.
+  options.env.EAICODING_PROCESS_TARGET = executable;
+  try {
+    return spawn(launcherPath, args, { ...options, argv0: executable });
+  } catch (error) {
+    if (error.code === 'ENAMETOOLONG' || error.code === 'E2BIG') throw fail('Windows 命令行超过 32767 个字符的限制（含结束符）', 'E2BIG');
+    throw error;
+  }
+}
 const lowSurrogate = value => value >= 0xdc00 && value <= 0xdfff;
 const highSurrogate = value => value >= 0xd800 && value <= 0xdbff;
 function boundary(text, offset, forward = false) {
@@ -81,42 +215,11 @@ class OutputRing {
   }
 }
 
-async function runCleanup(executable, args) {
-  return await new Promise(resolve => {
-    let helper, timer, settled = false;
-    const finish = code => { if (settled) return; settled = true; clearTimeout(timer); resolve(code); };
-    try { helper = spawn(executable, args, { windowsHide: true, env: safeEnvironment(), stdio: 'ignore' }); } catch { finish(-1); return; }
-    helper.once('error', () => finish(-1)); helper.once('close', code => finish(code));
-    timer = setTimeout(() => { helper.kill('SIGKILL'); }, 10_000);
-  });
-}
-
 async function killTree(child) {
   if (!child?.pid) return;
-  if (process.platform !== 'win32') {
-    try { process.kill(-child.pid, 'SIGKILL'); } catch (error) {
-      if (error.code !== 'ESRCH') { if (!child.kill('SIGKILL')) throw fail('无法清理后台进程组', 'PROCESS_CLEANUP_FAILED'); }
-    }
-    return;
+  try { process.kill(-child.pid, 'SIGKILL'); } catch (error) {
+    if (error.code !== 'ESRCH' && !child.kill('SIGKILL')) throw fail('无法清理后台进程组', 'PROCESS_CLEANUP_FAILED');
   }
-  const system32 = path.join(process.env.SystemRoot || process.env.SYSTEMROOT || ('C:' + path.sep + 'Windows'), 'System32');
-  if (child.exitCode === null && child.signalCode === null) {
-    if (await runCleanup(path.join(system32, 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F']) === 0) return;
-  }
-  // taskkill cannot resolve an exited root even when descendants still own its
-  // inherited pipes. Snapshot parent IDs and clean those descendants explicitly.
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    '$all = @(Get-CimInstance Win32_Process)',
-    '$queue = New-Object System.Collections.Generic.Queue[uint32]',
-    '$queue.Enqueue(' + child.pid + ')',
-    '$seen = @{}; $targets = @(); $seen[' + child.pid + '] = $true',
-    'while ($queue.Count) { $parentId = $queue.Dequeue(); foreach ($entry in $all) { if ($entry.ParentProcessId -eq $parentId -and !$seen.ContainsKey([uint32]$entry.ProcessId)) { $childId = [uint32]$entry.ProcessId; $seen[$childId] = $true; $targets += $childId; $queue.Enqueue($childId) } } }',
-    'for ($index = $targets.Count - 1; $index -ge 0; $index--) { $targetId = $targets[$index]; Stop-Process -Id $targetId -Force -ErrorAction SilentlyContinue; Wait-Process -Id $targetId -Timeout 5 -ErrorAction SilentlyContinue; if (Get-Process -Id $targetId -ErrorAction SilentlyContinue) { throw "后台后代进程未退出" } }',
-  ].join('; ');
-  const result = await runCleanup(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
-  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  if (result !== 0) throw fail('无法确认后台进程树清理完成', 'PROCESS_CLEANUP_FAILED');
 }
 
 /**
@@ -142,7 +245,7 @@ export class ProcessJobs {
     return job;
   }
   #snapshot(job) {
-    return { jobId: job.jobId, status: job.status, pid: job.child?.pid ?? null, executable: job.executable, cwd: job.cwd,
+    return { jobId: job.jobId, status: job.status, pid: job.launcherManaged ? job.targetPid : (job.child?.pid ?? null), executable: job.executable, cwd: job.cwd,
       startedAt: job.startedAt, finishedAt: job.finishedAt, success: job.finished ? job.status === 'completed' : null,
       exitCode: job.exitCode, signal: job.exitSignal, timedOut: job.stopReason === 'timeout',
       cancelled: job.stopReason === 'cancelled', stdinClosed: job.stdinClosed || !!job.child?.stdin.destroyed,
@@ -160,20 +263,39 @@ export class ProcessJobs {
       void this.#stop(job, 'output_limit').catch(() => {});
     }
   }
+  #cleanupTree(job) {
+    if (job.killPromise) return job.killPromise;
+    const child = job.child;
+    job.killPromise = (async () => {
+      if (!job.launcherManaged) return killTree(child);
+      // Do not interrupt the launcher between CreateProcess and job assignment.
+      if (job.targetPid === null && child.exitCode === null && child.signalCode === null) await job.ready.promise.catch(() => {});
+      if (child.pid && child.exitCode === null && child.signalCode === null && !child.kill('SIGKILL')) {
+        try { process.kill(child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw fail('无法关闭 Windows 后台进程启动器', 'PROCESS_CLEANUP_FAILED'); }
+      }
+    })();
+    job.killPromise.catch(error => { job.error ||= error.message; this.#notify(job); });
+    return job.killPromise;
+  }
   #stop(job, reason) {
     if (job.finished) return job.killPromise || job.done.promise;
     job.stopReason ||= reason;
-    if (!job.killPromise) {
-      job.killPromise = killTree(job.child);
-      job.killPromise.catch(error => { job.error ||= error.message; this.#notify(job); });
-    }
+    if (!job.child) return this.#finish(job, null, null);
     this.#notify(job);
-    return Promise.all([job.killPromise, job.done.promise]).then(() => {});
+    return Promise.all([this.#cleanupTree(job), job.done.promise]).then(() => {});
   }
   async #finish(job, exitCode, exitSignal) {
     if (job.finishing) return; job.finishing = true;
+    if (job.child && job.launcherManaged && !job.launchResolved) {
+      job.launchResolved = true;
+      const error = fail('Windows 启动器未返回目标进程 PID', 'PROCESS_START_FAILED');
+      job.error ||= error.message;
+      job.ready.reject(error);
+    }
     clearTimeout(job.timer); job.startSignal?.removeEventListener('abort', job.onAbort);
-    try { await job.killPromise; } catch (error) { job.error ||= error.message; }
+    if (job.child) {
+      try { await this.#cleanupTree(job); } catch (error) { job.error ||= error.message; }
+    }
     job.child?.stdin.destroy(); job.stdinClosed = true;
     job.exitCode = exitCode; job.exitSignal = exitSignal; job.finished = true; job.finishedAt = new Date().toISOString();
     job.status = job.stopReason === 'timeout' ? 'timed_out' : job.stopReason === 'cancelled' ? 'cancelled' : job.error || exitCode !== 0 ? 'failed' : 'completed';
@@ -197,40 +319,76 @@ export class ProcessJobs {
       startedAt: new Date().toISOString(), finishedAt: null, exitCode: null, exitSignal: null,
       output: new OutputRing(this.#limits.maxOutputChars), outputChars: 0, outputLimitExceeded: false,
       inputBytes: 0, stdinClosed: false, readers: new Set(), waiters: new Set(), ready: deferred(), done: deferred(),
-      startSignal: signal, finished: false, finishing: false, writing: false };
+      startSignal: signal, finished: false, finishing: false, writing: false, launcherManaged: process.platform === 'win32', launchBuffer: Buffer.alloc(0), targetPid: null, launchResolved: false };
     scope.jobs.set(job.jobId, job); this.#active++; this.#count++;
+    job.onAbort = () => { void this.#stop(job, 'cancelled').catch(() => {}); };
+    signal?.addEventListener('abort', job.onAbort, { once: true });
+    job.timer = setTimeout(() => { void this.#stop(job, 'timeout').catch(() => {}); }, timeout);
     try {
-      job.child = spawn(executable, args, { cwd: job.cwd, env: safeEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+      let launcherPath;
+      if (job.launcherManaged) {
+        const launcher = ensureWindowsLauncher();
+        if (typeof launcher === 'string') launcherPath = launcher;
+        else {
+          // Cancelling one cold start must not cancel the shared build or spawn later.
+          launcherPath = await Promise.race([launcher, job.done.promise]);
+          signal?.throwIfAborted();
+          if (scope.closing || this.#closed) throw fail('后台任务作用域已关闭', 'PROCESS_SCOPE_CLOSED');
+          if (job.finished) return this.#snapshot(job);
+        }
+      }
+      job.child = spawnProcess(executable, args, { cwd: job.cwd, env: safeEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] }, launcherPath);
     } catch (error) {
-      job.error = error.message; await this.#finish(job, null, null); throw error;
+      if (!job.finished) { job.error = error.message; await this.#finish(job, null, null); }
+      throw error;
     }
     const child = job.child;
-    child.once('spawn', () => { job.spawned = true; job.ready.resolve(); });
+    child.once('spawn', () => { job.spawned = true; if (!job.launcherManaged) job.ready.resolve(); });
     child.on('error', error => { job.error = error.message; if (!job.spawned) job.ready.reject(error); });
     child.once('exit', () => {
       clearTimeout(job.timer);
-      // Descendants may use inherited or ignored stdio. Cleanup at root exit,
-      // while its parent identity is fresh, instead of retaining orphaned daemons.
-      if (!job.killPromise) {
-        job.killPromise = killTree(child);
-        job.killPromise.catch(error => { job.error ||= error.message; this.#notify(job); });
-      }
+      // On POSIX descendants can keep the pipes open and prevent close forever.
+      if (!job.launcherManaged) this.#cleanupTree(job);
     });
     child.once('close', (code, exitSignal) => { void this.#finish(job, code, exitSignal); });
     child.stdin.on('error', error => { job.stdinError = error; this.#notify(job); });
     child.stdin.once('close', () => { job.stdinClosed = true; this.#notify(job); });
     for (const stream of ['stdout', 'stderr']) {
       const decoder = new StringDecoder('utf8'); let ended = false;
-      child[stream].on('data', chunk => this.#append(job, stream, decoder.write(chunk)));
-      const end = () => { if (!ended) { ended = true; this.#append(job, stream, decoder.end()); } };
+      const append = chunk => {
+        if (stream === 'stdout' && job.launcherManaged && !job.launchResolved) {
+          job.launchBuffer = Buffer.concat([job.launchBuffer, chunk]);
+          const newline = job.launchBuffer.indexOf(10);
+          if (newline < 0 && job.launchBuffer.length < 128) return;
+          const end = newline < 0 ? job.launchBuffer.length : newline;
+          const firstLine = job.launchBuffer.subarray(0, end).toString('ascii').replace(/\r$/, '');
+          const match = firstLine.match(/^\x1eEAIPID:(\d+)\x1f$/);
+          const failure = firstLine.match(/^\x1eEAIERR:(\d+)\x1f$/);
+          const remainder = newline < 0 ? Buffer.alloc(0) : job.launchBuffer.subarray(newline + 1);
+          const buffered = job.launchBuffer; job.launchBuffer = Buffer.alloc(0); job.launchResolved = true;
+          if (match) { job.targetPid = Number(match[1]); job.ready.resolve(); if (remainder.length) this.#append(job, 'stdout', decoder.write(remainder)); }
+          else if (failure) {
+            const nativeCode = Number(failure[1]);
+            const code = nativeCode === 2 || nativeCode === 3 ? 'ENOENT' : nativeCode === 5 ? 'EACCES' : nativeCode === 193 ? 'EINVAL' : 'PROCESS_START_FAILED';
+            const error = fail('Windows 启动器无法启动目标进程 (' + code + ')', code);
+            job.error ||= error.message; job.ready.reject(error);
+            if (remainder.length) this.#append(job, 'stdout', decoder.write(remainder));
+          } else {
+            const error = fail('Windows 启动器的启动响应无效', 'PROCESS_START_FAILED');
+            job.error ||= error.message; job.ready.reject(error);
+            if (buffered.length) this.#append(job, 'stdout', decoder.write(buffered));
+          }
+          return;
+        }
+        this.#append(job, stream, decoder.write(chunk));
+      };
+      job.child[stream].on('data', append);
+      const end = () => { if (!ended) { ended = true; if (stream === 'stdout' && job.launcherManaged && !job.launchResolved && job.launchBuffer.length) { this.#append(job, 'stdout', decoder.write(job.launchBuffer)); job.launchBuffer = Buffer.alloc(0); } this.#append(job, stream, decoder.end()); } };
       child[stream].once('end', end); child[stream].once('close', end);
       child[stream].on('error', error => { job.error ||= error.message; });
     }
-    job.onAbort = () => { void this.#stop(job, 'cancelled').catch(() => {}); };
-    signal?.addEventListener('abort', job.onAbort, { once: true });
-    job.timer = setTimeout(() => { void this.#stop(job, 'timeout').catch(() => {}); }, timeout);
-    if (signal?.aborted) job.onAbort();
     try { await job.ready.promise; } catch (error) { await job.done.promise; throw error; }
+    if (job.stopReason) await job.done.promise;
     if (signal?.aborted) { await this.#stop(job, 'cancelled'); signal.throwIfAborted(); }
     if (scope.closing || this.#closed) { await this.#stop(job, 'cancelled'); throw fail('后台任务作用域已关闭', 'PROCESS_SCOPE_CLOSED'); }
     signal?.removeEventListener('abort', job.onAbort); job.startSignal = undefined;
@@ -291,6 +449,7 @@ export class ProcessJobs {
     if (typeof input !== 'string' || typeof closeStdin !== 'boolean') throw fail('标准输入必须是字符串，closeStdin 必须是布尔值');
     const bytes = Buffer.byteLength(input);
     if (bytes > this.#limits.maxWriteBytes || job.inputBytes + bytes > this.#limits.maxInputBytes) throw fail('标准输入超过预算', 'PROCESS_JOB_LIMIT');
+    if (!job.finished && !job.stopReason && job.launcherManaged && job.targetPid === null) throw fail('后台任务尚未启动完成', 'PROCESS_STDIN_NOT_READY');
     if (this.#scopes.get(scopeId).closing || job.finished || job.stopReason || job.stdinClosed || job.child.stdin.destroyed || job.child.stdin.writableEnded || job.stdinError) throw fail('后台任务标准输入已关闭', 'PROCESS_STDIN_CLOSED');
     if (job.writing) throw fail('该后台任务已有标准输入写入正在进行', 'PROCESS_STDIN_BUSY');
     job.writing = true; job.inputBytes += bytes; if (closeStdin) job.stdinClosed = true;

@@ -36,10 +36,37 @@ async function until(jobs, scope, jobId, predicate, { cursor = 0, maxChars = 409
   }
   assert.fail('expected output was not observed');
 }
+async function assertStartupReaped(waiting) {
+  const result = await waiting;
+  assert.equal(result.status, 'cancelled');
+  assert(result.pid > 0); await dead(result.pid);
+}
 let passed = 0;
 async function test(name, run) { await run(); passed++; console.log('PASS ' + name); }
 
 try {
+  // Must run first: the Windows launcher is compiled once and shared by all starts.
+  if (process.platform === 'win32') await test('cold starts handle cancellation, timeout and early stdin independently', () => fixture({}, async jobs => {
+    const code = 'process.stdout.write("ran");';
+    const starting = start(jobs, 'cold-cancel', code);
+    const expiring = start(jobs, 'cold-timeout', code, { timeoutMs: 1 });
+    const other = start(jobs, 'cold-input', code);
+    const cancelling = jobs.cancel('cold-cancel', jobs.list('cold-cancel').jobs[0].jobId);
+    await assert.rejects(jobs.write('cold-input', { jobId: jobs.list('cold-input').jobs[0].jobId, input: 'early' }), { code: 'PROCESS_STDIN_NOT_READY' });
+    const [started, cancelled, timed, running] = await Promise.all([starting, cancelling, expiring, other]);
+    assert.deepEqual(started, cancelled); assert.equal(cancelled.status, 'cancelled'); assert.equal(timed.status, 'timed_out');
+    for (const job of [cancelled, timed]) { assert.equal(job.pid, null); assert.equal(job.outputChars, 0); }
+    assert.equal((await collect(jobs, 'cold-input', running.jobId)).stdout, 'ran');
+  }));
+
+  if (process.platform === 'win32') await test('Windows preserves long argument lists, quoting and backslashes', () => fixture({}, async jobs => {
+    const args = [...Array(1000).fill('a'.repeat(30)), '', 'two words', 'a\tb', 'a"b', 'a\\"b', 'trailing space\\', 'plain\\', '你好🙂'];
+    const job = await jobs.start('argv', process.execPath, ['-e', 'console.log(JSON.stringify(process.argv.slice(1)))', ...args]);
+    const result = await collect(jobs, 'argv', job.jobId);
+    assert.equal(result.success, true); assert.deepEqual(JSON.parse(result.stdout), args);
+    await assert.rejects(jobs.start('too-long', process.execPath, ['-e', '0', 'a'.repeat(32768)]), { code: 'E2BIG' });
+  }));
+
   await test('start returns a live pid; incremental stdout/stderr and successful final metadata', () => fixture({}, async jobs => {
     const job = await start(jobs, 'basic', 'process.stdout.write("early\\n"); setTimeout(() => { process.stdout.write("late\\n"); process.stderr.write("diagnostic\\n"); }, 150);');
     assert.equal(job.status, 'running'); assert.equal(job.success, null); assert(job.pid > 0); assert.equal(alive(job.pid), true);
@@ -103,8 +130,9 @@ try {
     const pre = new AbortController(); pre.abort();
     await assert.rejects(start(jobs, 'pre-aborted', idle, { signal: pre.signal }), { name: 'AbortError' }); assert.equal(jobs.list('pre-aborted').totalCount, 0);
     const controller = new AbortController(); const pending = start(jobs, 'startup', idle, { signal: controller.signal });
-    const pid = jobs.list('startup').jobs[0].pid; controller.abort();
-    await assert.rejects(pending, { name: 'AbortError' }); await dead(pid); assert.equal(jobs.list('startup').jobs[0].status, 'cancelled');
+    const stopped = jobs.wait('startup', jobs.list('startup').jobs[0].jobId);
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' }); await assertStartupReaped(stopped);
     const after = new AbortController(); const persistent = await start(jobs, 'persistent', idle, { signal: after.signal });
     after.abort(); await delay(30); assert.equal(jobs.list('persistent').jobs[0].status, 'running'); assert.equal(alive(persistent.pid), true);
   }));
@@ -199,21 +227,35 @@ try {
     const output = await until(jobs, 'exited-root', root.jobId, text => /^\d+\r?\n$/.test(text));
     const descendant = Number(output.stdout.trim());
     try {
-      await dead(root.pid);
-      await jobs.closeScope('exited-root'); await dead(descendant);
+      const result = await collect(jobs, 'exited-root', root.jobId);
+      assert.equal(result.success, true); await dead(root.pid); await dead(descendant);
+    } finally { if (alive(descendant)) process.kill(descendant, 'SIGKILL'); }
+  }));
+
+  if (process.platform === 'win32') await test('Windows launcher reaps detached descendants with ignored stdio', () => fixture({}, async jobs => {
+    const code = 'const child = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {detached:true,stdio:"ignore"}); console.log(child.pid); child.unref();';
+    const root = await start(jobs, 'ignored-stdio', code);
+    const output = await until(jobs, 'ignored-stdio', root.jobId, text => /^\d+\r?\n$/.test(text));
+    const descendant = Number(output.stdout.trim());
+    try {
+      const result = await jobs.wait('ignored-stdio', root.jobId);
+      assert.equal(result.success, true);
+      await jobs.closeScope('ignored-stdio'); await dead(descendant);
     } finally { if (alive(descendant)) process.kill(descendant, 'SIGKILL'); }
   }));
 
   await test('closeScope/start and close/start races cannot leak children; close is reusable', () => fixture({}, async jobs => {
-    const starting = start(jobs, 'racing', idle); const root = jobs.list('racing').jobs[0];
+    const starting = start(jobs, 'racing', idle);
+    const stopped = jobs.wait('racing', jobs.list('racing').jobs[0].jobId);
     const rejected = assert.rejects(starting, { code: 'PROCESS_SCOPE_CLOSED' });
     const closingScope = jobs.closeScope('racing');
     await assert.rejects(start(jobs, 'racing', idle), { code: 'PROCESS_SCOPE_CLOSED' });
-    await Promise.all([rejected, closingScope]); await dead(root.pid); assert.equal(jobs.list('racing').totalCount, 0);
-    const again = start(jobs, 'global-race', idle); const globalPid = jobs.list('global-race').jobs[0].pid;
+    await Promise.all([rejected, closingScope]); await assertStartupReaped(stopped); assert.equal(jobs.list('racing').totalCount, 0);
+    const again = start(jobs, 'global-race', idle);
+    const globalStopped = jobs.wait('global-race', jobs.list('global-race').jobs[0].jobId);
     const globalRejected = assert.rejects(again, { code: 'PROCESS_SCOPE_CLOSED' });
     const closing = jobs.close(); await assert.rejects(start(jobs, 'new-during-close', idle), { code: 'PROCESS_JOBS_CLOSED' });
-    await Promise.all([globalRejected, closing, jobs.close()]); await dead(globalPid);
+    await Promise.all([globalRejected, closing, jobs.close()]); await assertStartupReaped(globalStopped); assert.equal(jobs.list('global-race').totalCount, 0);
     const reused = await start(jobs, 'after-close', 'process.stdout.write("reused");');
     assert.equal((await collect(jobs, 'after-close', reused.jobId)).stdout, 'reused');
   }));

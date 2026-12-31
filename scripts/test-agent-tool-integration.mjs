@@ -81,7 +81,7 @@ async function runningCommand(runtime, request, scopeId) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     const job = runtime.jobs.list(scopeId).jobs[0];
-    if (job) { await readUntil(request, scopeId, job.jobId, page => page.stdout.includes('READY')); return job; }
+    if (job) return readUntil(request, scopeId, job.jobId, page => page.stdout.includes('READY'));
     await delay(10);
   }
   assert.fail('Synchronous command never entered the real process manager');
@@ -96,6 +96,26 @@ await check('synchronous runtime commands report actual exit status and forget p
     const failed = await request({ operation: 'command.run', scopeId: 'sync', ...nodeCommand('process.stderr.write("exit-seven"); process.exitCode = 7;') });
     assert.equal(failed.success, false); assert.equal(failed.exitCode, 7); assert.equal(failed.stderr, 'exit-seven');
     assert.deepEqual(runtime.jobs.list('sync').jobs, [], 'synchronous jobs must not consume the retained-job budget');
+  });
+});
+
+if (process.platform === 'win32') await check('allowlisted Node and CMD names resolve on PATH and preserve arguments', async () => {
+  await withRuntime(async ({ settings, request, temp }) => {
+    const scopeId = 'command-names', bin = path.join(temp, 'bin'), shim = 'eaicoding-probe.cmd';
+    await mkdir(bin);
+    await writeFile(path.join(bin, shim), '@echo off\r\necho [%~1][%~2]\r\n');
+    settings.allowedExecutables = ['node', shim];
+    await request({ operation: 'scope.open', scopeId, workspaceRoot: temp });
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = [bin, path.dirname(process.execPath), originalPath].filter(Boolean).join(path.delimiter);
+      const node = await request({ operation: 'command.run', scopeId, executable: 'node', args: ['--version'] });
+      assert.equal(node.success, true); assert.equal(node.stdout.trim(), process.version);
+      const cmd = await request({ operation: 'command.run', scopeId, executable: shim, args: ['first', 'two words'] });
+      assert.equal(cmd.success, true); assert.equal(cmd.stdout.trim(), '[first][two words]');
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+    }
   });
 });
 
