@@ -31,7 +31,8 @@ const pythonHost = path.join(root, 'scripts', 'cli-host-python.py');
 function runPythonHost(workspace, env, project = '.', task = request().task, flags = []) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.env.PYTHON || 'python', [pythonHost, exe, workspace, project, task, ...flags], {
-      cwd: root, env: { ...process.env, LOCALAPPDATA: fixture, ...env },
+      // Force the legacy Windows console encoding to protect the JSON output boundary.
+      cwd: root, env: { ...process.env, LOCALAPPDATA: fixture, PYTHONIOENCODING: 'cp1252', ...env },
       stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
     let stdout = ''; let stderr = ''; let settled = false;
@@ -245,6 +246,7 @@ try {
     const pythonResult = JSON.parse(pythonSuccess.stdout);
     assert.equal(pythonResult.status, 'succeeded');
     assert(pythonResult.requestId && pythonResult.runId);
+    assert(pythonResult.evidence.some(item => item.path === 'src/订单.txt'), 'Python host must preserve Unicode JSON output');
     const observer = new AbortController();
     const badClient = { ...options, signal: observer.signal };
     await assert.rejects(delegate({ ...badClient, cliPath: path.join(fixture, 'missing.exe') }), { code: 'ENOENT' });

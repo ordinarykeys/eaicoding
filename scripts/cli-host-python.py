@@ -8,6 +8,12 @@ import uuid
 
 
 def main():
+    # Console streams can use a legacy code page on Windows. The CLI protocol
+    # returns UTF-8 JSON, so keep the host's final JSON line UTF-8 as well.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("cli_path")
     parser.add_argument("workspace")
