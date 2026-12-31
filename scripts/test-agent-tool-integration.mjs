@@ -45,7 +45,9 @@ after(() => {
   if (previousGlobal) Object.defineProperty(globalThis, fixtureKey, previousGlobal);
   else delete globalThis[fixtureKey];
 });
-const check = (name, run) => test(name, { timeout: 20000 }, run);
+// Windows may need a cold Add-Type launcher compile before the first real child.
+// That startup has its own 90s bound and is deliberately outside command runtime.
+const check = (name, run) => test(name, { timeout: 120000 }, run);
 const config = (commandsEnabled = true) => ({ skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled, allowedExecutables: [process.execPath], mcpServers: [], idleTimeoutSeconds: 600 });
 const nodeCommand = source => ({ executable: process.execPath, args: ['-e', source], timeoutMs: 15000 });
 const idleCommand = () => nodeCommand('process.stdout.write("READY\\n"); process.stdin.resume();');
