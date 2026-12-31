@@ -104,6 +104,12 @@ const entry = [
   "const { flushChatStorage } = await import('./src/stores/chat-storage');",
   "const { idbStorage } = await import('./src/lib/idb-storage');",
   "await settings.persist.rehydrate(); await chat.persist.rehydrate();",
+  "if (location.hash === '#failed-chat-read') {",
+  "  history.replaceState(null, '', '/');",
+  "  const read = idbStorage.getItem;",
+  "  idbStorage.getItem = async () => { throw new Error('startup read failed'); };",
+  "  try { await chat.persist.rehydrate(); } finally { idbStorage.getItem = read; }",
+  "}",
   "const models = [{ id: 'rollback-fixture', name: 'Rollback fixture', inputModalities: ['text'], protocol: 'openai-chat-completions', contextWindow: 128000, maxTokens: 4096 }];",
   "const profile = { id: 'rollback-ui', authMode: 'api-key', provider: 'fixture', name: 'Offline rollback fixture', protocol: 'openai-chat-completions', baseUrl: 'https://model.invalid/v1', model: 'rollback-fixture', models, apiKeyEncrypted: '', credentialConfigured: true, maxTokens: 4096, temperature: 0.2 };",
   "settings.setState({ profiles: [profile], activeProfileId: profile.id, modelCatalogs: { [profile.id]: models }, petEnabled: false, codeWorkView: false, defaultPermissionMode: 'workspace-write', busyEnterBehavior: 'queue', userModules: [] });",
@@ -204,7 +210,21 @@ try {
   await context.route('**/*', route => { const url = route.request().url(); if (url.startsWith(origin + '/')) return route.continue(); externalRequests.push(url); return route.abort(); });
   page = await context.newPage(); page.on('pageerror', error => pageErrors.push(error.message));
   await page.exposeFunction('__rollbackNativeSnapshot', () => nativeSnapshot);
-  await page.goto(origin); await ready();
+  await page.goto(origin + '/#failed-chat-read'); await ready(false);
+  await test('failed chat startup blocks sending until an explicit read retry completes', async () => {
+    const alert = page.getByRole('alert').filter({ hasText: 'startup read failed' });
+    await alert.waitFor();
+    const editor = page.getByRole('textbox', { name: '消息输入框', exact: true });
+    await editor.fill('未恢复前禁止发送');
+    const send = page.getByRole('button', { name: '发送消息', exact: true });
+    assert(await send.isDisabled());
+    assert.equal(await page.evaluate(() => window.fixture.control.scanStarted), 0);
+    await alert.getByRole('button', { name: '重试恢复' }).click();
+    await ready(); await alert.waitFor({ state: 'detached' });
+    assert(await page.evaluate(() => window.fixture.chat.persist.hasHydrated()));
+    assert(await send.isEnabled());
+    await editor.fill('');
+  });
   console.log('Chromium ' + context.browser().version() + '; production ChatView + real IndexedDB; isolated fixture ' + origin);
 
   await test('cancel keeps files and messages; initial focus is Cancel', async () => {
@@ -266,6 +286,31 @@ try {
     const pending = await state(value.sid); assert.deepEqual(pending.files, value.after); assert.deepEqual(ids(pending.session), value.allIds); assert.equal(pending.restoreCalls.length, before.restoreCalls.length + 1);
     await page.evaluate(() => window.fixture.releaseRestore()); await waitRestored(value); assert.deepEqual((await state(value.sid)).files, value.before);
     assert.equal((await state(value.sid)).restoreCalls.length, before.restoreCalls.length + 1);
+  });
+
+  await test('a failed session write retries persistence without restoring files twice', async () => {
+    const value = await seed('save-once');
+    const before = await page.evaluate(({ sid, checkpointId }) => {
+      const { control, idbStorage } = window.fixture;
+      const set = idbStorage.setItem;
+      idbStorage.setItem = async (key, raw) => {
+        if (key === 'eaicoding-chat-session:' + sid && control.receipts[checkpointId]) {
+          idbStorage.setItem = set;
+          throw new Error('restore write failed');
+        }
+        return set(key, raw);
+      };
+      return { restores: control.restoreCalls.length, attempts: control.ackAttempts.length };
+    }, value);
+    await openRollback(value); await confirm().click(); await waitRestored(value);
+    const alert = page.getByRole('alert').filter({ hasText: 'restore write failed' });
+    await alert.waitFor();
+    assert.equal(await page.evaluate(() => window.fixture.control.ackAttempts.length), before.attempts);
+    await alert.getByRole('button', { name: '重试恢复' }).click();
+    await page.getByRole('alert').filter({ hasText: /恢复/ }).waitFor({ state: 'detached', timeout: 4000 });
+    const saved = await page.evaluate(() => window.fixture.control.ackCalls.at(-1).storedSession);
+    assert.deepEqual(ids(saved), ids(value.pre));
+    assert.equal((await state(value.sid)).restoreCalls.length, before.restores + 1);
   });
 
   await test('a failed acknowledgement closes the old dialog and retries recovery without repeating native restore', async () => {

@@ -12,12 +12,13 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 19)) {
 }
 const result = await build({ entryPoints: ['runtime/host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/host.cjs', metafile: true, logLevel: 'warning' });
 const agentResult = await build({ entryPoints: ['runtime/agent-host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/agent-host.cjs', metafile: true, logLevel: 'warning' });
+const cliResult = await build({ entryPoints: ['runtime/cli.ts'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/cli.cjs', metafile: true, logLevel: 'warning' });
 await copyFile(process.execPath, destination + '/node.exe');
 const nodeLicense = await readFile(join(dirname(process.execPath), 'LICENSE'), 'utf8');
 await writeFile(destination + '/NODE-LICENSE.txt', nodeLicense);
 // Derive notices from the files actually bundled, including Node-only AWS/ADC.
-const roots = [...new Set(Object.keys({ ...result.metafile.inputs, ...agentResult.metafile.inputs }).map(p => p.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)(?:\/|$)/)?.[1]).filter(Boolean))].sort();
-const notices = ['Third-party components bundled in EAiCoding model-runtime/host.cjs.\nNode.js and its dependencies: see NODE-LICENSE.txt.\n'];
+const roots = [...new Set(Object.keys({ ...result.metafile.inputs, ...agentResult.metafile.inputs, ...cliResult.metafile.inputs }).map(p => p.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)(?:\/|$)/)?.[1]).filter(Boolean))].sort();
+const notices = ['Third-party components bundled in EAiCoding model-runtime runtimes.\nNode.js and its dependencies: see NODE-LICENSE.txt.\n'];
 notices.push('DeepSeek Harness 0.2.3-alpha.4 error classification and retry policy\n' + await readFile('third_party/model-runtime/DSH-LICENSE', 'utf8'));
 for (const root of roots) {
   const pkg = JSON.parse(await readFile(root + '/package.json', 'utf8'));

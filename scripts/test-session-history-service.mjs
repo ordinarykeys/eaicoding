@@ -156,6 +156,19 @@ await check('session deletion waits for a protected write and its receipt, then 
   assert.equal(env.checkpoints.has(context.checkpointId), false); assert.equal(env.checkpoints.has(other.checkpointId), true);
 });
 
+await check('workspace preflight permits idle session checkpoints but still blocks background scopes and unclaimed sessions', async () => {
+  const { env, api, current } = await ready();
+  const preflight = () => api.preflightWorkspaceHistoryDeletion('A', [current.id]);
+  env.handlers.set('session_history_preflight_workspace_delete', () => {});
+  await api.prepareScopeHistory('tool', current.id, 'A');
+  await api.sealSessionHistory(current);
+  await assert.rejects(preflight(), /未完成/);
+  await api.completeScopeHistory('tool');
+  await assert.rejects(api.preflightWorkspaceHistoryDeletion('A', []), /未完成/);
+  await preflight();
+  assert.equal(callsFor(env, 'session_history_preflight_workspace_delete').length, 1);
+});
+
 await check('session deletion refuses a background scope until all shared scopes have completed', async () => {
   const { env, api, current } = await ready();
   await api.prepareScopeHistory('first', current.id, 'A');

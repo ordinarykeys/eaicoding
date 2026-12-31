@@ -9,11 +9,12 @@ const CANDIDATE_LIMIT = 20;
 
 type Resolution = "resolved" | "ambiguous" | "unresolved" | "unbound";
 
-interface ECodeLocation {
+export interface ECodeLocation {
   path: string;
   relative_path: string;
   assembly: string | null;
   subprogram: string;
+  line: number;
 }
 
 export interface ECodeDependency {
@@ -67,6 +68,7 @@ export interface ECodeReverseImpact {
 }
 
 export interface ECodeProjectImpact {
+  index_stats: { source_file_count: number; reused_file_count: number; updated_file_count: number; removed_file_count: number; build_ms: number };
   output_limit: number;
   candidate_limit: number;
   dependency_count: number;
@@ -256,32 +258,73 @@ interface SubprogramIndex {
   byName: Map<string, ECodeLocation[]>;
   byAssembly: Map<string | null, Map<string, ECodeLocation[]>>;
 }
+interface CachedFileIndex { signature: string; locations: ECodeLocation[]; }
+interface CachedProjectIndex extends SubprogramIndex { files: Map<string, CachedFileIndex>; bytes: number }
+const projectIndexes = new Map<string, CachedProjectIndex>();
+const MAX_CACHED_PROJECTS = 8;
+const MAX_SIGNATURE_BYTES = 8_000_000;
 
-function indexSubprograms(files: ECodeSourceFileSummary[]): SubprogramIndex {
-  const byName = new Map<string, ECodeLocation[]>();
-  const byAssembly = new Map<string | null, Map<string, ECodeLocation[]>>();
-  for (const file of files) {
-    for (const subprogram of file.subprograms) {
-      const location: ECodeLocation = {
-        path: file.path,
-        relative_path: file.relative_path,
-        assembly: file.assembly,
-        subprogram: subprogram.name,
-      };
-      const nameCandidates = byName.get(subprogram.name) ?? [];
-      nameCandidates.push(location);
-      byName.set(subprogram.name, nameCandidates);
-
-      const assemblyIndex = byAssembly.get(file.assembly) ?? new Map<string, ECodeLocation[]>();
-      const assemblyCandidates = assemblyIndex.get(subprogram.name) ?? [];
-      assemblyCandidates.push(location);
-      assemblyIndex.set(subprogram.name, assemblyCandidates);
-      byAssembly.set(file.assembly, assemblyIndex);
-    }
+function updateBucket(map: Map<string, ECodeLocation[]>, location: ECodeLocation, add: boolean) {
+  const key = location.subprogram;
+  const bucket = map.get(key);
+  if (add) {
+    if (bucket) bucket.push(location);
+    else map.set(key, [location]);
+  } else if (bucket) {
+    const i = bucket.indexOf(location);
+    if (i !== -1) bucket.splice(i, 1);
+    if (!bucket.length) map.delete(key);
   }
-  return { byName, byAssembly };
 }
 
+function indexSubprograms(projectMap: ECodeProjectMapResult): { index: SubprogramIndex; stats: ECodeProjectImpact["index_stats"] } {
+  const started = performance.now();
+  const projectKey = projectMap.ecode_dir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const index: CachedProjectIndex = projectIndexes.get(projectKey) ?? {
+    files: new Map(), byName: new Map(), byAssembly: new Map(), bytes: 0,
+  };
+  const update = (file: CachedFileIndex, add: boolean) => {
+    index.bytes += file.signature.length * (add ? 2 : -2);
+    for (const location of file.locations) {
+      updateBucket(index.byName, location, add);
+      const members = index.byAssembly.get(location.assembly) ?? new Map<string, ECodeLocation[]>();
+      updateBucket(members, location, add);
+      if (members.size) index.byAssembly.set(location.assembly, members);
+      else index.byAssembly.delete(location.assembly);
+    }
+  };
+  let reused = 0, updated = 0, removed = 0;
+  const inactive = new Set(index.files.keys());
+  for (const file of projectMap.source_files) {
+    inactive.delete(file.path);
+    const signature = JSON.stringify(file);
+    const prior = index.files.get(file.path);
+    if (prior?.signature === signature) { reused++; continue; }
+    if (prior) update(prior, false);
+    const locations = file.subprograms.map(sub => Object.freeze({
+      path: file.path, relative_path: file.relative_path, assembly: file.assembly, subprogram: sub.name, line: sub.line,
+    }));
+    const current = { signature, locations };
+    index.files.set(file.path, current);
+    update(current, true);
+    updated++;
+  }
+  for (const path of inactive) {
+    update(index.files.get(path)!, false);
+    index.files.delete(path);
+    removed++;
+  }
+  projectIndexes.delete(projectKey);
+  if (index.bytes <= MAX_SIGNATURE_BYTES) projectIndexes.set(projectKey, index);
+  let bytes = [...projectIndexes.values()].reduce((sum, item) => sum + item.bytes, 0);
+  for (const [key, item] of projectIndexes) {
+    if (projectIndexes.size <= MAX_CACHED_PROJECTS && bytes <= MAX_SIGNATURE_BYTES) break;
+    projectIndexes.delete(key);
+    bytes -= item.bytes;
+  }
+  return { index, stats: { source_file_count: projectMap.source_files.length, reused_file_count: reused,
+    updated_file_count: updated, removed_file_count: removed, build_ms: performance.now() - started } };
+}
 function locateSubprograms(
   index: SubprogramIndex,
   name: string,
@@ -312,7 +355,8 @@ export function buildECodeProjectImpact(projectMap: ECodeProjectMapResult): ECod
     (total, item) => total + (item.details?.omittedProperties ?? 0),
     0,
   );
-  const subprogramIndex = indexSubprograms(projectMap.source_files);
+  const indexed = indexSubprograms(projectMap);
+  const subprogramIndex = indexed.index;
   const eventBindings: ECodeEventBinding[] = [];
   let eventBindingCount = 0;
   let omittedCandidateLocations = 0;
@@ -437,6 +481,7 @@ export function buildECodeProjectImpact(projectMap: ECodeProjectMapResult): ECod
   };
   const truncated = Object.values(omitted).some(count => count > 0);
   return {
+    index_stats: indexed.stats,
     output_limit: OUTPUT_LIMIT,
     candidate_limit: CANDIDATE_LIMIT,
     dependency_count: allCounts.dependencies,

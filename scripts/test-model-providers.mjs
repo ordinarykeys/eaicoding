@@ -105,7 +105,8 @@ try {
     mode = "text",
     status = 200,
     errorBody = "invalid key",
-    official = false;
+    official = false,
+    corruptStream = false;
   const sse = (value) =>
     (value.type ? "event: " + value.type + "\n" : "") +
     "data: " +
@@ -360,6 +361,7 @@ try {
           }) +
           "data: [DONE]\n\n";
       }
+      if (corruptStream) data = 'data: {broken\n\n' + data;
       // Fragment the byte stream, including JSON and multi-byte Chinese boundaries.
       for (let i = 0; i < data.length; i += 13)
         await emit("llm-proxy-stream-chunk", {
@@ -465,6 +467,12 @@ try {
     assert(!truncated.complete);
   }
   console.log('PASS nullable IDs, numeric bounds and bounded tuple schemas survive all six provider wire formats');
+  mode = 'tool'; corruptStream = true;
+  for (const protocol of ['deepseek-messages', 'google-generative-ai']) {
+    const result = await run(protocol);
+    assert.equal(result.calls.length, 0, protocol); assert(!result.complete); assert.equal(result.error?.code, 'TRANSPORT');
+  }
+  corruptStream = false;
   mode = "text";
   config.modelMetadata = { reasoning: true, thinkingLevelMap: { off: 'none', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, ultra: 'ultra' } };
   for (const effort of ['low', 'ultra', 'off']) {
@@ -629,6 +637,32 @@ try {
   assert.equal(nativeFailure.providerRetryAfterMs, 250); assert.equal(nativeFailure.requestId, 'native-gateway');
   clearMocks();
   console.log('PASS native process failure facts survive the Tauri bridge');
+  for (const [reason, code] of [['content_filter', 'UNSUPPORTED_CONTENT'], ['insufficient_system_resource', 'SERVER'], ['tool_calls', 'TRANSPORT']]) {
+    const call = { id: 'call-1', index: 0, function: { name: 'read_file', arguments: '{"file_path":"a.txt"}' } };
+    const text = sse({ choices: [{ delta: { tool_calls: [call] } }] }) +
+      (reason === 'tool_calls' ? 'data: {broken\n\n' : '') + sse({ choices: [{ delta: {}, finish_reason: reason }] });
+    mockIPC(async (cmd, args) => {
+      if (cmd !== 'llm_proxy_stream') return null;
+      if (reason !== 'insufficient_system_resource') await emit('llm-proxy-stream-chunk', { requestId: args.request.requestId, text });
+      return { status: 200, statusText: 'OK', text };
+    }, { shouldMockEvents: true });
+    const provider = api.createLLMProvider({ ...config, provider: 'deepseek', profileId: undefined, protocol: 'openai-chat-completions' });
+    let error, completed = false, called = false;
+    await provider.stream([], { onToken() {}, onComplete() { completed = true; }, onToolCall() { called = true; }, onError(e) { error = e; } }, { tools });
+    assert.equal(called, false, reason); assert.equal(completed, false, reason); assert.equal(error?.code, code, reason);
+    clearMocks();
+  }
+  console.log('PASS rejected or malformed DeepSeek streams never dispatch tools');
+  for (const broken of [true, false]) {
+    const text = broken ? 'data: {broken\n\n' + sse({ output_text: 'partial' }) : JSON.stringify({ output_text: 'literal data: text' });
+    mockIPC(async cmd => cmd === 'llm_proxy_stream' ? { status: 200, statusText: 'OK', text } : null, { shouldMockEvents: true });
+    let error, answer;
+    await new api.OpenAIResponsesProvider(config).stream([], { onToken() {}, onComplete(value) { answer = value; }, onError(value) { error = value; } });
+    if (broken) { assert.equal(answer, undefined); assert.equal(error?.code, 'TRANSPORT'); }
+    else { assert.ifError(error); assert.equal(answer, 'literal data: text'); }
+    clearMocks();
+  }
+  console.log('PASS buffered Responses reject malformed frames and preserve literal data: text');
   for (const Provider of [api.OpenAIChatCompletionsProvider, api.OpenAIResponsesProvider, api.MessagesProvider]) {
     let wire;
     mockIPC(async (cmd, args) => {

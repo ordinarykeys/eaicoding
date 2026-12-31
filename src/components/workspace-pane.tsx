@@ -6,9 +6,10 @@ import { nanoid } from "nanoid";
 import { toast } from "sonner";
 import { documentLanguage, isTextPath, type PreviewDocument } from "./document-preview-context";
 import { WorkspaceBrowser } from "./workspace-browser";
+import { ECodeProjectOverview } from "./ecode-project-overview";
 const WorkspaceTerminal = lazy(() => import("./workspace-terminal").then(module => ({ default: module.WorkspaceTerminal })));
 
-export type WorkspaceTab = "start" | "files" | "code" | "review" | "browser" | `terminal:${string}`;
+export type WorkspaceTab = "start" | "files" | "overview" | "code" | "review" | "browser" | `terminal:${string}`;
 interface WorkspaceListing { root: string; directory: string; entries: { name: string; path: string; directory: boolean }[]; next_offset: number | null }
 
 export function WorkspacePane({ root, visible, tab, onTab, onShow, onHide, onChooseRoot, onOpenFile, sidebarOpen, onToggleSidebar, focused, onFocus, width, onResize, nativeOverlay, children, hasCode, hasReview, review }: {
@@ -21,6 +22,7 @@ export function WorkspacePane({ root, visible, tab, onTab, onShow, onHide, onCho
   const [terminals, setTerminals] = useState<{ id: string; title: string; root: string }[]>([]);
   const [browserOpened, setBrowserOpened] = useState(false);
   const [filesOpened, setFilesOpened] = useState(false);
+  const [overviewOpened, setOverviewOpened] = useState(false);
   const [reviewOpened, setReviewOpened] = useState(false);
   useEffect(() => { if (tab === "review") setReviewOpened(true); }, [tab]);
   const counter = useRef(0);
@@ -32,7 +34,8 @@ export function WorkspacePane({ root, visible, tab, onTab, onShow, onHide, onCho
     setTerminals(previous => [...previous, { id, title: `终端 ${counter.current}`, root }]);
     onTab(`terminal:${id}`); onShow();
   };
-  const show = (target: "files" | "browser") => {
+  const show = (target: "files" | "browser" | "overview") => {
+    if (target === "overview") setOverviewOpened(true);
     if (target === "browser") setBrowserOpened(true);
     if (target === "files") setFilesOpened(true);
     onTab(target); onShow();
@@ -63,6 +66,7 @@ export function WorkspacePane({ root, visible, tab, onTab, onShow, onHide, onCho
   const tabs: { id: WorkspaceTab; label: string; icon: React.ReactNode; close?: () => void }[] = [
     { id: "start", label: "开始", icon: <Compass size={14} /> },
     ...(filesOpened ? [{ id: "files" as const, label: "工作区文件", icon: <FolderOpen size={14} /> }] : []),
+    ...(overviewOpened ? [{ id: "overview" as const, label: "工程概览", icon: <Code size={14} /> }] : []),
     ...(hasCode ? [{ id: "code" as const, label: "代码", icon: <Code size={14} /> }] : []),
     ...(hasReview && (reviewOpened || tab === "review") ? [{ id: "review" as const, label: "本轮改动", icon: <Code size={14} />, close: () => { setReviewOpened(false); if (tab === "review") onTab("start"); } }] : []),
     ...terminals.map(item => ({ id: `terminal:${item.id}` as WorkspaceTab, label: item.title, icon: <TerminalWindow size={14} />, close: () => {
@@ -99,12 +103,14 @@ export function WorkspacePane({ root, visible, tab, onTab, onShow, onHide, onCho
         <Compass className="workbench-start-mark" size={48} weight="light" />
         <div className="workbench-guide">
           <button type="button" aria-label="工作区文件" aria-keyshortcuts="Control+P" onClick={() => show("files")}><Folder size={22} weight="duotone" /><span><strong>工作区文件</strong><small>浏览会话工作区的文件</small></span><kbd>Ctrl + P</kbd></button>
+          <button type="button" aria-label="工程概览" onClick={() => show("overview")}><Code size={22} /><span><strong>工程概览</strong><small>浏览代码、调用与依赖引用</small></span></button>
           <button type="button" aria-label="新建终端" aria-keyshortcuts="Control+`" onClick={startTerminal}><TerminalWindow size={22} /><span><strong>新建终端</strong><small>在会话工作区运行命令</small></span><kbd>Ctrl + `</kbd></button>
           <button type="button" aria-label="浏览器" aria-keyshortcuts="Control+T" onClick={() => show("browser")}><Globe size={22} /><span><strong>浏览器</strong><small>浏览网页与项目文档</small></span><kbd>Ctrl + T</kbd></button>
         </div>
         <button type="button" className="workbench-root" onClick={onChooseRoot}><FolderOpen size={14} /><span>{root || "选择工作区文件夹"}</span></button>
       </div>
       <div className="workbench-files" hidden={tab !== "files"}><WorkspaceFiles root={root} onOpen={onOpenFile} onChooseRoot={onChooseRoot} visible={visible && tab === "files"} /></div>
+      {overviewOpened && <div className="workbench-files" hidden={tab !== "overview"}><ECodeProjectOverview root={root} onOpen={onOpenFile} /></div>}
       <div className="workbench-code" hidden={tab !== "code"}>{children}</div>
       {hasReview && <div className="workbench-review" hidden={tab !== "review"}>{review}</div>}
       <Suspense fallback={<div className="workbench-empty" role="status">正在加载终端…</div>}>

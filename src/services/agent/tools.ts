@@ -10,10 +10,10 @@ import { validateToolArguments } from './tool-schema';
 import { invoke } from "@tauri-apps/api/core";
 import { abortable, abortError, bindAgentNativeCommand, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { AgentApprovalRequest, AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
+import type { AgentApprovalDecision, AgentApprovalRequest, AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
 import type { EasyLanguageEnvScan } from "@/services/easy-language-env";
 import { useSettingsStore } from "@/stores/settings";
-import { JINGYI_ITEMS, type JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
+import type { JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
 import { enrichJingyiItemsWithDocs } from "@/services/agent/knowledge/jingyi-docs";
 import { semanticSearchJingyiModule } from "@/services/agent/knowledge/jingyi-vector-search";
 import { searchUserModules } from "@/services/knowledge/module-search";
@@ -22,8 +22,7 @@ import { analyzeECodeProjectContent, buildECodeContextPack } from "./ecode-analy
 import type { ECodeProjectImpact } from "./ecode-impact";
 import { isECodeBackendPath, isECodeModulePath, isECodeTextSourcePath, isECodeWindowPath } from "./ecode-paths";
 import {
-  applySearchReplaceToText,
-  parseSearchReplaceBlock,
+  resolveSearchReplaceEdit,
   type SearchReplaceResult,
 } from "@/services/agent/search-replace";
 import {
@@ -242,6 +241,7 @@ export interface ECodeContextPackResult {
 }
 
 export interface ECodeProjectBuildResult {
+  pack_target?: string;
   success: boolean;
   diagnostics?: EclDiagnostic[];
   ecode_dir: string;
@@ -330,6 +330,7 @@ export interface ToolExecContext extends PermissionApprovalContext {
   /** Runner-owned source review, combined with the same call permission confirmation. */
   requireSourceApproval?: boolean;
   sourceApprovalRequest?: AgentApprovalRequest;
+  requestPackTarget?: (request: AgentApprovalRequest) => Promise<AgentApprovalDecision>;
   /** Set by the runner; model arguments never select an archive scope. */
   toolOutputScope?: string;
   toolOutputMaxChars?: number;
@@ -788,20 +789,12 @@ interface JingyiLexicalIndex {
   averageLength: number;
 }
 
-let enrichedJingyiItemsPromise: Promise<JingyiSearchItem[]> | null = null;
 let lexicalIndexPromise: Promise<JingyiLexicalIndex> | null = null;
 
-async function getEnrichedJingyiItems(): Promise<JingyiSearchItem[]> {
-  if (!enrichedJingyiItemsPromise) {
-    enrichedJingyiItemsPromise = enrichJingyiItemsWithDocs(JINGYI_ITEMS);
-  }
-  return enrichedJingyiItemsPromise;
-}
-
-async function getJingyiLexicalIndex(): Promise<JingyiLexicalIndex> {
+async function getJingyiLexicalIndex(rawItems: JingyiSearchItem[]): Promise<JingyiLexicalIndex> {
   if (!lexicalIndexPromise) {
     lexicalIndexPromise = (async () => {
-      const items = await getEnrichedJingyiItems();
+      const items = await enrichJingyiItemsWithDocs(rawItems);
       const docs = items.map((item) => {
         const tokens = tokenizeJingyiText(jingyiSearchText(item));
         const tokenCounts = new Map<string, number>();
@@ -2358,8 +2351,9 @@ export async function searchJingyiKnowledge(query: string, limit = 8, signal?: A
     }
   }
   const tokens = expandJingyiQuery(query);
-  const allItems = await getEnrichedJingyiItems();
-  const lexicalIndex = await getJingyiLexicalIndex();
+  const { JINGYI_ITEMS } = await import("@/services/agent/knowledge/jingyi-data");
+  const lexicalIndex = await getJingyiLexicalIndex(JINGYI_ITEMS);
+  const allItems = lexicalIndex.items;
   const evidenceTokens = filterJingyiTokensByCorpus(tokens, lexicalIndex);
   const retrievalTokens = evidenceTokens.length > 0 ? evidenceTokens : tokens;
   const lexicalMatches = rankJingyiLexicalMatches(lexicalIndex, query, retrievalTokens, safeLimit * 3);
@@ -3156,6 +3150,42 @@ const inspectECodeContext: RegisteredTool = {
   },
 };
 
+async function choosePackTarget(ctx: ToolExecContext, toolName: string, ecodeDir: string, outputPath: string) {
+  if (!ctx.requestPackTarget) return { outputPath };
+  const resolve = async (path: string) => {
+    const plan = await invoke<{ args: { outputPath: string } }>("session_history_native_paths", {
+      request: { command: "generate_efile_from_ecode", args: { ecodeDir, outputPath: path }, workspaceRoot: ctx.workspaceRoot },
+    });
+    throwIfAborted(ctx.signal);
+    const target = plan.args.outputPath;
+    if (!target || !/\.e$/i.test(target)) throw new Error("无法确认 .e 回包目标，已停止");
+    return target;
+  };
+  const original = await resolve("");
+  const proposed = outputPath ? await resolve(outputPath) : original;
+  const key = (path: string) => path.replaceAll("\\", "/").toLowerCase();
+  const isOriginal = key(proposed) === key(original);
+  const decision = await ctx.requestPackTarget({
+    toolName, packTarget: true, targetPath: proposed,
+    summary: isOriginal ? "将写入工程绑定的原件或默认文件，已有文件会被覆盖。可另存副本保留原件。"
+      : `将写入指定的 .e 文件，已有文件会被覆盖。原件或默认路径：${original}`,
+  });
+  throwIfAborted(ctx.signal);
+  if (decision.verdict !== "approve") throw new Error("未批准回包目标，未写入 .e 文件");
+  let target = proposed;
+  if (decision.saveAs) {
+    const picked = await saveDialog({ title: "另存工程副本", defaultPath: proposed.replace(/\.e$/i, "-副本.e"), filters: [{ name: "易语言工程", extensions: ["e"] }] });
+    throwIfAborted(ctx.signal);
+    if (!picked) throw new Error("已取消另存副本，未写入 .e 文件");
+    target = await resolve(picked);
+    if (key(target) === key(original)) throw new Error("副本不能与原件或默认文件同名同路径");
+    await grantSelectedPath(ctx.scopeId, target, true, ctx.signal);
+  }
+  if (effectivePermissionMode(ctx) !== ctx.permissionMode) throw new Error("权限或规划状态已改变，请重新确认回包");
+  await checkScopedPaths(ctx.scopeId, [{ path: target, write: true }], ctx.signal);
+  return { outputPath: target, pack_target: decision.saveAs ? "save-as" : isOriginal ? "original-or-default" : "specified" };
+}
+
 /** Rebuild a real .e project from an exported e-packager folder. */
 const generateEFileFromECode: RegisteredTool = {
   definition: {
@@ -3182,12 +3212,10 @@ const generateEFileFromECode: RegisteredTool = {
   executor: async (args, ctx) => {
     const ecodeDir = readString(args, "ecode_dir");
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
-    const outputPath = readString(args, "output_path") ?? "";
-    const result = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
-      ecodeDir,
-      outputPath,
-    }, ctx.signal);
+    const { outputPath, pack_target } = await choosePackTarget(ctx, "generate_efile_from_ecode", ecodeDir, readString(args, "output_path") ?? "");
+    const result = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", { ecodeDir, outputPath }, ctx.signal);
     return {
+      pack_target,
       success: result.success,
       ecode_dir: result.ecode_dir,
       output_path: result.output_path,
@@ -3439,7 +3467,7 @@ const buildECodeProject: RegisteredTool = {
   executor: async (args, ctx): Promise<ECodeProjectBuildResult> => {
     const ecodeDir = readString(args, "ecode_dir");
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
-    const sourceOutputPath = readString(args, "source_output_path") ?? "";
+    const { outputPath: sourceOutputPath, pack_target } = await choosePackTarget(ctx, "build_ecode_project", ecodeDir, readString(args, "source_output_path") ?? "");
     const exeOutputPath = readString(args, "exe_output_path");
     const staticLink = readBoolean(args, "static_link", true);
     const modulePaths = [
@@ -3456,6 +3484,7 @@ const buildECodeProject: RegisteredTool = {
     if (!generated.success || !generated.output_path) {
       return {
         success: false,
+        pack_target,
         ecode_dir: ecodeDir,
         diagnostics: [],
         stage: "ecode_to_efile",
@@ -3483,6 +3512,7 @@ const buildECodeProject: RegisteredTool = {
 
     return {
       success: compiled.success,
+      pack_target,
       ecode_dir: ecodeDir,
       diagnostics: compiled.diagnostics ?? [],
       stage: compiled.success ? "done" : "ecl_compile",
@@ -3789,7 +3819,6 @@ const finishProjectClosedLoop: RegisteredTool = {
         static_link: {
           type: "boolean",
           description: "ecl 编译是否静态链接；默认继承 workflow state，否则 true。",
-          default: true,
         },
         source_output_path: {
           type: "string",
@@ -3811,18 +3840,25 @@ const finishProjectClosedLoop: RegisteredTool = {
       ...extractLocalPathsByExtension(ctx.userInput, "ec"),
     ].filter((item, index, list) => list.indexOf(item) === index);
 
-    return finishProjectClosedLoopWorkflow({
+    let pack_target: string | undefined;
+    const result = await finishProjectClosedLoopWorkflow({
+      chooseOutput: async (dir, path) => {
+        const target = await choosePackTarget(ctx, "finish_project_closed_loop", dir, path);
+        pack_target = target.pack_target;
+        return target.outputPath;
+      },
       workflowId: readString(args, "workflow_id"),
       workflowStatePath: readString(args, "workflow_state_path"),
       snapshotPath: readString(args, "snapshot_path"),
       ecodeDir: readString(args, "ecode_dir"),
       modulePaths,
-      staticLink: readBoolean(args, "static_link", true),
+      staticLink: args.static_link === undefined ? undefined : readBoolean(args, "static_link"),
       sourceOutputPath: readString(args, "source_output_path"),
       exeOutputPath: readString(args, "exe_output_path"),
       onStatus: ctx.onStatus,
-        signal: ctx.signal,
+      signal: ctx.signal,
     });
+    return { ...result, pack_target };
   },
 };
 
@@ -4031,6 +4067,12 @@ const saveTextFile: RegisteredTool = {
   },
 };
 
+function requireSearchReplaceEdit(args: Record<string, unknown>) {
+  const edit = resolveSearchReplaceEdit(args);
+  if (!edit) throw new Error("请提供单个完整 SEARCH/REPLACE 块或 path、search 和 replace");
+  return edit;
+}
+
 const applySearchReplace: RegisteredTool = {
   definition: {
     name: "apply_search_replace",
@@ -4044,7 +4086,7 @@ const applySearchReplace: RegisteredTool = {
       properties: {
         path: { type: "string", description: "要修改的文本文件绝对路径。", nullable: true },
         search: { type: "string", description: "原文片段，必须在文件中唯一出现。", nullable: true },
-        replace: { type: "string", description: "替换后的文本片段。", nullable: true },
+        replace: { type: "string", description: "替换后的文本片段。使用独立字段时必填；删除请显式传空字符串。", nullable: true },
         expected_hash: { type: "string", description: "最近一次 read_file 返回的 code_hash。" },
         patch: {
           type: "string",
@@ -4063,13 +4105,7 @@ const applySearchReplace: RegisteredTool = {
     },
   },
   executor: async (args, ctx): Promise<SearchReplaceResult> => {
-    const parsed = typeof args.patch === "string" && args.patch.trim()
-      ? parseSearchReplaceBlock(args.patch)
-      : null;
-    const path = parsed?.path ?? readString(args, "path");
-    const search = parsed?.search ?? (typeof args.search === "string" ? args.search : "");
-    const replace = parsed?.replace ?? (typeof args.replace === "string" ? args.replace : "");
-    if (!path) throw new Error("缺少必填参数 path");
+    const { path, search, replace } = requireSearchReplaceEdit(args);
 
     const expectedHash = readString(args, "expected_hash");
     if (!expectedHash) throw new Error("请先 read_file 读取目标片段，并传其 code_hash 为 expected_hash");
@@ -4250,7 +4286,8 @@ export async function executeTool(
     if (mode === 'read-only' && !readOnly) throw new Error('只读模式禁止修改、导出、编译和命令');
     if (mode !== 'danger-full-access' && !readOnly && !ctx.scopeId) throw new Error('缺少真实工作区权限作用域，已拒绝执行');
     const paths = toolPermissionPaths(toolName, args);
-    if (toolName === 'apply_search_replace' && typeof args.patch === 'string') { const patch = parseSearchReplaceBlock(args.patch); if (patch) paths.push({ path: patch.path, write: true }); }
+    const edit = toolName === 'apply_search_replace' ? requireSearchReplaceEdit(args) : null;
+    if (edit && edit.path !== args.path) paths.push({ path: edit.path, write: true });
     let scopeDecision: { approvalRequired: boolean; reason?: string } = { approvalRequired: false };
     if (ctx.scopeId) {
       registerPermissionScope(ctx.scopeId, ctx.sessionId, !!ctx.readOnly);
@@ -4277,11 +4314,8 @@ export async function executeTool(
     }
     if (ctx.scopeId && permissionCallId) unbindPermission = bindPermissionSignal(controller.signal, { scopeId: ctx.scopeId, callId: permissionCallId });
     if (ctx.scopeId) {
-      if (toolName === 'apply_search_replace') {
-        const patch = typeof args.patch === 'string' ? parseSearchReplaceBlock(args.patch) : null;
-        const target = patch?.path ?? (typeof args.path === 'string' ? args.path : null);
-        if (target) await checkScopedPaths(ctx.scopeId, [{ path: target, write: true }], controller.signal);
-      } else await checkToolPaths(toolName, args, { ...ctx, signal: controller.signal });
+      if (edit) await checkScopedPaths(ctx.scopeId, [{ path: edit.path, write: true }], controller.signal);
+      else await checkToolPaths(toolName, args, { ...ctx, signal: controller.signal });
     }
     const currentMode = effectivePermissionMode(ctx);
     if (currentMode !== mode) {

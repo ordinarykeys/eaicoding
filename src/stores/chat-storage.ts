@@ -171,8 +171,31 @@ export function cancelPendingChatStorage(): Promise<void> {
   return writeChain;
 }
 
+let hydration: Promise<void> | undefined;
+let finishHydration: () => void;
+let hydrationError: unknown;
+
+// An exit or checkpoint flush must wait for the merged startup state to be queued.
+export function trackChatHydration() {
+  hydration ??= new Promise<void>(resolve => { finishHydration = resolve; });
+  return (state: unknown, error?: unknown) => {
+    hydrationError = state === undefined ? error || new Error("未能读取本地会话") : undefined;
+    hydration = undefined;
+    finishHydration();
+  };
+}
+
+// Zustand only notifies onFinishHydration on success. A retry starts a new read only after failure.
+export async function waitForChatHydration(retry?: () => void | Promise<void>): Promise<void> {
+  if (retry && !hydration && hydrationError) await retry();
+  if (hydration) await hydration;
+  if (hydrationError) throw hydrationError;
+}
+
 /** Force any pending throttled write to disk immediately. */
 export function flushChatStorage(): Promise<void> {
+  if (hydration) return hydration.then(flushChatStorage);
+  if (hydrationError) return Promise.reject(hydrationError);
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;

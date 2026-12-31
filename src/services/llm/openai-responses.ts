@@ -6,7 +6,7 @@ import {
   extractTextFromOpenAIJson,
   extractToolCallsFromOpenAIJson,
   isOpenAIUsageOnlyChunk,
-  parseOpenAIResponseText,
+  safeParseJson,
   summarizeOpenAIJson,
 } from "./openai-shared";
 import { streamJsonViaTauri } from "./tauri-proxy";
@@ -57,10 +57,10 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
     }
 
     let fullText = "";
-    let sawSseEvent = false;
+    let lastEvent: unknown;
     const toolCalls: ToolCall[] = [];
     const sseParser = createSseJsonEventParser((json) => {
-      sawSseEvent = true;
+      lastEvent = json;
       if (isOpenAIUsageOnlyChunk(json)) return;
       const text = extractTextFromOpenAIJson(json);
       if (text) {
@@ -83,6 +83,13 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
         120,
         controller.signal,
       );
+      if (!controller.signal.aborted && response.status >= 200 && response.status < 300) {
+        sseParser.flush();
+        if (lastEvent === undefined && /^data:/m.test(response.text)) {
+          sseParser.feed(response.text);
+          sseParser.flush();
+        }
+      }
     } catch (err) {
       if ((err as Error).name === "AbortError") return;
       callbacks.onError(toLlmError(err));
@@ -90,7 +97,6 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
     }
 
     if (controller.signal.aborted) return;
-    sseParser.flush();
 
     if (response.status < 200 || response.status >= 300) {
       callbacks.onError(
@@ -99,19 +105,14 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
       return;
     }
 
-    const parsed = sawSseEvent
-      ? { text: fullText, toolCalls }
-      : parseOpenAIResponseText(response.text);
-    if (parsed.toolCalls.length > 0) {
-      for (const call of parsed.toolCalls) {
-        callbacks.onToolCall?.(call);
-      }
-      callbacks.onComplete(parsed.text);
-      return;
+    if (lastEvent === undefined) {
+      lastEvent = safeParseJson(response.text);
+      fullText = extractTextFromOpenAIJson(lastEvent);
+      toolCalls.push(...extractToolCallsFromOpenAIJson(lastEvent));
+      if (fullText && !toolCalls.length) callbacks.onToken(fullText);
     }
-
-    if (!parsed.text) {
-      const summary = summarizeOpenAIJson(null, response.text);
+    if (!fullText && !toolCalls.length) {
+      const summary = summarizeOpenAIJson(lastEvent, response.text);
       callbacks.onError(
         new Error(
           `LLM 返回为空：当前协议为 OpenAI Responses（/responses），成功响应但未包含可见文本或工具调用。${summary}`,
@@ -120,7 +121,7 @@ export class OpenAIResponsesProvider extends BaseLLMProvider {
       return;
     }
 
-    if (!sawSseEvent) callbacks.onToken(parsed.text);
-    callbacks.onComplete(parsed.text);
+    for (const call of toolCalls) callbacks.onToolCall?.(call);
+    callbacks.onComplete(fullText);
   }
 }

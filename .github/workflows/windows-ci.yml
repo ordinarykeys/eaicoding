@@ -57,6 +57,10 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Build and test the headless CLI
+        run: |
+          npm run build:cli
+          npm run test:cli
       - name: Run CI regression tiers
         run: npm run test:ci
 

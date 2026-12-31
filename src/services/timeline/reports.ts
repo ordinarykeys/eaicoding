@@ -144,7 +144,9 @@ export function generateTimelineReports(sessionId: string, summarizer: TimelineS
     }
     try {
       signal.throwIfAborted()
-      const start = initial.toolCount === 0 && initial.view.reports.length === 0 ? (initial.activity.open ?? initial.lastReportEnd) : initial.lastReportEnd
+      const start = initial.toolCount === 0 && initial.view.reports.length === 0
+        ? (initial.activity.ranges[0]?.[0] ?? initial.activity.open ?? initial.lastReportEnd)
+        : initial.lastReportEnd
       const last = initial.view.reports.reduce((end, report) => report.level === 0 ? Math.max(end, report.createdAt ?? report.end) : end, start)
       const ranges = activeRanges(initial.activity, start, now)
       const hasActivity = initial.toolCount > initial.covered || initial.activity.olderWorkMs > 0 || ranges.length > 0

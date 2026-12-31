@@ -3,7 +3,7 @@ import { persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
 import type { AgentTrace, ChatMessage, ChatSession } from "@/types/llm";
 import { useSettingsStore } from "@/stores/settings";
-import { splitChatJsonStorage } from "@/stores/chat-storage";
+import { splitChatJsonStorage, trackChatHydration } from "@/stores/chat-storage";
 import { peekDefaultWorkspace } from "@/services/default-workspace";
 import { deriveSessionTitle, shouldReplaceSessionTitle } from "@/lib/session-title";
 
@@ -79,6 +79,17 @@ interface ChatState {
   /** Attach / overwrite the agent trace stored on a particular message. */
   setAgentTrace: (sessionId: string, messageId: string, trace: AgentTrace) => void;
 }
+
+// During startup the in-memory list is incomplete. Writing it would delete unread sessions.
+let changedDuringHydration = false;
+const chatStorage: typeof splitChatJsonStorage = {
+  ...splitChatJsonStorage,
+  setItem(name, value) {
+    if (useChatStore.persist.hasHydrated()) return splitChatJsonStorage.setItem(name, value);
+    changedDuringHydration = true;
+    return Promise.resolve();
+  },
+};
 
 export const useChatStore = create<ChatState>()(
   persist(
@@ -260,7 +271,18 @@ export const useChatStore = create<ChatState>()(
     {
       name: "eaicoding-chat",
       version: 3,
-      storage: splitChatJsonStorage,
+      storage: chatStorage,
+      onRehydrateStorage: (_state: ChatState) => trackChatHydration(),
+      merge: (persisted, current) => {
+        const saved = persisted as Partial<ChatState> | undefined;
+        if (!changedDuringHydration || !saved?.sessions) return { ...current, ...saved };
+        const ids = new Set(current.sessions.map(session => session.id));
+        return { ...current,
+          sessions: [...current.sessions, ...saved.sessions.filter(session => !ids.has(session.id))],
+          workspaces: [...new Set([...current.workspaces, ...(saved.workspaces ?? [])])],
+          activeSessionId: current.activeSessionId ?? saved.activeSessionId ?? null,
+        };
+      },
       partialize: (s) => ({
         sessions: s.sessions,
         workspaces: s.workspaces,
@@ -269,6 +291,12 @@ export const useChatStore = create<ChatState>()(
     },
   ),
 );
+
+useChatStore.persist.onFinishHydration(() => {
+  if (!changedDuringHydration) return;
+  changedDuringHydration = false;
+  useChatStore.setState({});
+});
 
 export function useActiveSession(): ChatSession | null {
   return useChatStore((s) => {

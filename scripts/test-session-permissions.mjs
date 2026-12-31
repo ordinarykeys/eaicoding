@@ -84,6 +84,11 @@ try {
   globalThis.window = globalThis; globalThis.localStorage = { getItem: () => null, removeItem() {} };
   const outfile = path.join(temp, 'permissions-api.mjs');
   await build({ stdin: { contents: ["export * from './services/permissions';", "export * from './services/agent/tools';", "export * from './services/agent/extensions';", "export { useChatStore } from './stores/chat';", "export { useSettingsStore } from './stores/settings';"].join('\n'), resolveDir: path.join(project, 'src'), loader: 'ts' }, outfile, bundle: true, platform: 'node', format: 'esm', target: 'node22', external: ['@huggingface/transformers', 'onnxruntime-node'], plugins: [{ name: 'permission-test-idb', setup(b) { b.onResolve({ filter: /^idb-keyval$/ }, () => ({ path: 'idb', namespace: 'fixture' })); b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'const data=new Map(); export const createStore=()=>data; export const get=async k=>data.get(k); export const set=async(k,v)=>{data.set(k,v)}; export const del=async k=>{data.delete(k)}; export const keys=async()=>[...data.keys()]; export const delMany=async list=>{for(const k of list)data.delete(k)}; export const update=async(k,fn)=>{data.set(k,fn(data.get(k)))};', loader: 'js' })); } }] });
+  // Settings hydration can sync the saved environment before the main IPC mock is installed.
+  mockIPC(command => {
+    if (command === 'sync_easy_language_env') return;
+    throw new Error('Unexpected pre-import IPC: ' + command);
+  });
   const api = await import(pathToFileURL(outfile).href);
   const prepareSession = api.useChatStore.getState().createSession('Permission preparation cleanup');
   for (const scenario of ['scope-open-failure', 'skills-failure', 'skills-cancel', 'mcp-cancel', 'cleanup-failure', 'success']) {

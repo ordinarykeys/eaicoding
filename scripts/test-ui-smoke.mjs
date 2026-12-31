@@ -87,6 +87,7 @@ mockIPC((cmd, args) => {
     return { ...window.fixtureAccountView };
   }
   if (cmd === 'model_provider_status') return window.fixtureProviderStatus ?? {};
+  if (cmd === 'model_provider_environment_status') return { 'fixture-api': !!window.fixtureEnvConfigured };
   if (cmd === 'agent_runtime_settings') return structuredClone(window.fixtureAgentSettings);
   if (cmd === 'agent_runtime_save_settings') { window.fixtureAgentSettings = structuredClone(args.config); return structuredClone(args.config); }
   if (cmd === 'agent_extensions_manage') {
@@ -183,6 +184,15 @@ mockIPC((cmd, args) => {
     if (window.fixtureFailNativeClipboard) throw new Error('fixture native clipboard unavailable');
     return navigator.clipboard.writeText(args.text);
   }
+  if (cmd === 'summarize_ecode_project_for_agent') return {
+    ecode_dir: args.ecodeDir, summary: '订单工程', support_libraries: [], skipped_module_file_count: 1,
+    assemblies: Array.from({ length: 80 }, (_, i) => '模块' + i),
+    source_files: [{ path: args.ecodeDir + '/订单.epl', relative_path: '订单.epl', assembly: '订单',
+      support_libraries: [], subprograms: [{ name: '提交', line: 42, calls: [] }] }],
+    windows: [{ path: 'W.xml', relative_path: 'W.xml', content: { format: 'epackager-xml', name: 'W',
+      controls: [{ name: '提交按钮', type: '按钮', events: [{ name: '单击', handler: '订单::提交' }] }],
+    } }],
+  };
   if (cmd === 'list_workspace_directory') {
     window.fixtureLists = [...(window.fixtureLists ?? []), args];
     if (window.fixtureDirectoryFailure) throw new Error('fixture 目录暂时不可读');
@@ -259,6 +269,7 @@ await useChatStore.persist.rehydrate();
 useSettingsStore.setState({ petEnabled: false, approveSourceEdits: true });
 window.fixtureSettings = useSettingsStore;
 window.fixtureChat = useChatStore;
+window.fixtureExecution = await import('${sourceRoot}/services/agent/execution-store');
 window.fixtureFormatBalance = (await import('${sourceRoot}/lib/account-balance')).formatBalance;
 window.fixtureAccountStore = (await import('${sourceRoot}/stores/deepseek-account')).useDeepSeekAccount;
 window.fixtureFlushChat = (await import('${sourceRoot}/stores/chat-storage')).flushChatStorage;
@@ -547,6 +558,41 @@ try {
   await page.getByRole("button", { name: "关闭设置", exact: true }).click();
   await page.getByRole("dialog", { name: "设置", exact: true }).waitFor({ state: "hidden" });
   console.log("PASS empty-chat setup guidance opens the model settings");
+  const inspectShortcut = page.getByRole("button", { name: "检查工程 · 只读" });
+  const draft = page.getByRole("textbox", { name: "消息输入框", exact: true });
+  const modelStatus = page.getByRole("region", { name: "开始前设置" });
+  const initialModel = await page.evaluate(() => {
+    const { profiles, activeProfileId } = window.fixtureSettings.getState();
+    const profile = { ...profiles[0], id: "fixture-api", authMode: "api-key", envKey: "", credentialConfigured: false, baseUrl: "https://model.invalid", model: "fixture", models: [{ id: "fixture" }] };
+    window.fixtureSettings.setState({ profiles: [...profiles, profile], activeProfileId: profile.id });
+    return { profiles, activeProfileId };
+  });
+  await modelStatus.getByText("需要配置凭据", { exact: true }).waitFor();
+  const changeFixtureModel = patch => page.evaluate(patch => window.fixtureSettings.setState(({ profiles }) => ({
+    profiles: profiles.map(profile => profile.id === "fixture-api" ? { ...profile, ...patch } : profile),
+  })), patch);
+  await changeFixtureModel({ model: "local", models: [{ id: "fixture" }, { id: "local", baseUrl: "http://127.0.0.1:8080" }] });
+  await modelStatus.getByText("本地免密", { exact: true }).waitFor();
+  await changeFixtureModel({ model: "fixture", envKey: "MISSING_KEY" });
+  await modelStatus.getByText("环境变量未设置", { exact: true }).waitFor();
+  await page.evaluate(() => { window.fixtureEnvConfigured = true; });
+  await changeFixtureModel({ envKey: "CONFIGURED_KEY" });
+  await modelStatus.getByText("环境变量已设置，未验证", { exact: true }).waitFor();
+  await changeFixtureModel({ credentialConfigured: true, envKey: "" });
+  await modelStatus.getByText("凭据已配置，未验证", { exact: true }).waitFor();
+  await page.evaluate(state => window.fixtureSettings.setState(state), initialModel);
+  await inspectShortcut.click();
+  assert.match(await draft.inputValue(), /只读分析/);
+  assert.equal(await page.evaluate(() => window.fixtureRequests.length), 0, "inspection shortcut only fills the draft");
+  const readOnly = page.getByText("本次检查只读", { exact: false });
+  await readOnly.waitFor();
+  await draft.fill("保留自定义检查");
+  await page.getByRole("button", { name: "生成窗口", exact: true }).click();
+  assert.equal(await draft.inputValue(), "保留自定义检查");
+  assert.equal(await page.evaluate(() => window.fixtureRequests.length), 0, "a nonempty draft blocks shortcut replacement");
+  assert(await readOnly.isVisible());
+  await draft.fill("");
+  await readOnly.waitFor({ state: "detached" });
   await page.getByRole("button", { name: "分析编译错误", exact: true }).click();
   const composerInput = page.getByRole("textbox", { name: "消息输入框", exact: true });
   assert.match(await composerInput.inputValue(), /最新易语言编译日志/);
@@ -1851,6 +1897,8 @@ try {
     .getByRole("button", { name: "添加与快捷操作", exact: true })
     .click();
   await page.getByRole("menuitem").filter({ hasText: "添加文件" }).click();
+  await page.getByRole("button", { name: "生成窗口", exact: true }).click();
+  assert.equal(await page.getByRole("button", { name: "移除附件 示例.ec", exact: true }).count(), 1, "quick tasks must preserve attached files");
   await page
     .getByRole("button", { name: "移除附件 示例.ec", exact: true })
     .click();
@@ -1897,7 +1945,54 @@ try {
     assert(toolNames.includes(name), "automatic coding must provide " + name);
   assert.equal(await input.inputValue(), "");
   console.log(
-    "PASS compact autosizing at 960/1120/1280/1366px, aligned compact model menu, automatic tools, model persistence/keyboard, file actions and IME",
+  );
+  const standardTools = await page.evaluate(() => window.fixtureRequests[0].tools.map(tool => tool.function?.name ?? tool.name));
+  assert(standardTools.includes("save_text_file"), "the initial session mode includes project-writing tools");
+  await page.getByRole("button", { name: "新建任务", exact: true }).click();
+  await modelStatus.getByText("连接已验证", { exact: true }).waitFor();
+  const requestStart = await page.evaluate(() => window.fixtureRequests.length);
+  await inspectShortcut.click();
+  await draft.press("Enter");
+  await page.waitForFunction(start => window.fixtureRequests.length === start + 1, requestStart);
+  const projectCheckTools = await page.evaluate(() => window.fixtureRequests.at(-1).tools.map(tool => tool.function?.name ?? tool.name));
+  assert(!projectCheckTools.includes("save_text_file"), "the sent project check is read-only");
+  await readOnly.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "发送消息", exact: true }).waitFor();
+  await draft.fill("继续普通会话");
+  await draft.press("Enter");
+  await page.waitForFunction(start => window.fixtureRequests.length === start + 2, requestStart);
+  const restoredTools = await page.evaluate(() => window.fixtureRequests.at(-1).tools.map(tool => tool.function?.name ?? tool.name));
+  assert(restoredTools.includes("save_text_file"), "the next send restores the original session mode");
+  await page.getByRole("button", { name: "发送消息", exact: true }).waitFor();
+
+  const beforeRecovery = await page.evaluate(async () => {
+    const state = window.fixtureChat.getState();
+    const sessionId = state.activeSessionId;
+    const { messages } = state.sessions.find(session => session.id === sessionId);
+    const check = messages.find(message => message.agentTrace?.readOnlyCheck);
+    const latest = messages.at(-1).agentTrace;
+    state.setAgentTrace(sessionId, check.id, {
+      ...check.agentTrace, outcome: "aborted",
+      subagents: [{ name: "工程检查", parent: "main", status: "aborted", prompt: "只读核对工程依赖",
+        description: "检查依赖", startedAt: check.agentTrace.startedAt, toolCallCount: 0 }],
+    });
+    await window.fixtureExecution.writeExecutionSnapshot({
+      version: 1, sessionId, runId: "newer-run", goal: latest.goal, conversation: messages,
+      trace: { ...latest, outcome: "aborted" }, state: "interrupted", journal: {},
+    });
+    return window.fixtureRequests.length;
+  });
+  await page.getByRole("button", { name: "从执行检查点恢复", exact: true }).click();
+  await page.getByText("这条消息的执行检查点已被替换，无法恢复。", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.fixtureRequests.length), beforeRecovery, "a stale checkpoint must not start another task");
+  await page.evaluate(() => window.fixtureExecution.clearExecutionSnapshot(window.fixtureChat.getState().activeSessionId));
+  await page.getByRole("button", { name: "按当前状态恢复此子任务", exact: true }).click();
+  await page.waitForFunction(start => window.fixtureRequests.length === start + 1, beforeRecovery);
+  const recoveryTools = await page.evaluate(() => window.fixtureRequests.at(-1).tools.map(tool => tool.function?.name ?? tool.name));
+  assert(recoveryTools.includes("read_file") && !recoveryTools.includes("save_text_file"), "child recovery must inherit the read-only check");
+  await page.getByRole("button", { name: "发送消息", exact: true }).waitFor();
+  console.log(
+    "PASS compact autosizing at 960/1120/1280/1366px, aligned compact model menu, automatic tools, one-shot read-only project check, model persistence/keyboard, file actions and IME",
   );
   await page.evaluate(() => {
     window.fixtureStreamMode = true;
@@ -3221,6 +3316,28 @@ try {
     0,
     "final answer must not be duplicated inside the process",
   );
+  // An unrelated project stopped at preflight. Its original input was not sent to ECL.
+  await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const trace = structuredClone(window.fixtureComplexTrace);
+    const name = "finish_project_closed_loop";
+    trace.steps.push({
+      index: 4, assistantText: "", startedAt: Date.now(), endedAt: Date.now(), finishReason: "tool_call",
+      toolCalls: [{ id: "preflight", name, arguments: { ecode_dir: "D:/fixture/订单.ecode" } }],
+      toolResults: [{
+        toolCallId: "preflight", toolName: name, ok: true, durationMs: 1,
+        content: { stage: "preflight", success: false, build: null, source_path: "D:/fixture/未送编.e" },
+      }],
+    });
+    state.updateMessage(state.activeSessionId, window.fixtureComplexId, { agentTrace: trace });
+  });
+  const preflightRow = verificationReceipt.getByRole("group", { name: "D:/fixture/订单.ecode" });
+  await preflightRow.waitFor();
+  assert.match(await preflightRow.textContent(), /预检失败，未回包、未编译/);
+  assert.doesNotMatch(await preflightRow.textContent(), /编译源|最近一次构建成功/);
+  const compiledRow = verificationReceipt.getByRole("group", { name: "D:/fixture/登录窗口.e" });
+  assert.match(await compiledRow.textContent(), /最近一次构建成功/);
+  assert.match(await compiledRow.textContent(), /源哈希 111111111111/);
   // A second edit of a previously read path must invalidate its disk cache.
   for (const edit of [1, 2]) {
     await page.evaluate((edit) => {
@@ -3746,6 +3863,17 @@ try {
   console.log(
     "PASS conversation rename/export/copy fallback, workspace persistence/files/errors, terminal lifecycle and native browser visibility contracts",
   );
+  await workbench.getByRole("button", { name: "工程概览", exact: true }).click();
+  const overview = workbench.getByRole("region", { name: "工程概览" });
+  await overview.getByRole("button", { name: "刷新工程概览" }).click();
+  await overview.getByText(/影响关系范围受限.*模块源码已跳过/).waitFor();
+  const list = overview.locator(".overview-content");
+  assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === "auto"), "long project maps scroll inside the workspace");
+  await overview.getByRole("button", { name: "提交 → 订单.epl:42" }).click();
+  await workbench.getByRole("tab", { name: "代码", selected: true }).waitFor();
+  await page.waitForFunction(() => window.fixtureReads.some(r => r.filePath.endsWith("/订单.epl") && r.startLine === 42 && r.startChar === null));
+  await workbench.getByRole("tab", { name: "开始", exact: true }).click();
+  console.log("PASS project overview coverage, scrolling and handler line navigation");
   await page.evaluate(() => {
     window.fixtureStreamMode = true;
     window.fixturePendingRequest = null;

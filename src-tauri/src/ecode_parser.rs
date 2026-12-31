@@ -410,7 +410,15 @@ fn should_publish_compile(
     status_ok && source_unchanged && output_is_valid_pe
 }
 
-fn hash_nonempty_pe_file(path: &Path) -> Result<String, String> {
+pub(crate) fn first_ecl_error(output: &std::process::Output) -> Option<EclDiagnostic> {
+    let stdout = decode_tool_output_with_preference(&output.stdout, true);
+    let stderr = decode_tool_output_with_preference(&output.stderr, true);
+    ecl_diagnostics::parse(&stdout, &stderr)
+        .into_iter()
+        .find(|d| d.severity == "error")
+}
+
+pub(crate) fn hash_nonempty_pe_file(path: &Path) -> Result<String, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path)
         .map_err(|err| format!("读取构建产物失败 {}：{}", path.display(), err))?;

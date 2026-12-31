@@ -1,7 +1,4 @@
-import {
-  JINGYI_ITEMS,
-  type JingyiSearchItem,
-} from "@/services/agent/knowledge/jingyi-data";
+import type { JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
 
 type FeatureExtractionPipeline = (
   input: string,
@@ -58,18 +55,10 @@ function vectorText(item: JingyiSearchItem): string {
     .join(" ");
 }
 
-function indexableItems(): JingyiSearchItem[] {
-  return JINGYI_ITEMS;
-}
-
 function currentItemKey(item: JingyiSearchItem): string {
   return `${item.category}:${item.name}:${item.return_type}:${item.signature}`;
 }
 
-function hydratePrebuiltItem(item: JingyiSearchItem): JingyiSearchItem {
-  const current = JINGYI_ITEMS.find((entry) => currentItemKey(entry) === currentItemKey(item));
-  return current ? { ...item, ...current } : { ...item, class_name: item.class_name ?? "" };
-}
 
 async function getExtractor(): Promise<FeatureExtractionPipeline> {
   if (!extractorPromise && Date.now() < extractorRetryAt) throw extractorError;
@@ -128,10 +117,10 @@ function cosineNormalized(left: Float32Array, right: Float32Array): number {
 }
 
 async function buildIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }>> {
-  const prebuilt = await loadPrebuiltIndex();
+  const { JINGYI_ITEMS: items } = await import("@/services/agent/knowledge/jingyi-data");
+  const prebuilt = await loadPrebuiltIndex(items);
   if (prebuilt) return prebuilt;
 
-  const items = indexableItems();
   const entries: Array<{ item: JingyiSearchItem; vector: Float32Array }> = [];
 
   for (let start = 0; start < items.length; start += BATCH_SIZE) {
@@ -145,12 +134,22 @@ async function buildIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Flo
   return entries;
 }
 
-async function loadPrebuiltIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }> | null> {
+async function loadPrebuiltIndex(items: JingyiSearchItem[]): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }> | null> {
   try {
     const response = await fetch(PREBUILT_INDEX_PATH, { cache: "force-cache" });
     if (!response.ok) return null;
     const index = (await response.json()) as PrebuiltVectorIndex;
     if (!Array.isArray(index.items)) return null;
+
+    const byKey = new Map<string, JingyiSearchItem>();
+    for (const entry of items) {
+      const key = currentItemKey(entry);
+      if (!byKey.has(key)) byKey.set(key, entry);
+    }
+    const hydratePrebuiltItem = (item: JingyiSearchItem): JingyiSearchItem => {
+      const current = byKey.get(currentItemKey(item));
+      return current ? { ...item, ...current } : { ...item, class_name: item.class_name ?? "" };
+    };
 
     if (index.vector_file && index.vector_encoding === "int8_symmetric") {
       const vectorResponse = await fetch(`/models/${index.vector_file}`, { cache: "force-cache" });

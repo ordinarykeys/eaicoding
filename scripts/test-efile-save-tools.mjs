@@ -144,9 +144,8 @@ test('new code and GUI generation keep configured defaults and explicit outputs'
 test('environment context distinguishes new generation from existing in-place saves', () => {
   const text = api.renderEasyLanguageEnvironment({ root: 'D:/e', root_source: 'bundled', exists: false, sync_source: null }, { generateDir: 'D:/new', compileDir: 'D:/exe' });
   assert.match(text, /源码生成目录：D:\/new（仅新建程序使用）/);
-  assert.match(text, /已有 \.e 回编：默认按原路径原名原位覆盖/);
-  assert.match(text, /Git 恢复/);
-  assert.match(text, /仅用户明确另存/);
+  assert.match(text, /回包前.*原件.*副本/);
+  assert.doesNotMatch(text, /可用 Git 恢复/);
 });
 
 try {

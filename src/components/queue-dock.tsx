@@ -13,6 +13,7 @@ export interface QueuedMessage {
   files: string[];
   images?: ChatImage[];
   origin?: "workflow";
+  readOnlyCheck?: boolean;
   workflowWake?: boolean;
   timelineControlId?: string;
   timelineGoal?: GoalRef | null;
@@ -60,7 +61,7 @@ export function QueueDock({ items, running, onSend, onEdit, onRemove }: {
             }} /> : <>
             {item.files.length > 0 && <span className="composer-queue-files">{item.files.map(path => <span key={path}><File size={14} />{path.split(/[\\/]/).pop()}</span>)}</span>}
             {!!item.images?.length && <ImageAttachments images={item.images} compact />}
-            <span className="composer-queue-preview">{item.text || (item.images?.length ? "图片附件" : "")}</span>
+            <span className="composer-queue-preview">{item.readOnlyCheck && "[只读] "}{item.text || (item.images?.length ? "图片附件" : "")}</span>
           </>}
           <div className="composer-queue-actions">
             {edit?.id === item.id ? <>
@@ -69,7 +70,7 @@ export function QueueDock({ items, running, onSend, onEdit, onRemove }: {
             </> : <>
               <button type="button" aria-label="编辑排队消息" disabled={Boolean(busy)} onClick={() => setEditing({ id: item.id, text: item.text })}><QueueEditIcon size={14} /></button>
               <button type="button" aria-label="取消排队消息" disabled={Boolean(busy)} onClick={() => onRemove(item.id)}><QueueTrashIcon size={14} /></button>
-              <button type="button" aria-label={running ? "插话发送排队消息" : "发送排队消息"} disabled={Boolean(busy)} onClick={async () => {
+              <button type="button" aria-label={running ? "插话发送排队消息" : "发送排队消息"} disabled={Boolean(busy) || (running && item.readOnlyCheck)} onClick={async () => {
                 setBusy(item.id);
                 try { await onSend(item); } finally { setBusy(null); }
               }}><QueueSendIcon /></button>

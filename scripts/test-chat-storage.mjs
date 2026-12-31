@@ -231,6 +231,81 @@ test('legacy monolithic v3 migration derives workspaces and preserves archive an
   }
 });
 
+test('creating a session during hydration cannot delete unread conversations', async () => {
+  const store = api.useChatStore;
+  store.setState({ sessions: [], activeSessionId: null, workspaces: [] });
+  await api.flushChatStorage();
+  await api.splitChatJsonStorage.setItem(CHAT, envelope([session('unread')], 'unread', ['D:/old']));
+  const gate = block('get', sessionKey('unread'));
+  const loading = store.persist.rehydrate();
+  await gate.entered;
+  let next, saving;
+  try {
+    next = store.getState().createSession('new', 'D:/new');
+    let saved = false;
+    saving = api.flushChatStorage().then(() => { saved = true; });
+    await turn();
+    assert.equal(saved, false, 'exit must not report a successful save while hydration is blocked');
+    assert.deepEqual(raw(INDEX).sessionIds, ['unread']);
+    assert.ok(raw(sessionKey('unread')));
+  } finally { gate.release(); await loading; }
+  assert.equal(store.getState().activeSessionId, next);
+  assert.deepEqual(store.getState().sessions.map(item => item.id), [next, 'unread']);
+  await saving;
+  assert.deepEqual(raw(INDEX).sessionIds, [next, 'unread']);
+  assert.deepEqual(raw(INDEX).workspaces, ['D:/new', 'D:/old']);
+});
+
+test('chat startup reports failed reads and shares a single explicit retry', async () => {
+  const { persist } = api.useChatStore;
+  const read = api.idbStorage.getItem;
+  api.useChatStore.setState({ sessions: [], activeSessionId: null, workspaces: [] });
+  await api.flushChatStorage();
+  await api.splitChatJsonStorage.setItem(CHAT, envelope([session('previous')]));
+  try {
+    api.idbStorage.getItem = async () => { throw new Error('startup read failed'); };
+    const loading = persist.rehydrate();
+    await assert.rejects(api.waitForChatHydration(), /startup read failed/);
+    await loading;
+    await assert.rejects(api.waitForChatHydration(), /startup read failed/);
+    await assert.rejects(api.waitForChatHydration(persist.rehydrate), /startup read failed/);
+    assert.equal(persist.hasHydrated(), false);
+    const id = api.useChatStore.getState().createSession('deferred');
+    assert.deepEqual(raw(INDEX).sessionIds, ['previous']);
+    api.idbStorage.getItem = read;
+    const gate = block('get', sessionKey('previous'));
+    let attempts = 0;
+    const retry = () => { attempts++; return persist.rehydrate(); };
+    const first = api.waitForChatHydration(retry);
+    await gate.entered;
+    const second = api.waitForChatHydration(retry);
+    gate.release();
+    await Promise.all([first, second]);
+    assert.equal(attempts, 1);
+    assert.equal(persist.hasHydrated(), true);
+    await api.flushChatStorage();
+    assert.deepEqual(raw(INDEX).sessionIds, [id, 'previous']);
+    await api.waitForChatHydration(retry);
+    assert.equal(attempts, 1);
+  } finally { api.idbStorage.getItem = read; }
+});
+
+test('failed hydration rejects flushes until a successful retry saves deferred changes', async () => {
+  const store = api.useChatStore;
+  const read = api.idbStorage.getItem;
+  try {
+    api.idbStorage.getItem = async () => { throw new Error('fixture read failed'); };
+    await store.persist.rehydrate();
+    const id = store.getState().createSession('retry');
+    await assert.rejects(api.flushChatStorage(), /fixture read failed/);
+    assert.equal(raw(INDEX), null);
+    api.idbStorage.getItem = read;
+    await store.persist.rehydrate();
+    await api.flushChatStorage();
+    assert.equal(raw(sessionKey(id)).id, id);
+  } finally { api.idbStorage.getItem = read; }
+});
+
 let passed = 0;
 try {
   await build({ absWorkingDir: root, bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'error', outfile: path.join(temp, 'fixture.mjs'), tsconfig: path.join(root, 'tsconfig.json'), stdin: { resolveDir: root, sourcefile: 'chat-storage-fixture.ts', loader: 'ts', contents: [

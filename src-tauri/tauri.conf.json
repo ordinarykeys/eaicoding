@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run prepare:installer && npm run build",
+    "beforeBuildCommand": "npm run build:cli -- --release && npm run prepare:installer && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -63,6 +63,7 @@
     "resources": {
       "resources/eagent-tools": "eagent-tools",
       "target/model-runtime": "model-runtime",
+      "target/bin": "bin",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../third_party/7zip": "licenses/7zip"
     },

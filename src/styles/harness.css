@@ -195,6 +195,15 @@
 .workbench-files, .workbench-code, .workspace-terminal, .workspace-browser { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .workbench-code > .document-preview { position: relative; width: 100%; min-width: 0; max-width: none; border-left: 0; box-shadow: none; }
 .workbench-code > .document-preview > .document-resize { display: none; }
+.workbench-project-overview { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.overview-content { font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.overview-content h3 { margin: 16px 0 6px; font-weight: 600; }
+.overview-content p, .overview-content small { color: var(--muted-foreground); margin-top: 6px; }
+.overview-content > div, .overview-content details { padding: 6px 0; border-bottom: .5px solid var(--border); }
+.overview-content summary, .overview-content button { cursor: pointer; }
+.overview-content summary svg { display: inline; vertical-align: middle; }
+.overview-content button { display: block; max-width: 100%; color: var(--primary); text-align: left; overflow-wrap: anywhere; }
+.overview-content button:hover { text-decoration: underline; }
 .workbench-file-toolbar { display: flex; align-items: center; gap: 4px; height: 40px; flex: none; padding: 0 8px; border-bottom: .5px solid var(--border); }
 .workbench-file-toolbar > span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; color: var(--muted-foreground); direction: rtl; text-align: left; }
 .workbench-file-filter { flex: none; margin: 10px; height: 32px; border: .5px solid var(--border); border-radius: 5px; padding: 0 10px; outline: none; font-size: 12px; }
