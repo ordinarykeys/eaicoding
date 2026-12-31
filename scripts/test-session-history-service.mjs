@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -9,8 +9,9 @@ import { build } from 'esbuild';
 // filesystem algorithm is reimplemented here; Rust owns those integration tests.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureKey = Symbol.for('eaicoding.test.session-history-service');
-const previousGlobal = Object.getOwnPropertyDescriptor(globalThis, fixtureKey);
-const fixtureRef = "const fixture = globalThis[Symbol.for('eaicoding.test.session-history-service')];";
+const fixtureInstances = new Map();
+globalThis[fixtureKey] = fixtureInstances;
+const fixtureRef = "const fixture = globalThis[Symbol.for('eaicoding.test.session-history-service')]?.get(new URL(import.meta.url).hash);";
 const replacements = new Map([
   ['@tauri-apps/api/core', fixtureRef + ' export const invoke = (command, args) => fixture.invoke(command, args);'],
   ['@tauri-apps/plugin-dialog', "export const open = () => { throw new Error('Unexpected native dialog'); }; export const save = open;"],
@@ -37,10 +38,6 @@ const compiled = await build({
 });
 const moduleUrl = 'data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].contents).toString('base64');
 let fixtureSequence = 0;
-after(() => {
-  if (previousGlobal) Object.defineProperty(globalThis, fixtureKey, previousGlobal);
-  else delete globalThis[fixtureKey];
-});
 
 function deferred() {
   let resolve;
@@ -127,8 +124,9 @@ async function fixture() {
       env.events.push({ command, phase: 'end' }); return copy(result);
     } catch (error) { env.events.push({ command, phase: 'error' }); throw error; }
   };
-  globalThis[fixtureKey] = env;
-  const api = await import(moduleUrl + '#fixture-' + ++fixtureSequence);
+  const moduleId = '#fixture-' + ++fixtureSequence;
+  fixtureInstances.set(moduleId, env);
+  const api = await import(moduleUrl + moduleId);
   return { env, api };
 }
 async function ready(id = 'session') {
