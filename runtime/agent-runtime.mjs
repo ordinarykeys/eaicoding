@@ -145,8 +145,10 @@ export class AgentRuntime {
     if (!skill) throw new Error('技能不存在或未启用：' + input.name);
     const candidate = path.resolve(skill.directory, input.resource ?? 'SKILL.md');
     if (!within(candidate, skill.directory)) throw new Error('技能资源超出技能目录');
-    const target = await realpath(candidate);
-    if (!within(target, skill.directory)) throw new Error('技能资源超出技能目录');
+    const [root, target] = await Promise.all([realpath(skill.directory), realpath(candidate)]);
+    // Compare canonical paths so legitimate Windows 8.3 aliases remain inside
+    // their skill root, while a link that resolves outside still fails closed.
+    if (!within(target, root)) throw new Error('技能资源超出技能目录');
     if ((await stat(target)).size > MAX_TEXT) throw new Error('技能资源超过 120 KB，请分拆资源');
     const content = await readFile(target, 'utf8');
     if (content.includes(String.fromCharCode(0))) throw new Error('技能资源是二进制文件');
