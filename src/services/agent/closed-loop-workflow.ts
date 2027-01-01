@@ -68,6 +68,7 @@ export interface ClosedLoopWorkflowInput {
 }
 
 export interface ClosedLoopFinishInput {
+  chooseOutput?: (dir: string, path: string) => Promise<string>;
   signal?: AbortSignal;
   workflowId?: string | null;
   workflowStatePath?: string | null;
@@ -1073,6 +1074,8 @@ export async function finishProjectClosedLoopWorkflow(
     };
   }
 
+  const proposed = input.sourceOutputPath?.trim() || generatedSourcePathFor(ecodeDir, workflowId, state?.sourcePath || ecodeDir);
+  const sourceOutputPath = input.chooseOutput ? await input.chooseOutput(ecodeDir, proposed) : proposed;
   const build = await stage(
     logs,
     "build_ecode_project",
@@ -1083,7 +1086,7 @@ export async function finishProjectClosedLoopWorkflow(
       ecodeDir,
       modulePaths,
       staticLink,
-      sourceOutputPath: input.sourceOutputPath ?? null,
+      sourceOutputPath,
       exeOutputPath: input.exeOutputPath ?? null,
       sourceHint: state?.sourcePath || ecodeDir,
       signal: input.signal,

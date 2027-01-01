@@ -8,9 +8,8 @@ import { startSessionCacheMaintenance } from '@/services/session-maintenance';
 import { assertModelImageInput } from "@/services/llm/image-content";
 import { TrajectoryView } from "@/components/trajectory-view";
 import { TurnReview } from "@/components/turn-review";
-import { McpAppViewer } from "@/components/mcp-app-viewer";
 import { turnChanges } from "@/lib/turn-changes";
-import { buildAgentVerificationReceipt } from "@/lib/agent-verification";
+import { ProjectDelivery } from "@/components/project-delivery";
 import "@/styles/code-work.css";
 import "@/styles/mcp-apps.css";
 import { WorkspacePane, type WorkspaceTab } from "@/components/workspace-pane";
@@ -19,7 +18,9 @@ import { copyText } from "@/lib/clipboard";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Fragment,
+  lazy,
   memo,
+  Suspense,
   useRef,
   useEffect,
   useLayoutEffect,
@@ -58,16 +59,15 @@ import { DocumentPreview } from "@/components/document-preview";
 import { DocumentPreviewContext, documentLanguage, fileName, isTextPath, type PreviewDocument } from "@/components/document-preview-context";
 import { isWorkspaceDeletionInProgress, useChatStore, useActiveSession } from "@/stores/chat";
 import { getDefaultWorkspace } from "@/services/default-workspace";
-import { flushChatStorage, setChatPersistThrottling } from "@/stores/chat-storage";
+import { flushChatStorage, setChatPersistThrottling, waitForChatHydration } from "@/stores/chat-storage";
 import { useSettingsStore } from "@/stores/settings";
-import { startAgentRun } from "@/services/agent/runner";
+import type { AgentRunHandle } from "@/services/agent/runner";
 import { createSubagentRecoveryPrompt } from '@/services/agent/subagents';
 import { WorkflowDialogs, WorkflowStatus } from "@/components/workflow";
-import { TimelineProgress, TimelinePanel } from "@/components/timeline";
+import { ModelConnectionStatus } from "@/components/model-connection-status";
 import { ToolApprovalDialog } from "@/components/tool-approval";
 import { SessionRollbackDialog } from '@/components/session-rollback-dialog';
 import { acknowledgeHistoryRestore, captureSessionCheckpoint, hasInterruptedHistory, loadPendingHistoryRestores, restoreSessionHistory, sealSessionHistory, serializeHistory, settledHistorySession, type HistoryContext } from '@/services/session-history';
-import { compactSession } from "@/services/agent/manual-compaction";
 import { claimSessionActivity, isSessionBusy } from "@/services/agent/session-activity";
 import { finishGoalRun, getSessionWorkflow, getGoalActivation, isPlanMode, isGoalRoundClaimCurrent, stopGoalContinuation, resumeGoal, createGoal, enterPlanMode } from "@/services/workflow/session";
 import type { GoalRef, GoalRoundClaim } from "@/services/workflow/types";
@@ -99,6 +99,10 @@ import type {
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
+const McpAppViewer = lazy(() => import("@/components/mcp-app-viewer").then(m => ({ default: m.McpAppViewer })));
+const TimelineProgress = lazy(() => import("@/components/timeline").then(m => ({ default: m.TimelineProgress })));
+const TimelinePanel = lazy(() => import("@/components/timeline").then(m => ({ default: m.TimelinePanel })));
+
 // ---------------------------------------------------------------------------
 // Top-level component
 // ---------------------------------------------------------------------------
@@ -110,7 +114,7 @@ interface ChatViewProps {
   settingsOpen?: boolean;
 }
 
-interface ComposerDraft { text: string; files: string[]; images: ChatImage[] }
+interface ComposerDraft { text: string; files: string[]; images: ChatImage[]; readOnlyCheck?: boolean }
 const EMPTY_DRAFT: ComposerDraft = { text: "", files: [], images: [] };
 
 export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, settingsOpen = false }: ChatViewProps) {
@@ -158,7 +162,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   // A run and its inbox belong to one conversation, including while hidden.
   const runs = useRef(new Map<string, {
     status: string | null;
-    handle: ReturnType<typeof startAgentRun> | null;
+    handle: AgentRunHandle | null;
     accountRequest: boolean;
     config: LLMConfig | null;
     cancelled: boolean;
@@ -187,6 +191,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   const historyReady = useRef(false);
   const [historyRecoveryError, setHistoryRecoveryError] = useState('');
   const [historyRecoveryAttempt, setHistoryRecoveryAttempt] = useState(0);
+  const [historyRetrying, setHistoryRetrying] = useState(false);
   const [historyRecovered, setHistoryRecovered] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
   const draftsRef = useRef(drafts);
@@ -202,15 +207,13 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     let stopped = false; historyReady.current = false; setHistoryRecovered(false);
     const recover = async () => {
       try {
-        if (!useChatStore.persist.hasHydrated()) await new Promise<void>(resolve => {
-          const unsubscribe = useChatStore.persist.onFinishHydration(() => { unsubscribe(); resolve(); });
-          if (useChatStore.persist.hasHydrated()) { unsubscribe(); resolve(); }
-        });
+        await waitForChatHydration(historyRecoveryAttempt ? useChatStore.persist.rehydrate : undefined);
+        if (stopped) return;
         await serializeHistory(async () => {
           const pending = await loadPendingHistoryRestores();
           if (stopped) return;
           for (const receipt of pending) {
-            await flushChatStorage();
+            // Replacing the session enqueues a fresh write even if the last flush failed.
             const restored = settledHistorySession(receipt.session);
             if (!useChatStore.getState().replaceSession(receipt.sessionId, restored)) useChatStore.setState(state => ({ sessions: [{ ...restored, permissionMode: 'read-only' }, ...state.sessions], activeSessionId: state.activeSessionId ?? restored.id }));
             stopGoalContinuation(receipt.sessionId);
@@ -221,7 +224,12 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
           }
         });
         if (!stopped) { historyReady.current = true; setHistoryRecovered(true); setHistoryRecoveryError(''); }
-      } catch (error) { if (!stopped) setHistoryRecoveryError(error instanceof Error ? error.message : String(error)); }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        if (!stopped) setHistoryRecoveryError(useChatStore.persist.hasHydrated() ? reason : `会话读取失败：${reason}`);
+      } finally {
+        if (!stopped) setHistoryRetrying(false);
+      }
     };
     void recover();
     return () => { stopped = true; historyReady.current = false; };
@@ -239,7 +247,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   const attachedImages = drafts[draftKey]?.images ?? [];
   const importingImages = imageImports.current.has(draftKey);
   const setInput = useCallback((text: string) => updateDrafts(previous => ({ ...previous,
-    [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), text },
+    [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), text, readOnlyCheck: !!text && previous[draftKey]?.readOnlyCheck },
   })), [draftKey, updateDrafts]);
   const setAttachedFiles = useCallback((value: string[] | ((files: string[]) => string[])) => updateDrafts(previous => ({ ...previous,
     [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), files: typeof value === "function" ? value(previous[draftKey]?.files ?? []) : value },
@@ -261,12 +269,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   const [previewWidth, setPreviewWidth] = useState(520);
   const { rootRef: scrollRootRef, contentRef: scrollContentRef, showLatest, toLatest } = useChatScroll(activeSessionId, session?.messages);
   const accountSignedIn = useDeepSeekAccount(s => s.view.signedIn);
-  const profiles = useSettingsStore(s => s.profiles);
-  const activeProfileId = useSettingsStore(s => s.activeProfileId);
-  const selectedProfile = profiles.find(profile => profile.id === activeProfileId) ?? profiles[0];
-  const modelReady = accountSignedIn || Boolean(selectedProfile?.authMode === "api-key"
-    && selectedProfile.models?.some(model => model.id === selectedProfile.model)
-    && (selectedProfile.credentialConfigured || selectedProfile.envKey?.trim()));
+
   useEffect(() => {
     if (accountSignedIn) return;
     for (const run of runs.current.values()) {
@@ -284,6 +287,16 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   }, [activeSessionId]);
   const historyCount = historyWindow.sessionId === activeSessionId ? historyWindow.count : 140;
   const virtualMessages = useVirtualWindow(visibleMessages, historyCount);
+  const turnCheckpoints = useMemo(() => {
+    const checkpoints = new Map<string, ChatMessage>();
+    session?.messages.forEach((message, index, messages) => {
+      const previous = messages[index - 1];
+      if (message.role === "assistant" && previous?.role === "user" && previous.historyCheckpointId && previous.contextOrigin !== "runtime") {
+        checkpoints.set(message.id, previous);
+      }
+    });
+    return checkpoints;
+  }, [session?.messages]);
   const historyAnchor = useRef<{ sessionId: string; top: number; height: number } | null>(null);
   const loadEarlierMessages = () => {
     const viewport = scrollRootRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]');
@@ -479,6 +492,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     sessionId?: string;
     resumeSnapshot?: ExecutionSnapshot;
     source?: "human" | "goal" | "runtime";
+    readOnlyCheck?: boolean;
     goalRound?: GoalRoundClaim;
     timelineControlId?: string;
     timelineGoal?: GoalRef | null;
@@ -500,7 +514,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     let superseded = false;
     const timelineToolBase = useChatStore.getState().sessions.find(item => item.id === sid)?.timeline?.toolCount ?? 0;
     // Lock before awaiting configuration: only this conversation becomes busy.
-    const run = { status: "正在思考" as string | null, handle: null as ReturnType<typeof startAgentRun> | null,
+    const run = { status: options.readOnlyCheck ? "只读检查工程 · 正在思考" : "正在思考" as string | null, handle: null as AgentRunHandle | null,
       accountRequest: false, config: null as LLMConfig | null, cancelled: false, settling: false, admitted: false,
       admission: undefined as Promise<void> | undefined, timelineControlId: options.timelineControlId, timelineGoal: options.timelineGoal, cancelFrame: () => {} };
     runs.current.set(sid, run);
@@ -537,7 +551,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
       validateImageBatch(images);
       assertModelImageInput(config, images);
       run.config = config;
-      await flushChatStorage();
+      const [{ startAgentRun }] = await Promise.all([import("@/services/agent/runner"), flushChatStorage()]);
       if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
       const userContent = messageWithFiles(text, files);
       const beforeSession = useChatStore.getState().sessions.find(item => item.id === sid)!;
@@ -584,7 +598,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
       const history = (sessionSnapshot?.messages ?? []).filter(message => message.id !== assistantMsgId).slice(0, -1);
       recordTimelineActivity(sid, { running: true });
       const handle = startAgentRun({
-        config, mode: isPlanMode(getSessionWorkflow(sid)) ? "plan" : "agent", source: options.source ?? "human", goalRound: options.goalRound,
+        config, mode: options.readOnlyCheck ? "read-only" : isPlanMode(getSessionWorkflow(sid)) ? "plan" : "agent", source: options.source ?? "human", goalRound: options.goalRound,
         userInput: userContent, userImages: images, history, sessionId: sid, workspaceRoot: runWorkspace, allowDialog: true, resumeSnapshot: options.resumeSnapshot,
         approveSourceEdits: useSettingsStore.getState().approveSourceEdits, unifiedToolApproval: true,
         onApprovalRequest: (request, signal) => {
@@ -604,7 +618,8 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
         },
         onStatus: status => {
           if (run.cancelled) return;
-          run.status = status.replace(/^第 \d+\/\d+ 步：/, "").replace("模型推理中", "正在思考").replace(/^执行 ([a-z_]+)/, (_match, name: string) => toolLabel(name));
+          const detail = status.replace(/^第 \d+\/\d+ 步：/, "").replace("模型推理中", "正在思考").replace(/^执行 ([a-z_]+)/, (_match, name: string) => toolLabel(name));
+          run.status = options.readOnlyCheck ? `只读检查工程 · ${detail}` : detail;
           notifyRuns();
         },
         onAssistantStart: () => {
@@ -694,7 +709,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   }, [resolveLLMConfig, toLatest, appendMessage, updateMessage, defaultWorkspace, notifyRuns]);
 
   const steerMessages = useCallback(async (items: QueuedMessage[]) => {
-    if (!items.length) return false;
+    if (!items.length || items.some(item => item.readOnlyCheck)) return false;
     const sid = items[0].sessionId;
     const run = runs.current.get(sid);
     const images = [...new Map(items.flatMap(item => item.images ?? []).map(image => [image.id, image])).values()];
@@ -720,6 +735,15 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     return true;
   }, [appendMessage, defaultWorkspace]);
 
+  const prepareTask = (text: string, readOnlyCheck = false) => {
+    const current = draftsRef.current[draftKey] ?? EMPTY_DRAFT;
+    if (current.text || current.files.length || current.images.length || imageImports.current.has(draftKey)) {
+      toast.info("请先发送或清空当前草稿和附件，再选择快捷任务。");
+      return;
+    }
+    updateDrafts(previous => ({ ...previous, [draftKey]: { ...current, text, readOnlyCheck } }));
+  };
+
   const handleSend = useCallback(async (alternate = false) => {
     if (!historyReady.current || rollbackLock.current) return;
     const submittedDraft = draftsRef.current[draftKey] ?? EMPTY_DRAFT;
@@ -730,7 +754,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     if (imageImports.current.has(draftKey)) { toast.info("正在导入图片，请稍后发送"); return; }
     if (sessionId && !useChatStore.getState().sessions.some(item => item.id === sessionId)) return;
     const clearAcceptedDraft = (key: string) => updateDrafts(previous => previous[key] === submittedDraft ? { ...previous, [key]: EMPTY_DRAFT } : previous);
-    if (!files.length && !images.length && /^\/(?:goal|plan|compact|timeline)(?:\s|$)/.test(text) && !runs.current.has(sessionId ?? "")) {
+    if (!submittedDraft.readOnlyCheck && !files.length && !images.length && /^\/(?:goal|plan|compact|timeline)(?:\s|$)/.test(text) && !runs.current.has(sessionId ?? "")) {
       const match = /^\/(goal|plan|compact|timeline)(?:\s+([\s\S]*))?$/.exec(text);
       if (match) {
         const command = match[1], body = match[2]?.trim();
@@ -761,7 +785,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
       stopGoalContinuation(sessionId);
       const preferred = useSettingsStore.getState().busyEnterBehavior;
       const behavior = alternate ? preferred === "queue" ? "steer" : "queue" : preferred;
-      const item = { id: crypto.randomUUID(), sessionId, text, files, images };
+      const item = { id: crypto.randomUUID(), sessionId, text, files, images, readOnlyCheck: submittedDraft.readOnlyCheck };
       if (behavior !== "steer" || !await steerMessages([item])) setPendingMessages(previous => [...previous, item]);
       clearAcceptedDraft(draftKey);
       return;
@@ -772,7 +796,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
       [targetSessionId]: submittedDraft,
     }));
     // Admission can finish after switching sessions or editing this draft.
-    await runAgentMessage({ text, files, images, sessionId: targetSessionId, onAccepted: () => clearAcceptedDraft(targetSessionId) });
+    await runAgentMessage({ text, files, images, readOnlyCheck: submittedDraft.readOnlyCheck, sessionId: targetSessionId, onAccepted: () => clearAcceptedDraft(targetSessionId) });
   }, [runAgentMessage, steerMessages, pendingMessages, setInput, updateDrafts, draftKey, createSession]);
 
   useEffect(() => {
@@ -805,10 +829,10 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     });
   }, [runAgentMessage, steerMessages]);
 
-  const handleAgentChoice = useCallback(async (choice: string, request: AgentUserChoiceRequest) => {
+  const handleAgentChoice = useCallback(async (choice: string, request: AgentUserChoiceRequest, readOnlyCheck?: boolean) => {
     const question = request.question.trim();
     const text = [`我选择：${choice}`, question ? `对应问题：${question}` : "", "请按这个选择继续完成上一轮任务。"].filter(Boolean).join("\n");
-    await runAgentMessage({ text, files: [] });
+    await runAgentMessage({ text, files: [], readOnlyCheck });
   }, [runAgentMessage]);
 
   const handleStop = useCallback(() => {
@@ -887,6 +911,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
     const controller = new AbortController(); compactions.current.set(sid, controller); notifyRuns();
     try {
       const config = await resolveLLMConfig(); if (!config) throw new Error("请先配置模型");
+      const { compactSession } = await import("@/services/agent/manual-compaction");
       await compactSession(sid, config, { signal: controller.signal, onStatus: text => { if (useChatStore.getState().activeSessionId === sid) toast.loading(text, { id: `compact:${sid}` }); } });
       toast.success("上下文已压缩", { id: `compact:${sid}` });
     } catch (error) { toast.error(controller.signal.aborted ? "上下文压缩已取消" : String(error instanceof Error ? error.message : error), { id: `compact:${sid}` }); }
@@ -894,20 +919,24 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
   };
 
   const handleReview = useCallback((id: string) => { setReviewMessageId(id); setWorkspaceTab("review"); setPreviewVisible(true); }, []);
-  const handleResume = useCallback(async () => {
+  const handleResume = useCallback(async (trace: AgentTrace) => {
     const sid = useChatStore.getState().activeSessionId;
     if (!sid || runs.current.has(sid)) return;
     try {
       const snapshot = await readExecutionSnapshot(sid);
       if (!snapshot) { toast.info('没有可恢复的任务检查点，请直接发送消息继续。'); return; }
-      await runAgentMessage({ text: '恢复并继续上次中断的任务。', sessionId: sid, resumeSnapshot: snapshot });
+      if (snapshot.trace.startedAt !== trace.startedAt || snapshot.trace.goal !== trace.goal || !!snapshot.trace.readOnlyCheck !== !!trace.readOnlyCheck) {
+        toast.info('这条消息的执行检查点已被替换，无法恢复。');
+        return;
+      }
+      await runAgentMessage({ text: '恢复并继续上次中断的任务。', sessionId: sid, resumeSnapshot: snapshot, readOnlyCheck: trace.readOnlyCheck });
     } catch (error) { toast.error('读取执行检查点失败：' + (error instanceof Error ? error.message : String(error))); }
   }, [runAgentMessage]);
-  const handleRecoverSubagent = useCallback(async (agent: SubagentSnapshot) => {
+  const handleRecoverSubagent = useCallback(async (agent: SubagentSnapshot, readOnlyCheck?: boolean) => {
     const sid = useChatStore.getState().activeSessionId;
     if (!sid || runs.current.has(sid)) return;
     try {
-      await runAgentMessage({ text: createSubagentRecoveryPrompt(agent), sessionId: sid, source: 'human' });
+      await runAgentMessage({ text: createSubagentRecoveryPrompt(agent), sessionId: sid, source: 'human', readOnlyCheck });
     } catch (error) {
       toast.error('恢复子任务失败：' + (error instanceof Error ? error.message : String(error)));
     }
@@ -994,7 +1023,13 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
             )}
           </header>
 
-          {historyRecoveryError && <div role="alert" className="mx-6 rounded border border-destructive p-3 text-sm">{historyRecoveryError}<button type="button" className="ml-3 underline" onClick={() => setHistoryRecoveryAttempt(value => value + 1)}>重试恢复</button></div>}
+          {historyRecoveryError && <div role="alert" className="mx-6 rounded border border-destructive p-3 text-sm">
+            {historyRecoveryError}
+            <button type="button" className="ml-3 underline" disabled={historyRetrying} onClick={() => {
+              setHistoryRetrying(true);
+              setHistoryRecoveryAttempt(value => value + 1);
+            }}>{historyRetrying ? '正在恢复…' : '重试恢复'}</button>
+          </div>}
           {codeWorkView && Boolean(session?.messages.length) && <div className="conversation-view-tabs" role="tablist" aria-label="会话视图">
             <button type="button" role="tab" aria-selected={conversationView === "chat"} onClick={() => setConversationView("chat")}>对话</button>
             <button type="button" role="tab" aria-selected={conversationView === "trajectory"} onClick={() => setConversationView("trajectory")}>轨迹</button>
@@ -1016,7 +1051,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
                     <section className="mx-auto mt-5 grid max-w-xl gap-3 rounded-xl border border-border/70 bg-background/80 p-4 text-left shadow-sm" aria-label="开始前设置">
                       <div className="flex items-center justify-between gap-4 text-sm">
                         <span className="text-muted-foreground">模型连接</span>
-                        <span className={modelReady ? "text-foreground" : "text-amber-600 dark:text-amber-400"}>{modelReady ? "已配置" : "需要配置或登录"}</span>
+                        <ModelConnectionStatus />
                       </div>
                       <div className="flex items-center justify-between gap-4 text-sm">
                         <span className="text-muted-foreground">工作区</span>
@@ -1030,9 +1065,9 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
                     </section>
                     <section className="mx-auto flex max-w-xl flex-wrap items-center justify-center gap-2" aria-label="常见任务">
                       <span className="mr-1 text-xs">快速开始</span>
-                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请只读分析当前工作区的易语言工程结构、模块依赖和主要事件，先给出简明结论，不修改文件。")}>检查工程</Button>
-                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请根据当前工作区中的最新易语言编译日志定位错误，解释根因并给出最小修复方案。确认后再改动源码，最后重新验证。")}>分析编译错误</Button>
-                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请在当前工作区创建一个简单易语言窗口，包含标题、输入框和确认按钮。先检查现有工程约定，再生成可编辑源码并验证。")}>生成窗口</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => prepareTask("请只读分析当前工作区的易语言工程结构、模块依赖和主要事件，先给出简明结论，不修改文件。", true)}>检查工程 · 只读</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => prepareTask("请根据当前工作区中的最新易语言编译日志定位错误，解释根因并给出最小修复方案。确认后再改动源码，最后重新验证。")}>分析编译错误</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => prepareTask("请在当前工作区创建一个简单易语言窗口，包含标题、输入框和确认按钮。先检查现有工程约定，再生成可编辑源码并验证。")}>生成窗口</Button>
                     </section>
                   </div>
                 </div>
@@ -1046,7 +1081,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
 
               {virtualMessages.items.map((msg, index) => (
                 <Fragment key={msg.id}>
-                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} onRecoverSubagent={handleRecoverSubagent} onRollback={requestRollback} rollbackDisabled={!historyRecovered || rollbackBusy || runs.current.size > 0 || compactions.current.size > 0} />
+                  <MessageBubble message={msg} checkpoint={turnCheckpoints.get(msg.id)} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} onRecoverSubagent={handleRecoverSubagent} onRollback={requestRollback} rollbackDisabled={!historyRecovered || rollbackBusy || runs.current.size > 0 || compactions.current.size > 0} />
                   {virtualMessages.offset + index === lastAssistantMessageIndex && (
                     <div className="message-enter chat-pet-row flex justify-start">
                       <DesktopPet placement="chat" />
@@ -1060,13 +1095,14 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
           <div className="chat-composer-host relative shrink-0">
             <div className="session-workflow-strip">
               <WorkflowStatus sessionId={activeSessionId} onOpen={openWorkflow} onContinue={() => { if (activeSessionId) void runAgentMessage({ text: "继续当前目标，核对当前状态后完成剩余工作。", sessionId: activeSessionId }); }} />
-              {activeSessionId && <TimelineProgress sessionId={activeSessionId} onOpen={() => { setPreviewVisible(false); setTimelineOpen(value => !value); }} />}
+              {activeSessionId && session?.timeline?.view.activeTreeId && <Suspense fallback={null}><TimelineProgress sessionId={activeSessionId} onOpen={() => { setPreviewVisible(false); setTimelineOpen(value => !value); }} /></Suspense>}
               {compacting && <div className="session-compaction-status" role="status"><span>正在压缩上下文…</span><button type="button" onClick={() => { if (activeSessionId) compactions.current.get(activeSessionId)?.abort(); }}>取消压缩</button></div>}
             </div>
             <QueueDock key={activeSessionId} items={pendingMessages.filter(item => item.sessionId === activeSessionId)} running={isStreaming}
               onSend={sendQueuedMessage} onRemove={id => setPendingMessages(previous => previous.filter(item => item.id !== id))}
               onEdit={(id, text) => setPendingMessages(previous => previous.map(item => item.id === id ? { ...item, text } : item))} />
             {showLatest && <button type="button" className="chat-jump-latest" onClick={toLatest}><CaretDown size={14} />回到最新</button>}
+            {drafts[draftKey]?.readOnlyCheck && <div role="status" className="px-4 py-1 text-xs text-muted-foreground">本次检查只读，不会修改工程。清空输入可取消。</div>}
             <ChatComposer value={input} onChange={setInput} onSend={alternate => void handleSend(alternate)} onStop={handleStop} running={isStreaming} hasQueue={pendingMessages.some(item => item.sessionId === activeSessionId)}
               sendDisabled={!historyRecovered || rollbackBusy}
               files={attachedFiles} onAttach={() => void handleAttachFile()} onRemove={path => setAttachedFiles(files => files.filter(file => file !== path))}
@@ -1094,7 +1130,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, setting
           />
         )}
         </WorkspacePane>
-        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={(text, controlId) => sendTimelineRequest(text, activeSessionId, controlId)} /></aside>}
+        {timelineOpen && activeSessionId && <aside className="session-timeline-slot"><Suspense fallback={null}><TimelinePanel key={activeSessionId} sessionId={activeSessionId} onClose={() => setTimelineOpen(false)} onContinue={(text, controlId) => sendTimelineRequest(text, activeSessionId, controlId)} /></Suspense></aside>}
         <WorkflowDialogs key={`workflow:${activeSessionId ?? "empty"}`} sessionId={activeSessionId} busy={isStreaming || compacting} action={workflowDialog.sessionId === activeSessionId ? workflowDialog.action : null} onClose={() => setWorkflowDialog(previous => ({ ...previous, action: null }))} onStart={text => { const sid = workflowDialog.sessionId; if (sid) void runAgentMessage({ text, sessionId: sid }); }} />
         <ToolApprovalDialog request={activeSessionId ? approvals.current.get(activeSessionId)?.request ?? null : null} onDecision={decision => { if (activeSessionId) settleApproval(activeSessionId, decision); }} onStop={handleStop} />
         <SessionRollbackDialog open={rollbackTarget !== null} busy={rollbackBusy} error={rollbackError} warning={rollbackTarget && session ? (() => {
@@ -1202,6 +1238,7 @@ function renderTraceForBubble(trace: AgentTrace, isFinal: boolean): string {
 
 const MessageBubble = memo(function MessageBubble({
   message,
+  checkpoint,
   onChoice,
   onReview,
   onResume,
@@ -1210,15 +1247,15 @@ const MessageBubble = memo(function MessageBubble({
   rollbackDisabled,
 }: {
   message: ChatMessage;
-  onChoice: (choice: string, request: AgentUserChoiceRequest) => void;
+  checkpoint?: ChatMessage;
+  onChoice: (choice: string, request: AgentUserChoiceRequest, readOnlyCheck?: boolean) => void;
   onReview: (id: string) => void;
-  onResume: () => void;
-  onRecoverSubagent: (agent: SubagentSnapshot) => void;
+  onResume: (trace: AgentTrace) => void;
+  onRecoverSubagent: (agent: SubagentSnapshot, readOnlyCheck?: boolean) => void;
   onRollback: (message: ChatMessage) => void;
   rollbackDisabled: boolean;
 }) {
   const codeWorkView = useSettingsStore(s => s.codeWorkView);
-  const changes = useMemo(() => turnChanges(message.agentTrace), [message.agentTrace]);
   const isUser = message.role === "user";
   const trace = message.agentTrace;
   const pendingChoice = !isUser ? trace?.pendingUserChoice : undefined;
@@ -1253,21 +1290,22 @@ const MessageBubble = memo(function MessageBubble({
             message={message}
             renderMarkdown={renderMarkdown}
             renderTool={renderTool}
-            onRecoverSubagent={message.isStreaming ? undefined : onRecoverSubagent}
+            onRecoverSubagent={message.isStreaming ? undefined : agent => onRecoverSubagent(agent, trace?.readOnlyCheck)}
           />
         )}
 
         {!isUser && trace && <AgentArtifacts trace={trace} />}
-        {!isUser && !message.isStreaming && trace && <AgentVerificationReceipt trace={trace} />}
+        {!isUser && !message.isStreaming && trace && <ProjectDelivery trace={trace} rollbackDisabled={rollbackDisabled}
+          onReview={codeWorkView ? () => onReview(message.id) : undefined}
+          onRestore={checkpoint ? () => onRollback(checkpoint) : undefined} />}
         {!message.isStreaming && (displayContent || isUser) && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} onRollback={isUser ? () => onRollback(message) : undefined} rollbackDisabled={rollbackDisabled || !message.historyCheckpointId} rollbackUnavailable={!message.historyCheckpointId} />}
-        {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={onResume}>从执行检查点恢复</button>}
-        {codeWorkView && changes.length > 0 && <button type="button" className="turn-changes-summary" onClick={() => onReview(message.id)}><Code size={14} />{changes.length} 个文件已更改<span>查看本轮改动</span></button>}
+        {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={() => onResume(trace)}>从执行检查点恢复</button>}
 
         {pendingChoice && (
           <AgentChoicePrompt
             request={pendingChoice}
             disabled={Boolean(message.isStreaming)}
-            onChoice={(choice) => onChoice(choice, pendingChoice)}
+            onChoice={(choice) => onChoice(choice, pendingChoice, trace?.readOnlyCheck)}
           />
         )}
 
@@ -1338,39 +1376,6 @@ function AgentArtifacts({ trace }: { trace: AgentTrace }) {
   }, [trace]);
   if (!paths.length) return null;
   return <div className="agent-artifacts">{paths.map(path => <button type="button" key={path} onClick={() => void openPath(path).catch(error => toast.error(`打开失败：${String(error)}`))}><FileText size={14} />{fileName(path)}<span>打开</span></button>)}</div>;
-}
-
-function AgentVerificationReceipt({ trace }: { trace: AgentTrace }) {
-  const receipt = useMemo(() => buildAgentVerificationReceipt(trace), [trace]);
-  if (!receipt) return null;
-  const buildStatus = {
-    "not-run": "本轮未执行编译",
-    passed: "最近一次构建成功",
-    failed: "最近一次构建失败",
-    "after-change": "构建后仍有源码改动",
-    unknown: "构建结果待核对",
-  }[receipt.build];
-  return <section className="agent-verification-receipt" aria-label="任务验证回执">
-    <strong>核对记录</strong>
-    {receipt.changedFiles > 0 && <span>记录到 {receipt.changedFiles} 个源码文件改动</span>}
-    <span>{buildStatus}</span>
-    {receipt.analysisCoverage !== null && <span>{receipt.analysisCoverage ? "工程扫描覆盖完整" : "工程扫描存在未覆盖项"}</span>}
-    {receipt.buildEvidence?.sourcePath && <span title={`实际送交 ECL 编译的 .e 文件：${receipt.buildEvidence.sourcePath}`}>
-      编译源 {fileName(receipt.buildEvidence.sourcePath)}
-    </span>}
-    {receipt.buildEvidence?.sourceSha256 && <span title={`实际送交 ECL 编译的 .e 文件 SHA-256：${receipt.buildEvidence.sourceSha256}`}>
-      源哈希 {receipt.buildEvidence.sourceSha256.slice(0, 12)}
-    </span>}
-    {receipt.buildEvidence?.outputPath && <span title={`编译产物：${receipt.buildEvidence.outputPath}`}>
-      产物 {fileName(receipt.buildEvidence.outputPath)}
-    </span>}
-    {receipt.buildEvidence?.outputSha256 && <span title={`编译产物 SHA-256：${receipt.buildEvidence.outputSha256}`}>
-      产物哈希 {receipt.buildEvidence.outputSha256.slice(0, 12)}
-    </span>}
-    {receipt.buildEvidence?.modulePaths.map((path) => <span key={path} title={`实际传入编译的模块：${path}`}>
-      模块 {fileName(path)}
-    </span>)}
-  </section>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,7 +1645,7 @@ const ToolCallRow = memo(function ToolCallRow({ call, result, running, active }:
         ? <button type="button" className="agent-tool-file" onClick={() => openPreview(preview)}>{summary}</button>
         : <button type="button" className="agent-tool-summary" onClick={() => setOpen(value => !value)}>{summary}</button>}</>}
       <span className="agent-tool-state">{state === "running" ? "执行中" : state === "queued" ? "等待执行" : state === "failed" ? "失败" : state === "stopped" ? "未完成" : ""}</span>
-      {result?.ok && result.mcpApp && Array.isArray(mcpAppResult) && <McpAppViewer descriptor={result.mcpApp} call={call} result={result} />}
+      {result?.ok && result.mcpApp && Array.isArray(mcpAppResult) && <Suspense fallback={null}><McpAppViewer descriptor={result.mcpApp} call={call} result={result} /></Suspense>}
     </div>
     {failed && <div className="agent-tool-error" role="status">{error || "执行失败，展开查看详情。"}</div>}
     {open && <div className="agent-tool-details">
@@ -1708,14 +1713,20 @@ function toolPreviewDocument(call: ToolCall, result: ToolResult | null): Preview
   };
 }
 
+const previewItemsByTrace = new WeakMap<AgentTrace, PreviewDocument[]>();
+
 function extractEplPreviewItems(trace: AgentTrace | null): PreviewDocument[] {
   if (!trace) return [];
+  const cached = previewItemsByTrace.get(trace);
+  if (cached) return cached;
   const files = new Map<string, PreviewDocument>();
   for (const step of trace.steps) for (const call of step.toolCalls) {
     const document = toolPreviewDocument(call, step.toolResults.find(result => result.toolCallId === call.id) ?? null);
     if (document) files.set(document.id, document);
   }
-  return [...files.values()];
+  const items = [...files.values()];
+  previewItemsByTrace.set(trace, items);
+  return items;
 }
 
 function shortenPath(fullPath: string): string {

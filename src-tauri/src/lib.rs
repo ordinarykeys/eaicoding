@@ -3,6 +3,8 @@ mod agent_runtime;
 mod agent_terminal;
 mod batch_edit;
 mod cache_maintenance;
+pub mod cli_build;
+pub mod cli_project;
 mod crypto;
 mod deepseek_account;
 mod deepseek_web;
@@ -24,7 +26,7 @@ mod local_files;
 mod mcp_apps;
 mod model_providers;
 mod model_runtime;
-mod process_tree;
+pub mod process_tree;
 mod project_snapshot;
 mod session_history;
 mod session_permissions;
@@ -143,6 +145,7 @@ pub fn run() {
                 model_providers::model_provider_save,
                 model_providers::model_provider_remove,
                 model_providers::model_provider_status,
+                model_providers::model_provider_environment_status,
                 model_providers::model_provider_logout,
                 model_providers::model_provider_discover,
                 model_runtime::model_runtime_run,

@@ -209,6 +209,7 @@ export interface AgentUserChoiceRequest {
 /** A write/build tool call awaiting user approval before it executes. Only
  *  raised when the run is started with an approval callback (opt-in gate). */
 export interface AgentApprovalRequest {
+  packTarget?: boolean;
   toolName: string;
   /** Human-readable one-line description of what the call will do. */
   summary: string;
@@ -226,7 +227,7 @@ export interface AgentApprovalRequest {
 /** User's answer to an AgentApprovalRequest. "pause" suspends the run until
  *  resume() is called; "reject" feeds a rejection note back to the model. */
 export type AgentApprovalDecision =
-  | { verdict: "approve" }
+  | { verdict: "approve"; saveAs?: boolean }
   | { verdict: "reject"; reason?: string }
   | { verdict: "pause" };
 
@@ -286,6 +287,7 @@ export interface SubagentSnapshot {
 
 /** Full agent execution trace, persisted on the assistant message. */
 export interface AgentTrace {
+  readOnlyCheck?: boolean;
   subagents?: SubagentSnapshot[];
   usage?: TokenUsage;
   contextBudget?: { inputTokens: number; contextWindow: number; outputReserve: number; compactions: number; removedMessages: number; summaryTokens?: number; retainedTokens?: number; truncatedToolMessages?: number; summaryCalls?: number; localCompactions?: number; compactedToolMessages?: number; locallySavedTokens?: number; breakdown?: { systemTokens: number; toolsTokens: number; messageTokens: number } };

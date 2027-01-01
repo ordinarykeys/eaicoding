@@ -65,9 +65,11 @@ export async function preflightWorkspaceHistoryDeletion(workspaceRoot: string, s
 
 function assertWorkspaceHistoryIdle(workspaceRoot: string, sessionIds: string[]): void {
   const root = historyPath(workspaceRoot);
-  if ([...active.values()].some(context => historyPath(context.workspaceRoot) === root)
+  // The caller holds idle-session locks. A sealed checkpoint stays active until deletion.
+  const idleSessions = new Set(sessionIds);
+  if ([...active.values()].some(context => !idleSessions.has(context.sessionId) && historyPath(context.workspaceRoot) === root)
     || [...scopeHistory.values()].some(context => historyPath(context.workspaceRoot) === root
-      || sessionIds.includes(context.sessionId))) {
+      || idleSessions.has(context.sessionId))) {
     throw new Error('工作区仍有未完成的文件操作，请等待结束后重试删除。');
   }
 }

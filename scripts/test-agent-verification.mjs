@@ -29,12 +29,12 @@ const trace = steps => ({ steps });
 const changed = { path: "D:/fixture/src/main.txt", before: "before", after: "after" };
 let receipt = buildAgentVerificationReceipt(trace([
   step(0, [call("edit", "save_text_file")], [result("edit", "save_text_file", { success: true }, { sourceChange: changed })]),
-  step(1, [call("build", "compile_efile")], [result("build", "compile_efile", { success: true })]),
+  step(1, [call("build", "build_ecode_project")], [result("build", "build_ecode_project", { success: true, ecode_dir: "D:/fixture" })]),
 ]));
 assert.deepEqual(receipt, { changedFiles: 1, build: "passed", analysisCoverage: null });
 
 receipt = buildAgentVerificationReceipt(trace([
-  step(0, [call("build", "compile_efile")], [result("build", "compile_efile", { success: true })]),
+  step(0, [call("build", "build_ecode_project")], [result("build", "build_ecode_project", { success: true, ecode_dir: "D:/fixture" })]),
   step(1, [call("edit", "save_text_file")], [result("edit", "save_text_file", { success: true }, { sourceChange: changed })]),
 ]));
 assert.equal(receipt.build, "after-change");
@@ -122,4 +122,73 @@ receipt = buildAgentVerificationReceipt(trace([
 ]));
 assert.deepEqual(receipt, { changedFiles: 0, build: "not-run", analysisCoverage: false });
 assert.equal(buildAgentVerificationReceipt(trace([])), null);
-console.log("PASS task receipt reports changes, build freshness, build failure, scan coverage and no-evidence cases");
+
+const projectStep = (index, name, content, extra = {}, args = {}) => {
+  const id = `${index}-${name}`;
+  return step(index, [{ ...call(id, name), arguments: args }], [result(id, name, content, extra)]);
+};
+const a = "D:/work/A.ecode";
+const b = "D:/work/B.ecode";
+const buildProject = (index, dir, success = true) => projectStep(index, "build_ecode_project", {
+  success, ecode_dir: dir, compiled: { success, source_path: `${dir}/app.e` },
+});
+const rollback = (patch = {}, extra = {}) => projectStep(1, "restore_project_snapshot", {
+  success: true, ecode_dir: a, restored_count: 0, deleted_count: 0, ...patch,
+}, extra);
+const receiptOf = (...steps) => buildAgentVerificationReceipt(trace(steps));
+const built = buildProject(0, a);
+const unnamed = projectStep(2, "compile_efile", { success: true });
+assert.equal(receiptOf(unnamed).build, "unknown", "a missing compiler input cannot confirm a specific project");
+assert.equal(receiptOf(built, unnamed).build, "unknown");
+const restored = rollback({ restored_count: 2 });
+assert.equal(receiptOf(built, restored).build, "after-change");
+const legacyBuild = projectStep(0, "build_ecode_project", {
+  success: true, compiled: { success: true, source_path: "d:/WORK/a.ecode/bin/app.e" },
+});
+assert.deepEqual(receiptOf(legacyBuild, restored).projects.map(p => p.build), ["after-change", "not-run"],
+  "a legacy binary inside the restored root must not stay green");
+assert.deepEqual(receiptOf(legacyBuild, rollback({ deleted_count: 1, ecode_dir: "D:/work/A" })).projects.map(p => p.build),
+  ["passed", "not-run"], "a similar prefix does not identify the same directory");
+assert.equal(receiptOf(built, rollback({ deleted_count: 1 })).build, "after-change");
+assert.equal(receiptOf(built, rollback()).build, "passed");
+assert.equal(receiptOf(built, rollback({ restored_count: 1 }, { ok: false })).build, "passed");
+assert.equal(receiptOf(built, rollback({ restored_count: 1, success: false })).build, "passed");
+assert.equal(receiptOf(built, restored, buildProject(2, a)).build, "passed");
+assert.equal(receiptOf(built, rollback({ restored_count: 1, ecode_dir: undefined })).build, "after-change");
+
+const edit = projectStep(1, "save_text_file", {}, {
+  sourceChange: { ...changed, path: "d:/WORK/A.ecode/src/main.txt".replaceAll("/", String.fromCharCode(92)) },
+});
+assert.equal(receiptOf(built, edit).build, "after-change");
+assert.equal(receiptOf(edit, buildProject(2, `${a}/`)).build, "passed");
+receipt = receiptOf(edit, buildProject(2, b));
+assert.equal(receipt.build, "unknown");
+assert.equal(receipt.buildEvidence, undefined);
+assert.deepEqual(receipt.projects.map(p => p.build), ["not-run", "passed"]);
+assert.equal(receipt.projects[1].path, b);
+assert.equal(receipt.projects[1].buildEvidence.sourcePath, `${b}/app.e`);
+receipt = receiptOf(built, restored, buildProject(2, b));
+assert.deepEqual(receipt.projects.map(p => p.build), ["after-change", "passed"]);
+receipt = receiptOf(buildProject(0, a, false), buildProject(1, b));
+assert.deepEqual(receipt.projects.map(p => p.build), ["failed", "passed"]);
+receipt = receiptOf(projectStep(0, "apply_batch_edit", {}, { sourceChanges: [
+  { ...changed, path: `${a}/src/sub/main.txt` }, { ...changed, path: `${b}/src/main.txt` },
+] }), buildProject(1, a));
+assert.deepEqual(receipt.projects.map(p => p.build), ["passed", "not-run"]);
+assert.equal(receipt.changedFiles, 2);
+receipt = receiptOf(edit, projectStep(2, "compile_efile", { success: true, source_path: "D:/work/B/app.e" }));
+assert.notEqual(receipt.build, "passed", "a separate binary cannot certify edited project A");
+receipt = receiptOf(projectStep(0, "compile_efile", { success: true, source_path: "D:/x/a.e" }),
+  projectStep(1, "compile_efile", { success: false, source_path: "D:/x/b.e" }));
+assert.deepEqual(receipt.projects.map(p => p.build), ["passed", "failed"], "sibling binaries are distinct");
+for (const [stage, expected] of [["preflight", "preflight-failed"], ["ecode_to_efile", "pack-failed"]]) {
+  receipt = receiptOf(built, projectStep(1, "finish_project_closed_loop", {
+    ecode_dir: a, stage, success: false, source_path: "D:/original.e", build: null,
+  }, { ok: false }));
+  assert.equal(receipt.build, expected);
+  assert.equal(receipt.buildEvidence, undefined, "no file was sent to ECL");
+}
+assert.equal(receiptOf(projectStep(0, "finish_project_closed_loop", {
+  success: true, build: { compiled: { success: false } },
+})).build, "failed");
+console.log("PASS per-project verification, rollback freshness, build stages, compiler provenance and scan coverage");

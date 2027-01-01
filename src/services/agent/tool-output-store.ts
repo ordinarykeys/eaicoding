@@ -202,10 +202,12 @@ export async function searchToolOutputs(scope: string, query: string, options: T
       while (offset < lineLength) {
         const remaining = maxScanChars - output.coverage.scannedChars; if (!remaining) return stop({ ref, line, offset });
         const scanEnd = Math.min(lineLength, offset + remaining);
-        const absolute = record.body.indexOf(query, position + offset);
-        const found = absolute < 0 || absolute >= position + Math.min(lineLength, scanEnd + query.length - 1) ? -1 : absolute - position;
-        if (found < 0 || found >= scanEnd) { output.coverage.scannedChars += scanEnd - offset; offset = scanEnd; continue; }
-        output.coverage.scannedChars += found - offset; offset = found;
+        // Only match starts inside the budget, but allow a match to finish beyond it.
+        const windowEnd = Math.min(lineLength, scanEnd + query.length - 1);
+        const distance = record.body.slice(position + offset, position + windowEnd).indexOf(query);
+        if (distance < 0) { output.coverage.scannedChars += scanEnd - offset; offset = scanEnd; continue; }
+        const found = offset + distance;
+        output.coverage.scannedChars += distance; offset = found;
         if (maxChars - returnedChars < query.length) return stop({ ref, line, offset });
         const length = Math.min(Math.max(240, query.length), maxChars - returnedChars, lineLength);
         const start = Math.min(Math.max(0, found - Math.floor((length - query.length) / 2)), lineLength - length);

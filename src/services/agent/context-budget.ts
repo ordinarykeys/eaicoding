@@ -124,29 +124,36 @@ function completeGroup(group: ChatMessage[]): boolean {
   return completeToolMessageGroup(group);
 }
 
-// Summing the rendered messages includes system/tools without reusing usage from an old prefix.
-function count(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[] = [], reuseUsage = false): number {
-  const context = piContext(messages, config, { tools });
-  const estimated = context.messages.reduce((sum, message) => sum + estimateMessageTokens(message) + 4, 0);
-  return reuseUsage ? Math.max(estimated, estimateContextTokens(context).tokens) : estimated;
-}
-
-function estimateBreakdown(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[]): NonNullable<ContextBudget['breakdown']> {
+function measureRequest(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[], reuseUsage = false) {
   const breakdown = { systemTokens: 0, toolsTokens: 0, messageTokens: 0 };
-  for (const message of piContext(messages, config, { tools }).messages) {
+  // Only replayed provider messages can carry nonzero usage tied to a full prefix.
+  const anchored = reuseUsage && messages.some(m => m.providerMessage);
+  let request = messages;
+  if (!anchored) {
+    // Plain text blocks use the same pi-ai estimate without building temporary wire messages.
+    request = [];
+    for (const m of messages) {
+      if (m.role === 'system' || m.providerMessage || m.images?.length || m.toolCalls?.length || typeof m.content !== 'string') request.push(m);
+      else breakdown.messageTokens += estimateTextTokens(m.content) + 4;
+    }
+  }
+  const context = piContext(request, config, { tools });
+  for (const message of context.messages) {
     if (message.role === 'system') {
       const systemTokens = estimateMessageTokens({ ...message, toolsAdded: undefined, toolsRemoved: undefined });
-      // Keep count's per-message framing with its role; schemas are estimated separately.
+      // Keep per-message framing with its role; schemas are estimated separately.
       breakdown.systemTokens += systemTokens + 4;
       breakdown.toolsTokens += estimateMessageTokens(message) - systemTokens;
     } else breakdown.messageTokens += estimateMessageTokens(message) + 4;
   }
-  return breakdown;
+  const estimated = breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens;
+  const inputTokens = anchored ? Math.max(estimated, estimateContextTokens(context).tokens) : estimated;
+  return { inputTokens, breakdown };
 }
 
-/** Estimate the complete wire-shaped request, including system prompt and tool schemas. */
+/** Estimate the complete wire-shaped request without reusing usage from an old prefix. */
 export function estimateAgentRequestTokens(messages: ChatMessage[], config: LLMConfig, tools: ToolDefinition[] = []): number {
-  return count(messages.map(resetUsageAnchor), config, tools, true);
+  return measureRequest(messages, config, tools).inputTokens;
 }
 
 function resetUsageAnchor(message: ChatMessage): ChatMessage {
@@ -189,7 +196,7 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
     if (!unchanged()) throw new Error('压缩期间历史发生变化，未应用压缩结果。');
   };
   const budget: ContextBudget = {
-    ...previous, inputTokens: count(conversation, config, tools, true), breakdown: estimateBreakdown(conversation, config, tools), contextWindow: limits.contextWindow, outputReserve: reserve,
+    ...previous, ...measureRequest(conversation, config, tools, true), contextWindow: limits.contextWindow, outputReserve: reserve,
     compactions: previous?.compactions ?? 0, removedMessages: previous?.removedMessages ?? 0,
     localCompactions: previous?.localCompactions ?? 0, compactedToolMessages: previous?.compactedToolMessages ?? 0, locallySavedTokens: previous?.locallySavedTokens ?? 0,
   };
@@ -218,20 +225,19 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
   }
   local.compactedToolMessages = local.messages.reduce((sum, message, index) => sum + Number(message !== original[index]), 0);
   local.savedTokens = local.messages.reduce((sum, message, index) => sum + (message === original[index] ? 0 : estimateTextTokens(original[index].content) - estimateTextTokens(message.content)), 0);
-  const localCompactedCount = local.messages.reduce((sum, message, index) => sum + Number(message !== original[index]), 0);
   const localGroupCount = local.groups.filter(group => local.messages.slice(group.start + 1, group.end).some(message => message.toolOutputCompacted)).length;
-  if (!options.force && !localCompactedCount && budget.inputTokens <= allowance) return budget;
+  if (!options.force && !local.compactedToolMessages && budget.inputTokens <= allowance) return budget;
   const candidate = options.force ? local.messages : local.messages.map(message => blockedTools.has(message.id) || isRecall(message) ? message : truncateToolMessage(message, toolOutputTokenLimit(config), { requireToolOutputRefs: options.requireToolOutputRefs }));
   const trimmed = candidate.reduce((sum, message, index) => sum + Number(message !== local.messages[index]), 0);
   const stats = {
     ...(localGroupCount ? { localCompactions: budget.localCompactions! + localGroupCount, compactedToolMessages: budget.compactedToolMessages! + local.compactedToolMessages, locallySavedTokens: budget.locallySavedTokens! + local.savedTokens } : {}),
   };
   const prepare = (replacement: ChatMessage[], extra: Partial<ContextBudget>) => {
-    const inputTokens = count(replacement, config, tools);
-    if (options.force && inputTokens >= count(original, config, tools)) throw new Error('交接摘要未减少上下文用量，原历史已保留。');
+    const { inputTokens, breakdown } = measureRequest(replacement, config, tools);
+    if (options.force && inputTokens >= estimateAgentRequestTokens(original, config, tools)) throw new Error('交接摘要未减少上下文用量，原历史已保留。');
     if (inputTokens > allowance) throw new Error('上下文仍超出窗口预算，原历史已保留。请减少系统提示、启用工具或本轮附件。');
     const finalBudget: ContextBudget = {
-      ...budget, ...stats, ...extra, inputTokens, breakdown: estimateBreakdown(replacement, config, tools), compactions: budget.compactions + 1,
+      ...budget, ...stats, ...extra, inputTokens, breakdown, compactions: budget.compactions + 1,
       removedMessages: budget.removedMessages + Math.max(0, original.length - replacement.length),
       truncatedToolMessages: (budget.truncatedToolMessages ?? 0) + trimmed,
     };
@@ -248,19 +254,19 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
     return prepared.budget;
   };
   const localCandidate = local.messages;
-  if (!options.force && localGroupCount && count(localCandidate, config, tools) <= allowance) return publish(localCandidate, {});
+  if (!options.force && localGroupCount && estimateAgentRequestTokens(localCandidate, config, tools) <= allowance) return publish(localCandidate, {});
   if (!options.force && budget.inputTokens <= allowance && !trimmed) return budget;
-  if (!options.force && trimmed > 0 && count(candidate, config, tools) <= allowance) return publish(candidate, {});
+  if (!options.force && trimmed > 0 && estimateAgentRequestTokens(candidate, config, tools) <= allowance) return publish(candidate, {});
   if (!options.summarize) throw new Error('自动压缩需要模型交接摘要，原历史已保留。');
   const systems = candidate.filter(message => message.role === 'system' && message.id !== MEMORY_ID);
   const oldMemory = candidate.filter(message => message.id === MEMORY_ID).map(message => ({ ...message, role: 'user' as const }));
   const allGroups = groups(candidate.filter(message => message.role !== 'system' && message.id !== MEMORY_ID));
   const latestUser = candidate.filter(message => message.role === 'user' && message.contextOrigin !== 'runtime' && message.id !== MEMORY_ID).at(-1);
   const bareConfig = { ...config, systemPrompt: '' };
-  const costs = allGroups.map(group => count(group, bareConfig));
+  const costs = allGroups.map(group => estimateAgentRequestTokens(group, bareConfig));
   const latestIndex = allGroups.findIndex(group => group.includes(latestUser!));
   const latestTokens = latestIndex >= 0 ? costs[latestIndex] : 0;
-  const baseTokens = count(systems, config, tools);
+  const baseTokens = estimateAgentRequestTokens(systems, config, tools);
   const kept = new Set<number>(latestIndex >= 0 ? [latestIndex] : []);
   // DSH compaction-basic compactNow/selectCompactableRange (da0d984, MIT): bypass
   // pressure, preserve a balanced recent tail, and require a smaller replacement.
@@ -287,12 +293,22 @@ export async function compactAgentContext(conversation: ChatMessage[], config: L
   }
   const source = [...oldMemory.map(message => [message]), ...allGroups.filter((_, index) => !kept.has(index))];
   if (!source.length) throw new Error('没有可安全压缩的较早历史，原历史已保留。');
-  const requestTokens = (messages: ChatMessage[]) => margin + 2048 + summaryOutput + estimateTextTokens(JSON.stringify(messages.map(({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }) => ({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }))));
+  const inputLimit = limits.contextWindow - margin - 2048 - summaryOutput;
+  // Append JSON array interiors so each prefix retains exact escaping, separators and token rounding.
+  const serialize = (messages: ChatMessage[]) => JSON.stringify(messages.map(
+    ({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }) => ({ role, contextOrigin, content, toolCalls, toolCallId, toolName, toolOutputRef }),
+  )).slice(1, -1);
   let summary = '', cursor = 0, summaryCalls = 0;
   while (cursor < source.length) {
     ensureUnchanged();
     const batch = summary ? [memoryMessage(summary)] : [], start = cursor;
-    while (cursor < source.length && requestTokens([...batch, ...source[cursor]]) <= limits.contextWindow) batch.push(...source[cursor++]);
+    let body = serialize(batch);
+    while (cursor < source.length) {
+      const next = body + (body ? ',' : '') + serialize(source[cursor]);
+      if (estimateTextTokens('[' + next + ']') > inputLimit) break;
+      body = next;
+      batch.push(...source[cursor++]);
+    }
     if (cursor === start) throw new Error('单组历史超过摘要请求窗口，原历史已保留。请减少工具输出或使用更大的上下文窗口。');
     summary = await summarizeBatch(batch, summaryOutput, options); summaryCalls++; ensureUnchanged();
   }

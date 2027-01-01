@@ -133,7 +133,6 @@ export class MessagesProvider extends BaseLLMProvider {
       return;
     }
     if (controller.signal.aborted) return;
-    sseParser.flush();
     if (response.status < 200 || response.status >= 300) {
       callbacks.onError(
         httpLlmError(response.status, response.text, response.headers),
@@ -142,6 +141,7 @@ export class MessagesProvider extends BaseLLMProvider {
     }
 
     try {
+      sseParser.flush();
       if (!sawSseEvent) fullText = parseMessagesSseText(response.text);
       if (!fullText) {
         const json = JSON.parse(response.text) as {

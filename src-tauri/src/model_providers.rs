@@ -361,6 +361,21 @@ pub async fn model_provider_remove(app: AppHandle, id: String) -> Result<(), Str
     Ok(())
 }
 #[tauri::command]
+pub async fn model_provider_environment_status(
+    app: AppHandle,
+) -> Result<BTreeMap<String, bool>, String> {
+    Ok(read(&app)
+        .await?
+        .into_iter()
+        .filter(|(_, route)| !route.env_key.is_empty())
+        .map(|(id, route)| {
+            let configured = std::env::var(&route.env_key).is_ok_and(|value| !value.is_empty());
+            (id, configured)
+        })
+        .collect())
+}
+
+#[tauri::command]
 pub async fn model_provider_status(app: AppHandle) -> Result<BTreeMap<String, bool>, String> {
     let routes = read(&app).await?;
     let mut result = BTreeMap::new();

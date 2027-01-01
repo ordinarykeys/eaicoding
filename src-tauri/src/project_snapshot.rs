@@ -323,6 +323,14 @@ fn workflow_id(value: &str) -> Result<(), String> {
 fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|e| format!("read_file:{}:{e}", path_string(path)))?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
+    read_bounded_at_size(path, file, maximum, size)
+}
+fn read_bounded_at_size(
+    path: &Path,
+    file: fs::File,
+    maximum: u64,
+    size: u64,
+) -> Result<Vec<u8>, String> {
     if size > maximum {
         return Err(format!("file_limit:{}", path_string(path)));
     }
@@ -379,7 +387,9 @@ fn collect_files(root: &Path) -> Result<FileBytes, String> {
     let mut files = BTreeMap::new();
     for (relative, (path, size)) in paths {
         reject_links(&path)?;
-        let bytes = read_bounded(&path, MAX_FILE_BYTES)?;
+        let file =
+            fs::File::open(&path).map_err(|e| format!("read_file:{}:{e}", path_string(&path)))?;
+        let bytes = read_bounded_at_size(&path, file, MAX_FILE_BYTES, size)?;
         if bytes.len() as u64 != size {
             return Err(format!("snapshot_file_changed:{relative}"));
         }
@@ -684,13 +694,17 @@ fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn atomic_write(
+fn apply_restore_file(
     root: &Path,
     relative: &str,
-    bytes: &[u8],
+    bytes: Option<&[u8]>,
     expected: Option<&str>,
 ) -> Result<(), String> {
     let target = project_path(root, relative)?;
+    let Some(bytes) = bytes else {
+        verify_expected(&target, expected)?;
+        return fs::remove_file(&target).map_err(|e| format!("delete_failed:{e}"));
+    };
     fs::create_dir_all(target.parent().ok_or("target_parent_missing")?)
         .map_err(|e| e.to_string())?;
     reject_links(&target)?;
@@ -715,9 +729,6 @@ fn atomic_write(
             fs::hard_link(&temp, &target).map_err(|e| format!("create_conflict:{e}"))?;
         } else {
             replace_file(&temp, &target)?;
-        }
-        if read_bounded(&target, MAX_FILE_BYTES)? != bytes {
-            return Err("restore_readback_mismatch".into());
         }
         Ok(())
     })();
@@ -781,32 +792,52 @@ fn restore_snapshot_checked(
         validate_restore_target(&root, relative, originals.contains_key(relative))?;
         operations.push(relative.clone());
     }
+    if cancelled() {
+        return Err("操作已取消".into());
+    }
     let mut restored = Vec::new();
     let mut deleted = Vec::new();
-    for relative in operations {
-        let result = (|| {
+    let mut applied = 0;
+    let result = (|| {
+        for relative in &operations {
+            let wanted = expected[relative].as_deref();
+            let bytes = originals.get(relative).map(Vec::as_slice);
+            apply_restore_file(&root, relative, bytes, wanted)?;
+            // Record the commit before readback so verification failures also unwind it.
+            applied += 1;
+            let target = root.join(relative);
+            if let Some(bytes) = bytes {
+                if read_bounded(&target, MAX_FILE_BYTES)? != bytes {
+                    return Err("restore_readback_mismatch".into());
+                }
+                restored.push(path_string(&target));
+            } else {
+                verify_expected(&target, None)?;
+                deleted.push(path_string(&target));
+            }
             if cancelled() {
                 return Err("操作已取消".into());
             }
-            let wanted = expected.get(&relative).and_then(|hash| hash.as_deref());
-            if let Some(bytes) = originals.get(&relative) {
-                atomic_write(&root, &relative, bytes, wanted)?;
-                restored.push(path_string(&root.join(&relative)));
-            } else {
-                let target = project_path(&root, &relative)?;
-                verify_expected(&target, wanted)?;
-                fs::remove_file(&target).map_err(|e| format!("delete_failed:{e}"))?;
-                deleted.push(path_string(&target));
-            }
-            Ok::<(), String>(())
-        })();
-        if let Err(error) = result {
-            return Err(format!(
-                "restore_apply_failed:{error}; restored_files={}; deleted_files={}",
-                serde_json::to_string(&restored).unwrap_or_default(),
-                serde_json::to_string(&deleted).unwrap_or_default()
-            ));
         }
+        Ok::<(), String>(())
+    })();
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        for relative in operations[..applied].iter().rev() {
+            // Undo only our own output; never overwrite a concurrent edit or recreation.
+            let written = originals.get(relative).map(|bytes| hash_bytes(bytes));
+            let before = current.get(relative).map(Vec::as_slice);
+            let undo = apply_restore_file(&root, relative, before, written.as_deref())
+                .and_then(|_| verify_expected(&root.join(relative), expected[relative].as_deref()));
+            if let Err(reason) = undo {
+                failures.push(format!("{relative}:{reason}"));
+            }
+        }
+        return Err(if failures.is_empty() {
+            format!("restore_apply_failed:{error}; rolled_back")
+        } else {
+            format!("restore_apply_failed:{error}; rollback_failed={failures:?}")
+        });
     }
     Ok(ProjectRestoreResult {
         restored_count: restored.len(),
@@ -1294,6 +1325,68 @@ mod tests {
         assert_eq!(
             fs::read(root.join("代码/main.e.txt")).unwrap(),
             "外部编辑".as_bytes()
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn cancelled_restore_undoes_writes_creations_and_deletions() {
+        let (root, snapshot) = fixture();
+        fs::write(root.join("a.txt"), b"original").unwrap();
+        fs::write(root.join("b.txt"), b"original").unwrap();
+        make_snapshot(&root, &snapshot);
+        fs::write(root.join("a.txt"), b"changed").unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        fs::write(root.join("c.bin"), [0, 255]).unwrap();
+        let before = collect_files(&root).unwrap();
+        let mut expected = current_expected(&root);
+        expected.push(ExpectedCurrentHash {
+            relative_path: "b.txt".into(),
+            current_hash: None,
+        });
+        let request = ProjectRestoreRequest {
+            project_dir: path_string(&root),
+            snapshot_path: path_string(&snapshot),
+            workflow_id: "wf1".into(),
+            expected_current_hashes: expected,
+            allow_create_deleted: true,
+        };
+        let error =
+            restore_snapshot_checked(request, None, || !root.join("c.bin").exists()).unwrap_err();
+        assert!(error.contains("操作已取消"), "{error}");
+        assert_eq!(collect_files(&root).unwrap(), before);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn late_restore_conflict_preserves_external_changes_during_rollback() {
+        let (root, snapshot) = fixture();
+        make_snapshot(&root, &snapshot);
+        for name in ["a.txt", "b.txt", "z.txt"] {
+            fs::write(root.join(name), b"new").unwrap();
+        }
+        let request = ProjectRestoreRequest {
+            project_dir: path_string(&root),
+            snapshot_path: path_string(&snapshot),
+            workflow_id: "wf1".into(),
+            expected_current_hashes: current_expected(&root),
+            allow_create_deleted: true,
+        };
+        let error = restore_snapshot_checked(request, None, || {
+            if !root.join("b.txt").exists() {
+                fs::write(root.join("b.txt"), b"external").unwrap();
+                fs::write(root.join("z.txt"), b"external").unwrap();
+            }
+            false
+        })
+        .unwrap_err();
+        assert!(error.contains("conflict:"), "{error}");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"external");
+        assert_eq!(fs::read(root.join("z.txt")).unwrap(), b"external");
+        assert!(
+            error.contains("rollback_failed") && error.contains("b.txt"),
+            "{error}"
         );
         cleanup(&root);
     }

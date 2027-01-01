@@ -223,7 +223,7 @@ fn check_spelling(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();
@@ -410,19 +410,8 @@ fn replace_many(source: &str, replacements: &[BatchReplacement]) -> Result<Strin
     let mut spans = Vec::new();
     for replacement in replacements {
         let search = lf(&replacement.search);
-        if search.is_empty() {
-            return Err("replacement_not_unique: search 不能为空".into());
-        }
-        let mut matches = source
-            .char_indices()
-            .map(|(index, _)| index)
-            .filter(|&index| source[index..].starts_with(&search));
-        let start = matches
-            .next()
-            .ok_or("replacement_not_unique: search 未匹配，请重新读取并扩大上下文")?;
-        if matches.next().is_some() {
-            return Err("replacement_not_unique: search 匹配多处，请扩大上下文".into());
-        }
+        let start = crate::local_files::unique_search_start(&source, &search)
+            .map_err(|reason| format!("replacement_not_unique: {reason}"))?;
         spans.push((start, start + search.len(), lf(&replacement.replace)));
     }
     spans.sort_by_key(|span| span.0);
@@ -1157,13 +1146,15 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
+            let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tmp/batch-edit-tests");
+            fs::create_dir_all(&parent).unwrap();
+            let root = parent.join(format!(
                 "eaicoding-batch-{}-{:016x}",
                 std::process::id(),
                 rand::random::<u64>()
             ));
             fs::create_dir(&root).unwrap();
-            Self(root)
+            Self(without_verbatim_prefix(fs::canonicalize(root).unwrap()))
         }
         fn path(&self, name: &str) -> PathBuf {
             self.0.join(name)

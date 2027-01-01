@@ -223,11 +223,14 @@ export function getTimelineBoundaryState(sessionId: string): { pauseEnvironment:
   const { view } = getTimeline(sessionId)
   const pendingControls = view.annotations.filter(note => note.control !== undefined && (note.control.outcome === null || note.control.outcome.status === 'answered'))
   const selected = view.trees.find(tree => tree.id === view.activeTreeId)
-  const latestTreeControl = [...view.annotations].reverse().find(note => note.target.kind === 'tree' && note.target.tree === view.activeTreeId && note.control !== undefined)
+  // A confirmed branch resume must still lift the older tree pause after it leaves pendingControls.
+  const latestBoundaryControl = [...view.annotations].reverse().find(note =>
+    note.target.kind !== 'report' && note.target.tree === view.activeTreeId && note.control !== undefined &&
+    (note.target.kind === 'tree' || (note.control.action === 'resume' && note.control.outcome?.status === 'applied')))
   const parents = new Set(selected?.tasks.filter(task => task.status !== 'retired').map(task => task.parent) ?? [])
   const unfinished = selected?.tasks.filter(task => !parents.has(task.id) && !['done', 'retired'].includes(task.status)) ?? []
   const resumeRequested = pendingControls.some(note => note.control?.action === 'resume' && note.target.kind !== 'report' && note.target.tree === view.activeTreeId)
-  const treePaused = latestTreeControl?.control?.action === 'pause' && !['completed', 'unavailable', 'superseded'].includes(latestTreeControl.control.outcome?.status ?? '') && !resumeRequested
+  const treePaused = latestBoundaryControl?.control?.action === 'pause' && !['completed', 'unavailable', 'superseded'].includes(latestBoundaryControl.control.outcome?.status ?? '') && !resumeRequested
   const allPaused = unfinished.length > 0 && unfinished.every(task => task.status === 'paused') && !resumeRequested
   const pauseEnvironment = pendingControls.some(note => note.control?.action === 'pause') || Boolean(treePaused) || allPaused
   const prompt = pauseEnvironment ? 'A user Timeline pause is in effect. Before environment work, apply requested pause states to the addressed leaves with timeline_tasks and save the reply with timeline_reply. Keep the paused scope stopped until the user explicitly requests resume. Timeline metadata tools remain available.' : ''

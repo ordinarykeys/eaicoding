@@ -32,34 +32,16 @@ export function buildOpenAIEndpoint(
   return `${trimmed}/${cleanEndpoint}`;
 }
 
-export function parseOpenAIResponseText(text: string): { text: string; toolCalls: ToolCall[] } {
-  const payloads = text.includes("data:")
-    ? parseSseJsonEvents(text).filter((json) => !isOpenAIUsageOnlyChunk(json))
-    : [safeParseJson(text)];
-  return {
-    text: payloads.map(extractTextFromOpenAIJson).join(""),
-    toolCalls: payloads.flatMap(extractToolCallsFromOpenAIJson),
-  };
-}
-
-export function parseSseJsonEvents(text: string): unknown[] {
-  const events: unknown[] = [];
-  const blocks = text.split(/\r?\n\r?\n/);
-  for (const block of blocks) {
-    const json = parseSseJsonBlock(block);
-    if (json !== null) events.push(json);
-  }
-  return events;
-}
-
 export function createSseJsonEventParser(onEvent: (json: unknown) => void): {
   feed: (chunk: string) => void;
   flush: () => void;
 } {
   let buffer = "";
+  let malformed = false;
+  let scanOffset = 0;
 
   const consumeBlock = (block: string) => {
-    const json = parseSseJsonBlock(block);
+    const json = parseSseJsonBlock(block, () => { malformed = true; });
     if (json !== null) onEvent(json);
   };
 
@@ -67,29 +49,35 @@ export function createSseJsonEventParser(onEvent: (json: unknown) => void): {
     feed(chunk: string) {
       buffer += chunk;
       while (true) {
-        const boundary = findSseBoundary(buffer);
-        if (!boundary) break;
+        const boundary = findSseBoundary(buffer, scanOffset);
+        if (!boundary) {
+          scanOffset = Math.max(0, buffer.length - 3);
+          break;
+        }
         consumeBlock(buffer.slice(0, boundary.index));
         buffer = buffer.slice(boundary.index + boundary.length);
+        scanOffset = 0;
       }
     },
     flush() {
       if (buffer.trim()) consumeBlock(buffer);
       buffer = "";
+      // feed() can run in a Tauri event listener outside the request’s try/catch.
+      if (malformed) throw new Error("模型响应流未完整结束：数据帧解析失败，未执行本轮工具调用。");
     },
   };
 }
 
-function findSseBoundary(text: string): { index: number; length: number } | null {
-  const lf = text.indexOf("\n\n");
-  const crlf = text.indexOf("\r\n\r\n");
+function findSseBoundary(text: string, fromIndex: number): { index: number; length: number } | null {
+  const lf = text.indexOf("\n\n", fromIndex);
+  const crlf = text.indexOf("\r\n\r\n", fromIndex);
   if (lf === -1 && crlf === -1) return null;
   if (lf === -1) return { index: crlf, length: 4 };
   if (crlf === -1) return { index: lf, length: 2 };
   return crlf <= lf ? { index: crlf, length: 4 } : { index: lf, length: 2 };
 }
 
-function parseSseJsonBlock(block: string): unknown | null {
+function parseSseJsonBlock(block: string, onMalformed: () => void): unknown | null {
   const data = block
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
@@ -101,6 +89,7 @@ function parseSseJsonBlock(block: string): unknown | null {
   try {
     return JSON.parse(data);
   } catch {
+    onMalformed();
     return null;
   }
 }
@@ -184,8 +173,7 @@ export function extractToolCallsFromOpenAIJson(json: unknown): ToolCall[] {
 }
 
 export function summarizeOpenAIJson(json: unknown, rawText: string): string {
-  const sseEvents = rawText.includes("data:") ? parseSseJsonEvents(rawText) : [];
-  const parsed = json ?? (sseEvents.length ? sseEvents[sseEvents.length - 1] : safeParseJson(rawText));
+  const parsed = json ?? safeParseJson(rawText);
   if (!parsed || typeof parsed !== "object") {
     return `响应不是 JSON，长度 ${rawText.length}。`;
   }

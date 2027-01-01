@@ -1,4 +1,5 @@
 import { isWebTool } from "./web-tools";
+import { resolveSearchReplaceEdit } from "./search-replace";
 import { completeScopeHistory } from '@/services/session-history';
 import { nanoid } from "nanoid";
 import { useChatStore } from '@/stores/chat';
@@ -167,7 +168,7 @@ const AGENT_SYSTEM_PROMPT = `你是 易语言 AI Coding Agent。你负责直接�
 - 用户点名 EXUI 时，先 inspect_support_library 核实实际支持库 GUID、版本和命令签名，再用 generate_gui_project 的 project.backend="exui" 生成。不得擅自替换成 native 控件或要求用户手工换库；只有实际后端返回 unsupported 时，说明具体不支持的能力。
 - 修改已有原生或 EXUI 窗口控件时，先 read_window_controls，再以当前 code_hash 为 expected_hash 调用 preview_window_control_edit，核对结构摘要后用 edit_window_controls 提交。删除或改名前先用 search_workspace 检查事件代码与其他源码引用，工具不会自动改写引用。用 set_attributes 改坐标，move 仅排序同父兄弟，不支持跨父或选择夹页迁移；插入片段不写 XML 注释、不携带既有 base64，不手改原生身份。提交后按任务需要回包 build_ecode_project 并核对结果；pack/unpack/compile 需分别验证，不能把预览当作打包或编译成功。
 - 控制台工程可用 generate_efile_from_code 生成；需要编译时调用 compile_efile。已有 ecode_dir 可修改 src/*.txt 源码、src/*.xml 原生窗口，再按需 build_ecode_project。project/_meta.json 的 ID/绑定与隐藏 native bin/maps/identity 由后端自动维护，必须保留且不能手改。旧 e2txt 工程可读取分析，构建前从原 .e 重新导出。
-- 新建程序才使用生成目录和新文件名；已有 .e 导出后回编或 build_ecode_project 省略输出路径时，默认按原 .e 路径和原文件名原位覆盖，用户可用 Git 恢复。只有用户明确要求另存时才传新的输出路径，不要自行创建时间戳副本。
+- 新建程序才使用生成目录和新文件名；已有 .e 回编省略输出路径时可能覆盖原件，桌面回包前由用户确认原件或副本。只有用户明确要求另存时才传新的输出路径；以工具回执中的实际路径为准，不要假定原件可恢复。
 - 修复/优化已有 .e 时，可按需使用 start_project_closed_loop / finish_project_closed_loop 管理修改与验证，或直接选择解析、导出、读取、地图、分析、基线和构建工具。推荐读取列表是参考，按任务选择相关源码。需要撤销时可用 restore_project_snapshot。
 - 需要验证修改时，应构建最新源码；旧编译成功不能证明新修改有效。编译失败根据 stderr 判断后续操作，环境缺失则说明具体依赖。仅在确实成功时声称编译通过。
 - 普通解释和单功能代码片段只做必要检索和语法检查，不强行生成工程、后台编译或反复请另一个模型评审。
@@ -838,45 +839,14 @@ function isSourceMutatingCall(call: ToolCall): boolean {
   return SOURCE_MUTATING_TOOLS.has(call.name) && call.arguments.dry_run !== true;
 }
 
-/** Pull the pending new source text from a mutating call's arguments, so we can
- *  run the EL pre-flight and show a preview before it touches disk. For
- *  save_text_file this is the whole `content`; for apply_search_replace it is
- *  the `replace` side of the patch. Returns "" when nothing is derivable. */
-function pendingSourceFromCall(call: ToolCall): string {
-  const args = call.arguments ?? {};
-  if (call.name === 'apply_batch_edit' && Array.isArray(args.edits)) return JSON.stringify(args.edits, null, 2);
-  if (call.name === 'edit_window_controls' && Array.isArray(args.operations)) return JSON.stringify(args.operations, null, 2);
-  if (call.name === "save_text_file") {
-    return typeof args.content === "string" ? args.content : "";
-  }
-  if (call.name === "apply_search_replace") {
-    if (typeof args.replace === "string") return args.replace;
-    // Whole-patch form: extract the REPLACE side from the block text.
-    if (typeof args.patch === "string") {
-      const sep = args.patch.indexOf("=======");
-      const end = args.patch.indexOf(">>>>>>> REPLACE");
-      if (sep >= 0 && end > sep) {
-        return args.patch.slice(sep + "=======".length, end).replace(/^\r?\n/, "");
-      }
-    }
-  }
-  return "";
-}
-
-function approvalTargetPath(call: ToolCall): string | undefined {
-  const args = call.arguments ?? {};
-  const path = typeof args.path === "string" ? args.path : undefined;
-  if (path) return path;
-  if (call.name === "apply_search_replace" && typeof args.patch === "string") {
-    const match = args.patch.match(/(?:^|\n)PATH:\s*(.+)\s*(?:\n|$)/i);
-    return match?.[1]?.trim() || undefined;
-  }
-  return undefined;
-}
-
 function makeApprovalRequest(call: ToolCall): AgentApprovalRequest {
-  const targetPath = approvalTargetPath(call);
-  const pending = pendingSourceFromCall(call);
+  const args = call.arguments;
+  const edit = call.name === "apply_search_replace" ? resolveSearchReplaceEdit(args) : null;
+  const targetPath = edit?.path ?? (typeof args.path === "string" ? args.path : undefined);
+  let pending = edit?.replace ?? "";
+  if (call.name === "save_text_file" && typeof args.content === "string") pending = args.content;
+  if (call.name === "apply_batch_edit" && Array.isArray(args.edits)) pending = JSON.stringify(args.edits, null, 2);
+  if (call.name === "edit_window_controls" && Array.isArray(args.operations)) pending = JSON.stringify(args.operations, null, 2);
   const diagnostics = pending
     && call.name !== 'edit_window_controls' ? findEplSourceDiagnostics(pending)
         .filter((item) => item.severity === "error")
@@ -1005,7 +975,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
   let tree: SubagentCoordinator | undefined;
   const agentName = options.subagentContext?.name ?? ROOT_AGENT;
   const toolOutputScope = options.sessionId ?? options.subagentContext?.toolOutputScope ?? `run:${scopeId}`;
-  const restricted = options.mode === 'plan' || options.mode === 'read-only' || resolveSessionPermissionMode(options.sessionId, options.permissionMode) === 'read-only' || !!options.sessionId && isPlanMode(workflowForRequest(options.sessionId));
+  const restricted = options.mode === 'plan' || options.mode === 'read-only' || !!options.resumeSnapshot?.trace.readOnlyCheck || resolveSessionPermissionMode(options.sessionId, options.permissionMode) === 'read-only' || !!options.sessionId && isPlanMode(workflowForRequest(options.sessionId));
   const providerRef: { current: BaseLLMProvider | null } = { current: null };
   let aborted = false;
   let finished = false;
@@ -1059,6 +1029,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
     const startedAt = Date.now();
     const trace: AgentTrace = options.resumeSnapshot ? { ...structuredClone(options.resumeSnapshot.trace), outcome: 'max_steps', finalAnswer: '' } : {
       goal: options.userInput,
+      ...(options.mode === "read-only" ? { readOnlyCheck: true } : {}),
       steps: [],
       finalAnswer: "",
       outcome: "max_steps",
@@ -1192,6 +1163,7 @@ export function startAgentRun(options: AgentRunOptions): AgentRunHandle {
         requireSourceApproval: options.unifiedToolApproval === true && options.approveSourceEdits === true,
         sourceApprovalRequest: isSourceMutatingCall({ id, name, arguments: args }) ? makeApprovalRequest({ id, name, arguments: args }) : undefined,
         resolvePermissionMode: () => restricted || options.sessionId && isPlanMode(workflowForRequest(options.sessionId)) ? "read-only" : resolveSessionPermissionMode(options.sessionId, options.permissionMode),
+        requestPackTarget: requestApproval,
         requestPermissionApproval: requestApproval ? async request => (await requestApproval(request)).verdict === "approve" : undefined,
         toolOutputMaxChars: Math.max(256, Math.min(8192, toolOutputTokenLimit(options.config) * 2)),
       });

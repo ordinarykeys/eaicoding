@@ -7,7 +7,7 @@ use tokio::io::AsyncReadExt;
 pub(crate) static FILE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 
-fn code_hash(bytes: &[u8]) -> String {
+pub(crate) fn code_hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -601,17 +601,24 @@ pub struct TextPatchResult {
     source_change: Option<SourceChange>,
 }
 
+pub(crate) fn unique_search_start(source: &str, search: &str) -> Result<usize, &'static str> {
+    let first = search.chars().next().ok_or("SEARCH 不能为空")?;
+    let start = source
+        .find(search)
+        .ok_or("SEARCH 未匹配，请重新读取并扩大上下文")?;
+    // Advance one character, not the whole match: overlapping occurrences are ambiguous.
+    if source[start + first.len_utf8()..].contains(search) {
+        return Err("SEARCH 匹配多处，请扩大上下文");
+    }
+    Ok(start)
+}
+
 fn replace_unique(source: &str, search: &str, replacement: &str) -> Result<String, String> {
-    if search.is_empty() {
-        return Err("SEARCH 不能为空".into());
-    }
     let normalize = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
-    let normalized = normalize(source);
+    let mut result = normalize(source);
     let search = normalize(search);
-    if normalized.match_indices(&search).count() != 1 {
-        return Err("SEARCH 未匹配或匹配多处，请重新读取并扩大上下文".into());
-    }
-    let result = normalized.replacen(&search, &normalize(replacement), 1);
+    let start = unique_search_start(&result, &search)?;
+    result.replace_range(start..start + search.len(), &normalize(replacement));
     Ok(if source.contains("\r\n") {
         result.replace('\n', "\r\n")
     } else {
@@ -956,6 +963,8 @@ mod source_tests {
             result[..result.find("目标").unwrap()]
         );
         assert!(replace_unique("重复重复", "重复", "修改").is_err());
+        assert!(replace_unique("哈哈哈", "哈哈", "修改").is_err());
+        assert_eq!(replace_unique("哈哈哈", "哈哈哈", "改").unwrap(), "改");
     }
     #[test]
     fn stale_hash_rejects_patch_and_whole_file_write() {

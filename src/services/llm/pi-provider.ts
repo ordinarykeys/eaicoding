@@ -143,61 +143,62 @@ export class PiProvider extends BaseLLMProvider {
 
 export function piContext(messages: ChatMessage[], config: LLMConfig, options?: StreamOptions, images?: ImageData) {
   const api = config.modelMetadata?.api ?? (config.protocol === "openai-chat-completions" ? "openai-completions" : config.protocol);
-      const history: Message[] = messages
-        .filter((m) => m.role !== "system")
-        .map((m) => {
-          if (m.role === "tool")
-            return {
-              role: "toolResult",
-              toolCallId: m.toolCallId ?? "unknown",
-              toolName: m.toolName ?? "tool",
-              content: [{ type: "text", text: m.content }],
-              isError: false,
-              timestamp: m.timestamp,
-            };
-          if (m.role === "user")
-            return { role: "user", content: m.images?.length ? userImageContent(m, images) : m.content, timestamp: m.timestamp };
-          // Preserve signatures and provider replay metadata within and across tool steps.
-          if (
-            m.providerMessage &&
-            typeof m.providerMessage === "object" &&
-            (m.providerMessage as AssistantMessage).role === "assistant" &&
-            Array.isArray((m.providerMessage as AssistantMessage).content) &&
-            typeof (m.providerMessage as AssistantMessage).api === "string"
-          )
-            return m.providerMessage as AssistantMessage;
-          const content: AssistantMessage["content"] = m.content
-            ? [{ type: "text", text: m.content }]
-            : [];
-          for (const call of m.toolCalls ?? [])
-            content.push({
-              type: "toolCall",
-              id: call.id,
-              name: call.name,
-              arguments: call.arguments as never,
-            });
-          return {
-            role: "assistant",
-            content,
-            api,
-            provider: config.provider,
-            model: config.model,
-            usage: zeroUsage,
-            stopReason: m.toolCalls?.length ? "toolUse" : "stop",
-            timestamp: m.timestamp,
-          } as AssistantMessage;
-        });
-      return normalizeContext({
-        systemPrompt:
-          messages
-            .filter((m) => m.role === "system")
-            .map((m) => m.content)
-            .join("\n\n") || config.systemPrompt,
-        messages: history,
-        tools: (options?.tools ?? []).map((t) => ({
-          name: t.name,
-          description: t.description,
-          parameters: toolJsonSchema(t.parameters, true) as typeof t.parameters,
-        })),
+  const history: Message[] = [];
+  const system: string[] = [];
+  for (const m of messages) {
+    if (m.role === "system") {
+      system.push(m.content);
+    } else if (m.role === "tool") {
+      history.push({
+        role: "toolResult",
+        toolCallId: m.toolCallId ?? "unknown",
+        toolName: m.toolName ?? "tool",
+        content: [{ type: "text", text: m.content }],
+        isError: false,
+        timestamp: m.timestamp,
       });
+    } else if (m.role === "user") {
+      history.push({ role: "user", content: m.images?.length ? userImageContent(m, images) : m.content, timestamp: m.timestamp });
+    } else if (
+      m.providerMessage &&
+      typeof m.providerMessage === "object" &&
+      (m.providerMessage as AssistantMessage).role === "assistant" &&
+      Array.isArray((m.providerMessage as AssistantMessage).content) &&
+      typeof (m.providerMessage as AssistantMessage).api === "string"
+    ) {
+      // Preserve signatures and provider replay metadata within and across tool steps.
+      history.push(m.providerMessage as AssistantMessage);
+    } else {
+      const content: AssistantMessage["content"] = m.content ? [{ type: "text", text: m.content }] : [];
+      if (m.toolCalls) {
+        for (const call of m.toolCalls) {
+          content.push({
+            type: "toolCall",
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments as never,
+          });
+        }
+      }
+      history.push({
+        role: "assistant",
+        content,
+        api,
+        provider: config.provider,
+        model: config.model,
+        usage: zeroUsage,
+        stopReason: m.toolCalls?.length ? "toolUse" : "stop",
+        timestamp: m.timestamp,
+      } as AssistantMessage);
+    }
+  }
+  return normalizeContext({
+    systemPrompt: system.join("\n\n") || config.systemPrompt,
+    messages: history,
+    tools: (options?.tools ?? []).map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters: toolJsonSchema(t.parameters, true) as typeof t.parameters,
+    })),
+  });
 }

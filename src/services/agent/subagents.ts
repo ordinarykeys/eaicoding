@@ -20,19 +20,24 @@ export interface SubagentRun {
   promise: Promise<AgentTrace>; abort: () => void; pause: () => void; resume: () => void;
 }
 interface Entry {
-  view: SubagentSnapshot; history: ChatMessage[]; handle?: SubagentRun; promise?: Promise<void>;
+  view: SubagentSnapshot; history: ChatMessage[]; handle?: SubagentRun; promise?: Promise<void>; stopping?: boolean;
 }
 
-function updateEvidence(view: SubagentSnapshot, trace: AgentTrace): void {
-  view.completedSteps = trace.steps
+function updateEvidence(view: SubagentSnapshot, trace: AgentTrace, previous: SubagentSnapshot): void {
+  // Each activation reports its whole trace, starting again at step one.
+  const priorSteps = previous.completedSteps ?? [];
+  const offset = priorSteps.at(-1)?.index ?? 0;
+  const completed = trace.steps
     .filter(step => step.toolCalls.length === step.toolResults.length)
-    .map(step => ({ index: step.index, finishReason: step.finishReason,
+    .map(step => ({ index: offset + step.index, finishReason: step.finishReason,
       toolNames: step.toolCalls.map(call => call.name),
       failedTools: step.toolResults.filter(result => !result.ok).map(result => result.toolName) }));
-  view.changedFiles = [...new Set(trace.steps.flatMap(step => step.toolResults.flatMap(result => [
+  view.completedSteps = [...priorSteps, ...completed];
+  const changed = trace.steps.flatMap(step => step.toolResults.flatMap(result => [
     ...(result.sourceChange ? [result.sourceChange.path] : []),
     ...(result.sourceChanges ?? []).map(change => change.path),
-  ])))];
+  ]));
+  view.changedFiles = [...new Set([...(view.changedFiles ?? []), ...changed])];
   const pending = trace.steps.flatMap(step => step.toolCalls
     .filter(call => !step.toolResults.some(result => result.toolCallId === call.id))
     .map(call => {
@@ -42,9 +47,14 @@ function updateEvidence(view: SubagentSnapshot, trace: AgentTrace): void {
         : [];
       return { callId: call.id, toolName: call.name, paths };
     }));
-  if (pending.length) view.pendingCalls = pending;
-  else if (trace.outcome === 'answer' || trace.outcome === 'needs_input'
-    || (view.pendingCalls ?? []).every(call => trace.steps.some(step => step.toolResults.some(result => result.toolCallId === call.callId)))) view.pendingCalls = [];
+  const priorPending = previous.pendingCalls ?? [];
+  if (!pending.length && trace.outcome !== 'answer' && trace.outcome !== 'needs_input') {
+    // Cancellation can omit the in-flight step from the final trace.
+    for (const call of (view.pendingCalls ?? []).slice(priorPending.length)) {
+      if (!trace.steps.some(step => step.toolResults.some(result => result.toolCallId === call.callId))) pending.push(call);
+    }
+  }
+  view.pendingCalls = [...priorPending, ...pending];
 }
 
 function toolSnapshot(view: SubagentSnapshot): Omit<SubagentSnapshot, 'prompt' | 'completedSteps' | 'changedFiles' | 'pendingCalls'> {
@@ -122,11 +132,12 @@ export class SubagentCoordinator {
   }
 
   private run(entry: Entry, prompt: string): void {
-    entry.view = { ...entry.view, status: 'running', result: undefined, endedAt: undefined, currentStatus: '准备任务' };
-    const priorCalls = entry.view.toolCallCount;
+    const previous = entry.view;
+    entry.stopping = false;
+    entry.view = { ...previous, status: 'running', result: undefined, endedAt: undefined, currentStatus: '准备任务' };
     // Reserve capacity before invoking user code, including nested spawns.
     this.changed();
-    if (this.closed) {
+    if (this.closed || entry.stopping) {
       entry.view.status = 'aborted'; entry.view.result = '父任务已停止。';
       entry.view.endedAt = Date.now(); entry.view.currentStatus = undefined;
       entry.promise = Promise.resolve(); this.changed(); return;
@@ -134,14 +145,14 @@ export class SubagentCoordinator {
     const finish = (trace?: AgentTrace, error?: unknown) => {
       entry.handle = undefined;
       if (trace) this.onUsage?.(trace.usage);
-      if (trace) updateEvidence(entry.view, trace);
-      entry.view.toolCallCount = priorCalls + (trace?.toolCallCount ?? 0);
+      if (trace) updateEvidence(entry.view, trace, previous);
+      entry.view.toolCallCount = previous.toolCallCount + (trace?.toolCallCount ?? 0);
       entry.view.status = trace?.outcome === 'answer' ? 'completed' : trace?.outcome === 'aborted' ? 'aborted' : trace?.outcome === 'needs_input' ? 'needs_input' : 'error';
       entry.view.result = trace?.finalAnswer || (error instanceof Error ? error.message : error ? String(error) : '子智能体未返回完整答复');
       entry.view.endedAt = Date.now();
       entry.view.currentStatus = undefined;
       const pending = this.drain(entry.view.name);
-      if (pending.length && !this.closed && entry.view.status !== 'aborted') {
+      if (pending.length && !this.closed && !entry.stopping && entry.view.status !== 'aborted') {
         this.run(entry, pending.join(String.fromCharCode(10, 10)));
         return;
       }
@@ -155,11 +166,12 @@ ${result.slice(0, MAX_NOTICE_CHARS)}${suffix}`);
     try {
       const handle = this.start({ name: entry.view.name, parent: entry.view.parent, prompt, history: structuredClone(entry.history),
         onStatus: status => { entry.view.currentStatus = status; this.changed(); },
-        onTrace: trace => { entry.view.toolCallCount = priorCalls + trace.toolCallCount; updateEvidence(entry.view, trace); this.changed(); },
+        onTrace: trace => { entry.view.toolCallCount = previous.toolCallCount + trace.toolCallCount; updateEvidence(entry.view, trace, previous); this.changed(); },
         onConversation: messages => { entry.history = structuredClone(messages); },
       });
       entry.handle = handle;
-      if (this.paused) handle.pause();
+      if (entry.stopping) handle.abort();
+      else if (this.paused) handle.pause();
       entry.promise = handle.promise.then(trace => finish(trace), error => finish(undefined, error));
     } catch (error) { finish(undefined, error); entry.promise = Promise.resolve(); }
   }
@@ -174,6 +186,7 @@ ${message}`;
     else {
       const entry = this.entries.get(target);
       if (!entry) throw new Error('目标智能体不属于当前任务树');
+      if (entry.view.status === 'running' && entry.stopping) throw new Error('目标智能体正在停止，请等待结束后再发送消息');
       if (entry.view.status === 'running') this.enqueue(target, text);
       else { this.capacity(); this.run(entry, text); }
     }
@@ -207,17 +220,22 @@ ${message}`;
       await abortable(Promise.all(this.descendants(name).filter(entry => entry.view.status === 'running').map(entry => entry.promise)), signal);
     }
   }
+  private stop(entry: Entry): void {
+    if (entry.view.status !== 'running' || entry.stopping) return;
+    entry.stopping = true;
+    entry.handle?.abort();
+  }
   cancel(caller: string, target: string) {
     this.requireCaller(caller);
     if (target === ROOT_AGENT || target === caller || caller !== ROOT_AGENT && !target.startsWith(caller + '/')) throw new Error('只能停止自己的子智能体');
     const entry = this.entries.get(target);
     if (!entry) throw new Error('子智能体不存在');
-    for (const child of [entry, ...this.descendants(target)]) child.handle?.abort();
+    for (const child of [entry, ...this.descendants(target)]) this.stop(child);
     return { cancelled: target };
   }
   stopChildren(name: string): void {
     if (name === ROOT_AGENT) this.closed = true;
-    for (const entry of this.descendants(name)) entry.handle?.abort();
+    for (const entry of this.descendants(name)) this.stop(entry);
   }
   setPaused(name: string, paused: boolean): void {
     if (name === ROOT_AGENT) this.paused = paused;

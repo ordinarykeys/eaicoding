@@ -286,14 +286,23 @@ mod tests {
     use super::*;
 
     fn fixture(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tmp/agent-context-tests");
+        fs::create_dir_all(&parent).unwrap();
+        let root = parent.join(format!(
             "eaicoding-context-test-{}-{}-{}",
             std::process::id(),
             rand::random::<u64>(),
             label
         ));
         fs::create_dir_all(&root).unwrap();
-        root
+        let canonical = fs::canonicalize(root).unwrap();
+        #[cfg(windows)]
+        {
+            let text = canonical.to_string_lossy();
+            return PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        }
+        #[cfg(not(windows))]
+        canonical
     }
 
     #[test]

@@ -190,6 +190,22 @@ try {
     } finally { await tree.dispose(); await other.tree.dispose(); }
   });
 
+  test('cancellation during cleanup prevents a queued follow-up from starting a new run', async () => {
+    const { tree, starts } = controlledTree();
+    try {
+      tree.spawn('lead', 'inspect', 'inspect', 'worker');
+      tree.send('lead', 'worker', 'queued before cancellation');
+      starts[0].done.resolve(traceOf('already answered'));
+      tree.cancel('lead', 'worker');
+      assert.throws(() => tree.send('lead', 'worker', 'late message'), /正在停止/);
+      await starts[0].done.promise;
+      assert.equal(starts.length, 1);
+      assert.equal(tree.list('lead').running, 0);
+      tree.send('lead', 'worker', 'explicit continuation');
+      assert.equal(starts.length, 2);
+    } finally { await tree.dispose(); }
+  });
+
   test('timed-out and cancelled waits release subscriptions before a later continuation', async () => {
     const { tree, starts } = controlledTree(); let activeSubscriptions = 0; const subscribe = tree.subscribe.bind(tree);
     tree.subscribe = listener => { activeSubscriptions++; const release = subscribe(listener); return () => { activeSubscriptions--; release(); }; };
@@ -213,6 +229,18 @@ try {
       let snapshot = tree.snapshots()[0]; assert.deepEqual(snapshot.pendingCalls, [{ callId: 'uncertain-write', toolName: 'save_text_file', paths: ['D:/fixture/subagents/pending.epl'] }]); assert.deepEqual(snapshot.completedSteps, []);
       starts[0].input.onTrace(completed); snapshot = tree.snapshots()[0]; assert.deepEqual(snapshot.pendingCalls, []); assert.deepEqual(snapshot.changedFiles, ['D:/fixture/subagents/pending.epl']); assert.equal(snapshot.completedSteps[0].toolNames[0], 'save_text_file');
       starts[0].done.resolve(completed); await tree.join('lead', new AbortController().signal); assert.equal(tree.snapshots()[0].status, 'completed');
+      tree.send('lead', 'writer', 'Update one more file');
+      const nextWrite = call('save_text_file', { path: 'second.epl' }, 'second-write');
+      starts[1].input.onTrace({ ...unfinished, steps: [{ ...unfinished.steps[0], toolCalls: [nextWrite] }] });
+      tree.cancel('lead', 'writer'); await tree.join('lead', new AbortController().signal);
+      tree.send('lead', 'writer', 'Report progress');
+      const answer = { ...traceOf('report'), steps: [{ index: 1, finishReason: 'answer', toolCalls: [], toolResults: [] }] };
+      starts[2].input.onTrace(answer); starts[2].done.resolve(answer);
+      await tree.join('lead', new AbortController().signal);
+      snapshot = tree.snapshots()[0];
+      assert.deepEqual(snapshot.changedFiles, ['D:/fixture/subagents/pending.epl']);
+      assert.deepEqual(snapshot.completedSteps.map(step => step.index), [1, 2]);
+      assert.deepEqual(snapshot.pendingCalls, [{ callId: 'second-write', toolName: 'save_text_file', paths: ['second.epl'] }]);
     } finally { await tree.dispose(); }
   });
 

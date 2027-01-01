@@ -79,6 +79,20 @@ test('literal search preserves matches at scan boundaries and resumes every offs
   assert.deepEqual(actual, baseline.matches.map(match => [match.reference.ref, match.line, match.offset])); assert.equal((await api.searchToolOutputs('search', 'a.*[0]')).matches.length, 0);
   return { matches: actual.length, pages };
 });
+test('one-position search pages keep overlapping matches that end beyond the scan budget', async () => {
+  const item = result('overlap', ['甲甲甲']);
+  const reference = await api.archiveToolOutput('overlap', 'run', item);
+  const lines = JSON.stringify(item, null, 2).split(LF);
+  const line = lines.findIndex(text => text.includes('甲甲甲')) + 1;
+  const start = lines[line - 1].indexOf('甲');
+  let cursor = { ref: reference.ref, line, offset: start - 1 };
+  for (const offset of [start - 1, start, start + 1, start + 2]) {
+    const page = await api.searchToolOutputs('overlap', '甲甲', { cursor, maxScanChars: 1 });
+    assert.deepEqual(page.matches.map(match => match.offset), offset === start || offset === start + 1 ? [offset] : []);
+    assert.deepEqual(page.nextCursor, { ref: reference.ref, line, offset: offset + 1 });
+    cursor = page.nextCursor;
+  }
+});
 test('read and search cursors advance across line boundaries without splitting the complete archive', async () => {
   const reference = await api.archiveToolOutput('line-cursors', 'run', result('line-cursors', { text: 'first\nsecond\nthird' }));
   const all = await readAll('line-cursors', reference, 19);

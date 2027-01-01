@@ -886,42 +886,39 @@ fn save_text_file_payload_matches(call: &Call, payload: &Value) -> bool {
         && payload["expectedHash"] == call.arguments["expected_hash"]
 }
 
-fn strip_one_line_ending_start(value: &str) -> &str {
-    value
-        .strip_prefix("\r\n")
-        .or_else(|| value.strip_prefix('\n'))
-        .unwrap_or(value)
-}
-
-fn strip_one_line_ending_end(value: &str) -> &str {
-    value
-        .strip_suffix("\r\n")
-        .or_else(|| value.strip_suffix('\n'))
-        .unwrap_or(value)
-}
-
 fn parsed_search_replace_patch(text: &str) -> Option<(String, String, String)> {
-    let path = text.lines().find_map(|line| {
+    let lines: Vec<_> = text.split('\n').collect();
+    let markers = ["<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE"];
+    let mut positions = Vec::new();
+    for (index, raw) in lines.iter().enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if markers.contains(&line) {
+            if line != *markers.get(positions.len())? {
+                return None;
+            }
+            positions.push(index);
+        }
+    }
+    let [start, separator, end] = positions[..] else {
+        return None;
+    };
+    let header = lines[..start].iter().find(|line| {
         line.get(..5)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("PATH:"))
-            .map(|_| line[5..].trim())
-            .filter(|path| !path.is_empty())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PATH:"))
     })?;
-    let search_marker = "<<<<<<< SEARCH";
-    let replace_marker = ">>>>>>> REPLACE";
-    let search_start = text.find(search_marker)? + search_marker.len();
-    let separator = text.find("=======")?;
-    let replace_end = text.find(replace_marker)?;
-    if !(search_start < separator && separator < replace_end) {
+    let path = header[5..].trim();
+    let field = |from: usize, to: usize| {
+        let mut value = lines[from + 1..to].join("\n");
+        if value.ends_with('\r') {
+            value.pop();
+        }
+        value
+    };
+    let search = field(start, separator);
+    if path.is_empty() || search.is_empty() {
         return None;
     }
-    let search =
-        strip_one_line_ending_end(strip_one_line_ending_start(&text[search_start..separator]));
-    let replace_start = separator + "=======".len();
-    let replace = strip_one_line_ending_end(strip_one_line_ending_start(
-        &text[replace_start..replace_end],
-    ));
-    Some((path.to_owned(), search.to_owned(), replace.to_owned()))
+    Some((path.to_owned(), search, field(separator, end)))
 }
 
 fn apply_search_replace_payload_matches(call: &Call, payload: &Value) -> bool {
@@ -931,23 +928,21 @@ fn apply_search_replace_payload_matches(call: &Call, payload: &Value) -> bool {
     {
         parsed_search_replace_patch(patch)
     } else {
-        call.arguments["path"]
-            .as_str()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(|path| {
-                (
-                    path.to_owned(),
-                    call.arguments["search"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    call.arguments["replace"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                )
-            })
+        let (Some(path), Some(search), Some(replace)) = (
+            call.arguments["path"].as_str(),
+            call.arguments["search"].as_str(),
+            call.arguments["replace"].as_str(),
+        ) else {
+            return false;
+        };
+        if path.trim().is_empty() || search.is_empty() {
+            return false;
+        }
+        Some((
+            path.trim().to_owned(),
+            search.to_owned(),
+            replace.to_owned(),
+        ))
     };
     let Some((path, search, replace)) = fields else {
         return false;
@@ -2931,6 +2926,20 @@ mod tests {
             }),
         );
         check_invoke("diff_project_snapshot", &state_diff).unwrap();
+    }
+
+    #[test]
+    fn search_replace_markers_must_be_standalone_lines() {
+        let patch = "PATH: demo.txt\r\n<<<<<<< SEARCH\r\nprefix=======suffix\r\n=======\r\na >>>>>>> REPLACE b\r\nlast\r\n>>>>>>> REPLACE";
+        assert_eq!(
+            parsed_search_replace_patch(patch),
+            Some((
+                "demo.txt".into(),
+                "prefix=======suffix".into(),
+                "a >>>>>>> REPLACE b\r\nlast".into()
+            ))
+        );
+        assert!(parsed_search_replace_patch(&format!("{patch}\n{patch}")).is_none());
     }
 
     #[test]

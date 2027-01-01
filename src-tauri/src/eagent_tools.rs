@@ -416,7 +416,7 @@ pub(crate) fn ensure_bundled_eroot(app: &AppHandle) -> Option<PathBuf> {
     prepare_eroot(&zip, &installed_root)
 }
 
-fn prepare_eroot(zip: &Path, installed_root: &Path) -> Option<PathBuf> {
+pub(crate) fn prepare_eroot(zip: &Path, installed_root: &Path) -> Option<PathBuf> {
     let installed_exe = installed_root.join("e.exe");
     if installed_exe.is_file() && !incomplete_marker(&installed_root).exists() {
         match read_fingerprint(installed_root) {
@@ -567,6 +567,7 @@ mod resource_tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the locally bundled EXUI runtime archive"]
     fn protected_exui_restores_all_required_files_and_preserves_local_version() {
         let root = std::env::temp_dir().join(format!(
             "eaicoding-exui-version-{:016x}",

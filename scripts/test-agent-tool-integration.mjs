@@ -17,7 +17,7 @@ const previousGlobal = Object.getOwnPropertyDescriptor(globalThis, fixtureKey);
 const fixtureRef = "const fixture = globalThis[Symbol.for('eaicoding.test.agent-tool-integration')];";
 const replacements = new Map([
   ['@tauri-apps/api/core', fixtureRef + ' export const invoke = (command, args) => fixture.invoke(command, args);'],
-  ['@tauri-apps/plugin-dialog', "export const open = () => { throw new Error('Unexpected native dialog'); }; export const save = open;"],
+  ['@tauri-apps/plugin-dialog', fixtureRef + " export const open = () => { throw new Error('Unexpected native dialog'); }; export const save = options => fixture.save(options);"],
   ['@/stores/chat', fixtureRef + ' export const useChatStore = { getState: () => fixture.chat };'],
   ['@/stores/settings', fixtureRef + ' export const useSettingsStore = { getState: () => fixture.settings };'],
   ['./tool-output-tools', 'export const toolOutputTools = [];'],
@@ -45,7 +45,9 @@ after(() => {
   if (previousGlobal) Object.defineProperty(globalThis, fixtureKey, previousGlobal);
   else delete globalThis[fixtureKey];
 });
-const check = (name, run) => test(name, { timeout: 20000 }, run);
+// Windows may need a cold Add-Type launcher compile before the first real child.
+// That startup has its own 90s bound and is deliberately outside command runtime.
+const check = (name, run) => test(name, { timeout: 120000 }, run);
 const config = (commandsEnabled = true) => ({ skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled, allowedExecutables: [process.execPath], mcpServers: [], idleTimeoutSeconds: 600 });
 const nodeCommand = source => ({ executable: process.execPath, args: ['-e', source], timeoutMs: 15000 });
 const idleCommand = () => nodeCommand('process.stdout.write("READY\\n"); process.stdin.resume();');
@@ -81,7 +83,7 @@ async function runningCommand(runtime, request, scopeId) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     const job = runtime.jobs.list(scopeId).jobs[0];
-    if (job) { await readUntil(request, scopeId, job.jobId, page => page.stdout.includes('READY')); return job; }
+    if (job) return readUntil(request, scopeId, job.jobId, page => page.stdout.includes('READY'));
     await delay(10);
   }
   assert.fail('Synchronous command never entered the real process manager');
@@ -96,6 +98,26 @@ await check('synchronous runtime commands report actual exit status and forget p
     const failed = await request({ operation: 'command.run', scopeId: 'sync', ...nodeCommand('process.stderr.write("exit-seven"); process.exitCode = 7;') });
     assert.equal(failed.success, false); assert.equal(failed.exitCode, 7); assert.equal(failed.stderr, 'exit-seven');
     assert.deepEqual(runtime.jobs.list('sync').jobs, [], 'synchronous jobs must not consume the retained-job budget');
+  });
+});
+
+if (process.platform === 'win32') await check('allowlisted Node and CMD names resolve on PATH and preserve arguments', async () => {
+  await withRuntime(async ({ settings, request, temp }) => {
+    const scopeId = 'command-names', bin = path.join(temp, 'bin'), shim = 'eaicoding-probe.cmd';
+    await mkdir(bin);
+    await writeFile(path.join(bin, shim), '@echo off\r\necho [%~1][%~2]\r\n');
+    settings.allowedExecutables = ['node', shim];
+    await request({ operation: 'scope.open', scopeId, workspaceRoot: temp });
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = [bin, path.dirname(process.execPath), originalPath].filter(Boolean).join(path.delimiter);
+      const node = await request({ operation: 'command.run', scopeId, executable: 'node', args: ['--version'] });
+      assert.equal(node.success, true); assert.equal(node.stdout.trim(), process.version);
+      const cmd = await request({ operation: 'command.run', scopeId, executable: shim, args: ['first', 'two words'] });
+      assert.equal(cmd.success, true); assert.equal(cmd.stdout.trim(), '[first][two words]');
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+    }
   });
 });
 
@@ -185,6 +207,7 @@ async function fixture(run, { commandsEnabled = true, readOnly = false } = {}) {
       env.operations.delete(request.operationId); return;
     }
     if (command === 'write_text_file') return { path: args.filePath, bytes: Buffer.byteLength(args.content), source_change: { path: args.filePath, before: 'old\n', after: args.content } };
+    if (command === 'apply_text_patch_for_agent') return { path: args.filePath, replacements: 1, changed: true };
     if (command === 'apply_batch_edit_for_agent') return copy({ ...env.batchReply, dry_run: args.dryRun });
     throw new Error('Unexpected native IPC: ' + command);
   };
@@ -210,6 +233,99 @@ async function fixture(run, { commandsEnabled = true, readOnly = false } = {}) {
     } finally { await rm(temp, { recursive: true, force: true }); }
   }
 }
+
+await check('pack target approval precedes execution and uses the selected .e path', async () => {
+  await fixture(async ({ env, execute, workspaceRoot, ctx }) => {
+    const originalPath = path.join(workspaceRoot, '原件.e');
+    const copyPath = path.join(workspaceRoot, '工程副本.e');
+    const outputs = [];
+    const invoke = env.invoke;
+    env.invoke = async (command, args) => {
+      if (command === 'session_history_native_paths') {
+        const resolved = args.request.args;
+        const outputPath = resolved.outputPath || originalPath;
+        return { args: { ...resolved, outputPath }, paths: [outputPath] };
+      }
+      if (command !== 'generate_efile_from_ecode') return invoke(command, args);
+      outputs.push(args.outputPath);
+      return { success: true, output_path: args.outputPath, ecode_dir: workspaceRoot, files: [], stdout: '', stderr: '' };
+    };
+    const pack = (decision, args = {}) => execute('generate_efile_from_ecode', { ecode_dir: workspaceRoot, ...args }, {
+      ...ctx, allowDialog: true, requestPackTarget: async request => {
+        assert.equal(request.packTarget, true);
+        assert.equal(request.targetPath, args.output_path ?? originalPath);
+        return decision;
+      },
+    });
+    assert.equal((await pack({ verdict: 'reject' })).ok, false);
+    env.save = async () => null;
+    assert.equal((await pack({ verdict: 'approve', saveAs: true })).ok, false);
+    assert.deepEqual(outputs, []);
+    env.save = async () => originalPath;
+    assert.equal((await pack({ verdict: 'approve', saveAs: true })).ok, false);
+    assert.deepEqual(outputs, []);
+    env.save = async () => copyPath;
+    const copy = await pack({ verdict: 'approve', saveAs: true });
+    assert.equal(copy.ok, true, copy.error);
+    assert.equal(copy.content.pack_target, 'save-as');
+    assert.equal((await pack({ verdict: 'approve' })).ok, true);
+    assert.equal((await pack({ verdict: 'approve' }, { output_path: copyPath })).ok, true);
+    assert.deepEqual(outputs, [copyPath, originalPath, copyPath]);
+  });
+});
+
+await check('finish_project_closed_loop inherits the link mode unless explicitly overridden', async () => {
+  await fixture(async ({ env, execute, workspaceRoot }) => {
+    const workflowId = 'link_mode';
+    const base = path.join(workspaceRoot, '.eagent', 'closed-loop', workflowId);
+    const state = { workflowId, ecodeDir: workspaceRoot, modulePaths: [], statePath: base + '.state.json', snapshotPath: base + '.snapshot.json' };
+    const invoke = env.invoke;
+    const compiled = [];
+    let savedMode;
+    env.invoke = async (command, args) => {
+      if (command === 'session_history_native_paths') return { args: args.request.args, paths: [workspaceRoot] };
+      if (command === 'read_text_file_for_agent') {
+        if (savedMode === undefined || !args.filePath.endsWith('.state.json')) throw new Error('not_found:' + args.filePath);
+        return { content: JSON.stringify({ ...state, staticLink: savedMode }), code_hash: 'a'.repeat(64) };
+      }
+      if (command === 'diff_project_snapshot') return { changes: [], snapshot: {
+        version: 1, workflow_id: workflowId, project_dir: workspaceRoot, complete: true, file_count: 0, files: [],
+      } };
+      if (command === 'compile_efile') compiled.push(args.staticLink);
+      if (command === 'generate_efile_from_ecode' || command === 'compile_efile') return { success: true, output_path: args.outputPath, stdout: '', stderr: '' };
+      return invoke(command, args);
+    };
+    for (const [mode, overrides, expected] of [
+      [false, {}, false], [false, { static_link: true }, true],
+      [true, { static_link: false }, false], [undefined, {}, true],
+    ]) {
+      savedMode = mode;
+      const result = await execute('finish_project_closed_loop', { workflow_id: workflowId, ecode_dir: workspaceRoot, ...overrides });
+      assert.equal(result.ok, true, result.error);
+      assert.deepEqual(compiled.splice(0), [expected], `stored=${mode}, explicit=${overrides.static_link}`);
+    }
+  });
+});
+
+await check('single-file patches only split on marker lines and require an explicit replacement', async () => {
+  await fixture(async ({ env, execute, workspaceRoot }) => {
+    const pathName = path.join(workspaceRoot, 'search.txt');
+    const patch = [`PATH: ${pathName}`, '<<<<<<< SEARCH', 'prefix=======suffix', '=======', 'a >>>>>>> REPLACE b', 'last', '>>>>>>> REPLACE'].join('\r\n');
+    const apply = args => execute('apply_search_replace', { expected_hash: 'a'.repeat(64), ...args });
+    const result = await apply({ patch });
+    assert.equal(result.ok, true, result.error);
+    const edits = () => env.calls.filter(call => call.command === 'apply_text_patch_for_agent').map(call => call.args);
+    assert.equal(edits()[0].filePath, pathName);
+    assert.equal(edits()[0].search, 'prefix=======suffix');
+    assert.equal(edits()[0].replace, 'a >>>>>>> REPLACE b\r\nlast');
+    assert.equal((await apply({ patch: patch + '\n' + patch })).ok, false);
+    assert.equal((await apply({ path: pathName, search: 'first' })).ok, false);
+    assert.equal(edits().length, 1);
+    const deletion = await apply({ path: pathName, search: 'first', replace: '', patch: '' });
+    assert.equal(deletion.ok, true, deletion.error);
+    assert.equal(edits()[1].replace, '');
+  });
+});
 
 await check('disabled command settings hide every command/terminal tool while searches remain usable in read-only mode', async () => {
   await fixture(async ({ api, env, ctx, execute }) => {

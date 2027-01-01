@@ -109,6 +109,23 @@ test('pause controls require actual leaf state and preserve explicit tree pause'
   assert.equal(current(id).view.annotations.find(note => note.id === resume.id).control.outcome.status, 'applied');
 });
 
+test('an applied task resume after a tree pause keeps that branch runnable', () => {
+  const id = session(), selected = tree(id);
+  patch(id, selected, [{ id: 'a', title: 'A', status: 'active' }, { id: 'b', title: 'B', status: 'active' }]);
+  const target = { kind: 'tree', tree: selected.id };
+  api.requestTimelineControl(id, { target, intent: 'pause' });
+  patch(id, selected, ['a', 'b'].map(id => ({ id, status: 'paused', note: 'Pause whole tree' })));
+  assert.equal(api.getTimelineBoundaryState(id).pauseEnvironment, true);
+  api.requestTimelineControl(id, { target: { ...target, kind: 'task', task: 'a' }, intent: 'resume' });
+  assert.equal(api.getTimelineBoundaryState(id).pauseEnvironment, false);
+  patch(id, selected, [{ id: 'a', status: 'active', note: 'Resume only A' }]);
+  assert.equal(current(id).view.annotations.at(-1).control.outcome.status, 'applied');
+  assert.equal(current(id).view.trees[0].tasks[1].status, 'paused');
+  assert.equal(api.getTimelineBoundaryState(id).pauseEnvironment, false);
+  api.requestTimelineControl(id, { target, intent: 'pause' });
+  assert.equal(api.getTimelineBoundaryState(id).pauseEnvironment, true);
+});
+
 test('discussion IDs, saved replies and overlapping requests have bounded retry semantics', () => {
   const id = session(), selected = tree(id);
   patch(id, selected, [{ id: 'a', title: 'A', status: 'active' }]);
@@ -491,6 +508,16 @@ test('report intervals default off and reject unreachable or nonfinite cadences 
   for (const input of [{ intervalMs: 59999 }, { intervalMs: Infinity }, { intervalMs: NaN }, { intervalMs: 86400001 }, { intervalMs: 60000, rollupFactors: [1] }, { intervalMs: 86400000, rollupFactors: [8] }, { intervalMs: 60000, rollupFactors: [2, 2, 2, 2, 2] }]) { assert.throws(() => api.setTimelineReportSettings(id, input)); assert.equal(snapshot(id), before); }
   api.setTimelineReportSettings(id, { reportsEnabled: true, intervalMs: 60000, rollupFactors: [2, 2] });
   assert.deepEqual(api.reportPeriods(current(id).settings), [60000, 120000, 240000]);
+});
+
+test('first tool-free report retains earlier completed turns and excludes idle time', async () => {
+  const { id, at } = setupReport();
+  api.recordTimelineActivity(id, { running: true, at });
+  api.recordTimelineActivity(id, { running: false, at: at + 20000 });
+  api.recordTimelineActivity(id, { running: true, at: at + 40000 });
+  const [report] = await api.generateTimelineReports(id, modelSummary, { now: at + 60000, force: true });
+  assert.deepEqual(report.ranges, [[at, at + 20000], [at + 40000, at + 60000]]);
+  assert.equal(report.workMs, 40000);
 });
 
 test('reports cover only actual brackets, consume children once and keep independent level thresholds', async () => {

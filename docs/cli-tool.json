@@ -1,0 +1,26 @@
+{
+  "type": "function",
+  "function": {
+    "name": "eaicoding_cli",
+    "description": "在指定易语言工程中执行一个只读分析任务，并返回结构化结果。",
+    "strict": true,
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "工程在工作区中的相对路径。"
+        },
+        "task": {
+          "type": "string",
+          "description": "要执行的分析任务。"
+        }
+      },
+      "required": [
+        "project",
+        "task"
+      ]
+    }
+  }
+}
