@@ -1146,13 +1146,15 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
+            let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.tmp/batch-edit-tests");
+            fs::create_dir_all(&parent).unwrap();
+            let root = parent.join(format!(
                 "eaicoding-batch-{}-{:016x}",
                 std::process::id(),
                 rand::random::<u64>()
             ));
             fs::create_dir(&root).unwrap();
-            Self(root)
+            Self(without_verbatim_prefix(fs::canonicalize(root).unwrap()))
         }
         fn path(&self, name: &str) -> PathBuf {
             self.0.join(name)

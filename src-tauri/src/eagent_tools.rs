@@ -567,6 +567,7 @@ mod resource_tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the locally bundled EXUI runtime archive"]
     fn protected_exui_restores_all_required_files_and_preserves_local_version() {
         let root = std::env::temp_dir().join(format!(
             "eaicoding-exui-version-{:016x}",
