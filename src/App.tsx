@@ -1,9 +1,8 @@
-import { useState, useCallback, useEffect } from "react";
+import { lazy, Suspense, useState, useCallback, useEffect } from "react";
 import { Toaster } from "sonner";
 import { createPortal } from "react-dom";
 import { Sidebar } from "@/components/sidebar";
 import { ChatView } from "@/components/chat-view";
-import { SettingsView } from "@/components/settings-view";
 import { WindowResizeHandles, WindowTitlebar } from "@/components/window-titlebar";
 import { useSettingsStore } from "@/stores/settings";
 import { Dialog } from "@/components/ui/dialog";
@@ -14,12 +13,14 @@ import { listen } from "@tauri-apps/api/event";
 import { PlatformOverlay } from "@/components/platform-overlay";
 import { usePlatformPage } from "@/stores/platform-page";
 
+const SettingsView = lazy(() => import("@/components/settings-view").then(m => ({ default: m.SettingsView })));
+
 const MIN_SIDEBAR_WIDTH = 200;
 const MAX_SIDEBAR_WIDTH = 480;
 const DEFAULT_SIDEBAR_WIDTH = 280;
 
 export default function App() {
-  const [settingsSection, setSettingsSection] = useState("account");
+  const [settingsSection, setSettingsSection] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [accountOverlayOpen, setAccountOverlayOpen] = useState(false);
   const [menuOverlayOpen, setMenuOverlayOpen] = useState(false);
@@ -110,13 +111,19 @@ export default function App() {
               className="app-main-surface flex h-full min-w-0 flex-col"
               style={{ marginLeft: sidebarOpen ? sidebarWidth : 0 }}
             >
-              <ChatView sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar} settingsOpen={settingsOpen || accountOverlayOpen || menuOverlayOpen || platformPage !== null} />
+              <ChatView sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar}
+                onOpenSettings={section => { setSettingsSection(section); setSettingsOpen(true); }}
+                settingsOpen={settingsOpen || accountOverlayOpen || menuOverlayOpen || platformPage !== null} />
             </main>
           </div>
         </div>
         {/* Escape #root's stacking context so settings cannot dim or blur notices. */}
         {createPortal(<Toaster richColors position="top-right" theme={theme} />, document.body)}
-        <SettingsView section={settingsSection} onSectionChange={setSettingsSection} />
+        {settingsSection && (
+          <Suspense fallback={null}>
+            <SettingsView section={settingsSection} onSectionChange={setSettingsSection} />
+          </Suspense>
+        )}
         <PlatformOverlay />
       </div>
     </Dialog>

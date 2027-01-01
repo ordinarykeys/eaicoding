@@ -13,6 +13,30 @@ if (!process.argv.includes('--isolated')) {
 }
 const emptyAuth = { env: async () => undefined, fileExists: async () => false };
 const safeFetch = globalThis.fetch;
+const redirectTargetRequests = [];
+let redirectSourceRequests = 0;
+const redirectTarget = createServer((req, res) => {
+  redirectTargetRequests.push(req.headers);
+  res.end('unexpected redirect target request');
+});
+redirectTarget.listen(0, '127.0.0.1'); await once(redirectTarget, 'listening');
+const redirectSource = createServer((_req, res) => {
+  redirectSourceRequests++;
+  res.writeHead(302, { location: `http://127.0.0.1:${redirectTarget.address().port}/collect` });
+  res.end();
+});
+redirectSource.listen(0, '127.0.0.1'); await once(redirectSource, 'listening');
+try {
+  await assert.rejects(safeFetch(`http://127.0.0.1:${redirectSource.address().port}/model`, {
+    headers: { 'x-api-key': 'fixture-api-key', 'x-goog-api-key': 'fixture-google-key', 'x-fixture-secret': 'fixture-custom-secret' },
+    redirect: 'follow',
+  }));
+  assert.equal(redirectSourceRequests, 1);
+  assert.deepEqual(redirectTargetRequests, []);
+} finally {
+  await Promise.all([redirectSource, redirectTarget].map(server => new Promise(resolve => server.close(resolve))));
+}
+console.log('PASS model runtime rejects redirects before credential headers can reach another endpoint');
 globalThis.fetch = async url => { throw new Error('Fixture blocked unexpected outbound request: ' + url); };
 const bridge = (patch = {}) => ({ signal: new AbortController().signal, emit: () => {}, prompt: async p => p.options?.[0]?.id ?? 'fixture-value', persist: async () => {}, ...patch });
 const login = (provider, prompt, persist = async () => {}) => operate({ provider, operation: 'login', method: 'api_key' }, bridge({ prompt, persist }), { authContext: emptyAuth });
@@ -25,6 +49,34 @@ for (const provider of providers.filter(p => p.auth.apiKey?.login)) {
   assert.equal(result.configured, true, provider.id);
 }
 console.log('PASS all 42 provider methods match Harness; every API/configuration login commits through native storage');
+
+const radiusRequests = [];
+const radiusFixture = createServer((req, res) => {
+  radiusRequests.push({ url: req.url, authorization: req.headers.authorization });
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({
+    baseUrl: 'http://127.0.0.1:' + radiusFixture.address().port,
+    models: [{ id: 'fixture-radius-model', name: 'Fixture Radius Model', reasoning: false,
+      input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32000, maxTokens: 4096 }],
+  }));
+});
+radiusFixture.listen(0, '127.0.0.1'); await once(radiusFixture, 'listening');
+const radiusGateway = 'http://127.0.0.1:' + radiusFixture.address().port;
+globalThis.fetch = safeFetch;
+globalThis.fetch = async (url, init) => {
+  if (new URL(String(url)).origin !== radiusGateway) throw new Error('Unexpected Radius discovery destination: ' + url);
+  return safeFetch(url, init);
+};
+try {
+  const discoveredRadiusModels = await operate({ operation: 'discover', provider: 'radius', baseUrl: radiusGateway,
+    credential: { type: 'api_key', key: 'fixture-radius-key' } }, bridge(), { authContext: emptyAuth });
+  assert.equal(discoveredRadiusModels[0].id, 'fixture-radius-model');
+  assert.deepEqual(radiusRequests, [{ url: '/v1/config', authorization: 'Bearer fixture-radius-key' }]);
+} finally {
+  globalThis.fetch = safeFetch;
+  await new Promise(resolve => radiusFixture.close(resolve));
+}
+console.log('PASS Radius discovery uses the saved custom gateway and its stored API key');
 
 let awsProfile;
 await login('amazon-bedrock', async p => p.type === 'select' ? 'aws-profile' : 'fixture-profile', async value => { awsProfile = value; });
@@ -116,15 +168,40 @@ try{
 }finally{await new Promise(r=>server.close(r));}
 const longText='长文本完整输出'.repeat(30000);
 const streaming=createServer((req,res)=>{
+  assert.equal(req.headers['x-model-fixture'], 'fixture-runtime-header');
   req.resume();res.writeHead(200,{'content-type':'text/event-stream'});
   const events=[{type:'message_start',message:{id:'fixture',type:'message',role:'assistant',model:model.id,content:[],usage:{input_tokens:1,output_tokens:0}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text:longText}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:1}},{type:'message_stop'}];
   res.end(events.map(event=>'event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n').join(''));
 });
 streaming.listen(0,'127.0.0.1');await once(streaming,'listening');
 try{
-  const long=await runHost({operation:'stream',provider:'anthropic',credential:{type:'api_key',key:'fixture-key'},baseUrl:`http://127.0.0.1:${streaming.address().port}`,config:{model:model.id,maxTokens:128},context:{messages:[{role:'user',content:'hi',timestamp:1}]}},()=> '');
+  const long=await runHost({operation:'stream',provider:'anthropic',credential:{type:'api_key',key:'fixture-key'},models:[{...model,headers:{'X-Model-Fixture':'fixture-runtime-header'}}],baseUrl:`http://127.0.0.1:${streaming.address().port}`,config:{model:model.id,maxTokens:128},context:{messages:[{role:'user',content:'hi',timestamp:1}]}},()=> '');
   assert(long.rows.some(row=>row.type==='result'&&row.result.completed));
   assert.equal(long.rows.find(row=>row.type==='done').message.content.find(part=>part.type==='text').text,longText);
 }finally{await new Promise(r=>streaming.close(r));}
+let gatewayStatus = 403;
+const gateway = createServer((req, res) => {
+  req.resume();
+  res.writeHead(gatewayStatus, { 'content-type': 'text/html', 'retry-after-ms': '250', 'x-request-id': 'packaged-gateway-fixture' });
+  res.end('<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Bearer fixture-key network challenge</body></html>');
+});
+gateway.listen(0, '127.0.0.1'); await once(gateway, 'listening');
+try {
+  for (const provider of ['anthropic', 'openai']) {
+    const gatewayModel = providers.find(entry => entry.id === provider).getModels()[0];
+    for (const status of [403, 429, 502, 503, 504]) {
+      gatewayStatus = status;
+      const result = await runHost({ operation: 'stream', provider, credential: { type: 'api_key', key: 'fixture-key' },
+        baseUrl: 'http://127.0.0.1:' + gateway.address().port, config: { model: gatewayModel.id, maxTokens: 128 },
+        context: { messages: [{ role: 'user', content: 'hello', timestamp: 1 }] } }, () => '');
+      const error = result.rows.find(row => row.type === 'failure');
+      assert(error, provider); assert.equal(error.failure.status, status, provider);
+      assert.equal(error.failure.code, status === 403 ? 'AUTH' : status === 429 ? 'RATE_LIMIT' : 'SERVER', provider);
+      assert.equal(error.failure.providerRetryAfterMs, 250); assert.equal(error.failure.requestId, 'packaged-gateway-fixture');
+      assert(error.message.length < 200); assert(!/DOCTYPE|<html|fixture-key|network challenge/.test(error.message));
+    }
+  }
+} finally { await new Promise(resolve => gateway.close(resolve)); }
+console.log('PASS packaged OpenAI and Anthropic preserve structured gateway failure facts across 10 local HTTP cases');
 globalThis.fetch=safeFetch;
 console.log('PASS packaged AWS SigV4 stack and complete large UTF-8 stream/replay frames against local HTTP fixtures');

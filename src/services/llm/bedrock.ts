@@ -4,8 +4,14 @@ import type {
   StreamOptions,
   ToolCall,
 } from "@/types/llm";
-import { BaseLLMProvider, LLMError, LLMOutputLimitError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, httpLlmError, toLlmError } from "./base";
 import { providerFetch } from "./provider-fetch";
+import { piContext } from './pi-provider';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { normalizeUsage } from './usage';
+import { prepareImageData } from './image-content';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 /** Bedrock's bearer-token Converse API; native AWS profile/SigV4 login is not advertised. */
 export class BedrockProvider extends BaseLLMProvider {
   async stream(
@@ -16,6 +22,9 @@ export class BedrockProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const imageData = await prepareImageData(messages, this.config, controller.signal);
+      const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
+      const budget = outputBudget(piContext(messages, this.config, options, imageData), limits.contextWindow, limits.maxTokens);
       const conversation: { role: string; content: unknown[] }[] = [];
       for (const m of messages.filter((m) => m.role !== "system")) {
         const content: unknown[] =
@@ -31,6 +40,7 @@ export class BedrockProvider extends BaseLLMProvider {
               ]
             : [
                 ...(m.content ? [{ text: m.content }] : []),
+                ...(m.images ?? []).map(image => ({ image: { format: image.mimeType.split('/')[1], source: { bytes: imageData.get(image.id)!.data } } })),
                 ...(m.toolCalls ?? []).map((c) => ({
                   toolUse: {
                     toolUseId: c.id,
@@ -50,7 +60,7 @@ export class BedrockProvider extends BaseLLMProvider {
           .filter((m) => m.role === "system")
           .map((m) => ({ text: m.content })),
         inferenceConfig: {
-          maxTokens: this.config.maxTokens,
+          maxTokens: budget.maxTokens,
           temperature: this.config.temperature,
         },
       };
@@ -60,13 +70,14 @@ export class BedrockProvider extends BaseLLMProvider {
             toolSpec: {
               name: t.name,
               description: t.description,
-              inputSchema: { json: t.parameters },
+              inputSchema: { json: toolJsonSchema(t.parameters, true) },
             },
           })),
         };
       const response = await providerFetch(
         this.config.profileId,
         this.config.protocol,
+        this.config.model,
       )(
         `${this.config.baseUrl.replace(/\/+$/, "")}/model/${encodeURIComponent(this.config.model)}/converse`,
         {
@@ -77,10 +88,12 @@ export class BedrockProvider extends BaseLLMProvider {
         },
       );
       if (!response.ok)
-        throw new LLMError(`Bedrock HTTP ${response.status}`, response.status);
+        throw httpLlmError(response.status, await response.text(), response.headers);
       const value = await response.json();
+      callbacks.onActivity?.();
+      const usage = normalizeUsage(value.usage); if (usage) callbacks.onUsage?.(usage);
       if (value.stopReason === "max_tokens")
-        throw new LLMOutputLimitError(this.config.maxTokens);
+        throw new LLMOutputLimitError(budget.maxTokens, limits.maxTokens, limits.contextWindow);
       if (!["end_turn", "tool_use", "stop_sequence"].includes(value.stopReason))
         throw new Error(`Bedrock 停止：${value.stopReason ?? "响应不完整"}`);
       let text = "";
@@ -100,7 +113,7 @@ export class BedrockProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error),
         );
     }
   }

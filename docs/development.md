@@ -1,73 +1,103 @@
 # 开发与验证
 
-更新于 2026-10-19。命令默认从仓库根目录执行，目标平台为 Windows。
+本文面向 EAiCoding 0.3.2，更新于 2026-12-14。命令默认在仓库根目录的 PowerShell 中执行，目标平台为 Windows x64。文档导航见[文档入口](README.md)，产品操作见[使用指南](usage.md)，执行机制见[架构说明](architecture.md)。
 
-## 安装与运行
+本页列出开发方法与检查入口，不代表这些检查已经在当前提交上通过。0.1.x 的本机实测、截图及打包核验记录已移至[历史开发与验证记录](history/development-0.1.x.md)；其中的通过数量、性能数据和附件结论只适用于当时版本与环境。
 
-建议使用 Node.js 22.19 或更新版本（x64 完整安装，含 LICENSE）、npm、Rust stable、WebView2，以及包含 C++ 桌面开发组件和 Windows SDK 的 Visual Studio Build Tools。使用桌面工程能力时，还需准备 README 说明的 `e.zip`，或在设置中选择可用的本机易语言环境。
+## 环境要求
+
+| 依赖 | 要求与用途 |
+| --- | --- |
+| Windows | x64；桌面测试需要可交互的 Windows 会话。 |
+| Node.js 与 npm | 使用 Node.js 22.19+ 和 npm 11.21.3+；项目通过 `packageManager` 固定 npm 版本，并只维护 `package-lock.json`。Node 可执行文件同目录须有 `LICENSE`。运行时准备脚本会复制当前 Node 及其许可。 |
+| Rust | stable，使用 Windows MSVC 工具链；依赖由 [Cargo 清单](../src-tauri/Cargo.toml)和锁文件管理。 |
+| Visual Studio Build Tools | 安装桌面 C++ 开发组件与 Windows SDK，用于 Tauri、安装器 helper 和原生工具。 |
+| WebView2 | 桌面程序、原生工作区和菜单测试需要可用的 WebView2 Runtime。 |
+| 易语言环境 | 生成、回包、编译和原生 GUI 验证需要就绪的随包环境与工具。环境包准备见[发布与打包](releasing.md)，目录同步与环境检测见[使用指南](usage.md)。 |
+| Playwright | 锁定为项目开发依赖；首次运行浏览器回归前执行 `npx playwright install chromium`。 |
+
+前端开发与完整桌面开发的依赖不同。模型调用和工程工具由 Tauri/Rust 及本地 Node 运行时提供，单独打开前端不能替代桌面程序。
+
+## 安装与启动
 
 ```powershell
 npm ci
 npm run tauri -- dev
 ```
 
-`npm run dev` 仅启动前端，无法独立提供真实的 Tauri 文件、加密和编译能力。界面测试会模拟这些能力。
+[Tauri 配置](../src-tauri/tauri.conf.json)在开发启动前执行 `npm run dev`，并连接 1420 端口。只调前端布局或使用模拟 IPC 时可运行：
 
-`postinstall`、`predev` 和 `prebuild` 调用 `scripts/prepare-ort.mjs`，从锁定的 `onnxruntime-web` 依赖复制匹配的 JS/WASM 到 `public/ort/`。这些文件不提交 Git。若禁用安装脚本，可手动运行：
+```powershell
+npm run dev
+```
+
+生命周期脚本以 [package.json](../package.json)为准：`postinstall` 准备 ONNX 运行资源，`predev` 和 `prebuild` 同时准备 ONNX 与本地模型/Agent 运行时。若安装时禁用了生命周期脚本，后续启动前可手动准备：
 
 ```powershell
 node scripts/prepare-ort.mjs
+npm run prepare:models
 ```
 
-`predev` / `prebuild` 还会执行 `npm run prepare:models`，将当前 Node 可执行文件、pi-ai 运行时和实际打包依赖许可复制到 `src-tauri/target/model-runtime/`。Tauri 安装包与便携包均携带此目录；用户无需安装 Node。脚本显式登记 SDK 的静态 OAuth 与 Bedrock 模块，避免单文件产物中的动态路径失效。
+[ONNX 准备脚本](../scripts/prepare-ort.mjs)从锁定依赖复制匹配的 JS/WASM，避免加载器与 WASM 版本不一致。[模型运行时准备脚本](../scripts/prepare-model-runtime.mjs)打包模型 host 与 Agent host、复制 Node 和实际依赖许可，并刷新[认证目录元数据](../src/lib/provider-auth-catalog.json)。因此开发启动和生产前端构建也会产生本地运行资源，准备后应核对 Git 差异。主要生成目录为：
 
-`test:model-auth` 在清理过厂商环境变量的子进程中运行：模拟设备码、授权码交换、过期刷新、凭据写入失败、ADC 文件检测，以及向本地 HTTP 服务发送 AWS SigV4 请求。也直接运行随包 Node/host 验证交互和取消；不读取真实凭据、不请求付费模型。
+```text
+public/ort/
+src-tauri/target/model-runtime/
+.tmp/
+dist/
+```
 
-更新 ONNX 依赖时应同时核对所需的 threaded/asyncify 文件名，避免 JS 与 WASM 版本不一致。本地嵌入模型与预建索引在 `public/models/`，不是 DeepSeek 模型权重。
+本地嵌入模型与索引位于[模型资源目录](../public/models/)；它们用于模块检索，并非 DeepSeek 模型权重。更新 ONNX、模型 SDK 或认证实现时，应连同准备脚本、相关许可和对应回归一起检查。
 
-## 常规检查
+## 按改动范围选择检查
+
+先从与改动直接相关的脚本开始，再补充涉及的生产构建、浏览器或原生检查。以下命令均在 [package.json](../package.json)登记；测试脚本中的 fixture、模拟传输和真实桌面操作具有不同范围，不能相互替代。
+
+| 验证层 | 命令 | 范围 |
+| --- | --- | --- |
+| 本机快速反馈 | `npm run test:all` | 快速回归与六组浏览器测试。 |
+| Windows CI 合并门禁 | `npm run test:ci` | `test:all` 加额外确定性 Node、Chromium、解析器和存储回归。 |
+| 外部真实工程样本 | `npm run test:ecode-corpus -- --sample-dir <解包目录> [--module-file <配对.ec>] [--program-file <独立.e>] [--e-root <含 e.exe 的目录>]` | 校验来源身份，执行解包目录扫描；独立 `.e` 会在临时目录解包、语义验证和扫描，可选调用 ECL 编译临时副本。样本不进入仓库或 CI。 |
+| 原生与发布候选 | `test:native-workbench`、`test:native-menu`、`test:native-gui`、`test:exui-native` | 需要 Windows WebView2、可交互桌面或易语言环境，按发版和改动范围执行。 |
+
+真实样本测试要求解包目录的 `info.json` 与 `project/.native_source.bin` 大小和 MD5 一致。若提供 `.ec` 路径，脚本还会确认它与唯一对应的 ecom 工程快照一致。根目录中的独立 `.e` 文件若与导出工程记录不匹配，不应作为该解包工程的往返配对样本。`--e-root` 仅在 Windows 下与 `--program-file` 搭配使用，编译产物保存在脚本临时目录，不会运行。
+
+| 改动范围 | 按需命令 | 核对重点 |
+| --- | --- | --- |
+| Agent 循环、选型、诊断和模型错误 | `npm run test:agent-runtime`<br>`npm run test:agent-choice`<br>`npm run test:agent-epl`<br>`npm run test:llm-errors`<br>`npm run test:build-diagnostics` | 工具协议、重放、模型自主结束、错误分类、重试和取消；ecl 结构化诊断在构建与闭环报告中的透传。 |
+| 易语言工程分析 | `npm run test:ecode-analysis`<br>`npm run test:ecode-impact` | 源码分页和覆盖率、依赖、窗口事件、词法调用候选及输出预算。 |
+| 上下文、归档和恢复 | `npm run test:context-compaction`<br>`npm run test:context-injection`<br>`npm run test:manual-compaction`<br>`npm run test:tool-output-store`<br>`npm run test:tool-output-compaction`<br>`npm run test:turn-folding` | Token 预算、指令注入、交接摘要、完整工具组、归档身份、事务失败和检查点恢复。浏览器 IndexedDB 另见下节。 |
+| Skills、MCP 与会话权限 | `npm run test:agent-extensions`<br>`npm run test:mcp-apps`<br>`npm run test:mcp-apps-ui`<br>`npm run test:session-permissions` | 资源路径、命令白名单、Schema、权限变化、MCP App 能力协商、沙箱消息和只读工具代理。 |
+| 目标、计划与 Timeline | `npm run test:workflow`<br>`npm run test:timeline`<br>`npm run test:timeline-host` | 自动续跑授权、计划审批、任务树、暂停边界、幂等和报告。 |
+| 模型配置与认证 | `npm run test:model-providers`<br>`npm run test:model-auth` | 协议、思考等级、自定义头、加密持久化、授权刷新和本地运行时；详细范围见[模型认证](model-authentication.md)。 |
+| 模块、支持库、结构化输出和检索 | `npm run test:module-parser`<br>`npm run test:fne-module-parser`<br>`npm run test:mcp-json`<br>`npm run test:parse-output`<br>`npm run test:agent-retrieval` | 模块解析、FNE 元数据、JSON 容错边界和接口检索证据。 |
+| 源码工作区、工程分析和闭环 | `npm run test:code-work`<br>`npm run test:ecode-analysis`<br>`npm run test:project-closed-loop`<br>`npm run test:build-identity`<br>`npm run test:closed-loop-identity` | 源码修改、项目覆盖、快照、基线、构建及工作流身份绑定。 |
+| 代码展示 | `npm run test:code-highlight` | 增量与全量高亮一致、换行和语言/主题切换。 |
+
+Node 回归中的模拟 IPC、合成模型响应和本地 HTTP/SSE 服务用于验证确定性行为。它们不能证明真实服务的延迟、模型生成质量或任意用户工程的依赖兼容性。涉及真实账号或商业模型的检查应单独记录授权、服务与费用范围，不把本地 fixture 记成联网验收。
+
+Rust 检查可按以下方式运行：
 
 ```powershell
-npm run build
-npm run test:agent-runtime
-npm run test:model-providers
-npm run test:model-auth
-npm run test:module-parser
-npm run test:code-highlight
-npm run test:code-work
-npm run test:agent-choice
-npm run test:agent-epl
-npm run test:agent-retrieval
 cargo fmt --check --manifest-path src-tauri/Cargo.toml
-cargo test --offline --lib --manifest-path src-tauri/Cargo.toml
+cargo test --offline --locked --lib --manifest-path src-tauri/Cargo.toml
 ```
 
-Rust 离线命令要求依赖已缓存。新环境首次安装依赖时，可先运行 `cargo fetch --manifest-path src-tauri/Cargo.toml`，或去掉 `--offline` 完成首次构建。
+离线运行要求 Cargo 依赖已缓存。首次配置环境时可先运行 `cargo fetch --locked --manifest-path src-tauri/Cargo.toml`，再执行离线检查。原生 GUI 等带 `#[ignore]` 的 fixture 需要专门脚本；普通库测试的成功不包含它们。
 
-| 检查 | 覆盖内容 |
-| --- | --- |
-| 生产构建 | TypeScript、Vite 打包与本地运行时准备 |
-| Agent runtime | 原生工具分片、推理重放、模型限制、配置迁移、截断恢复、网络重试、取消、最新修改构建约束及无固定总步数 |
-| 代码高亮 | 逐字符追加与全量分词一致，覆盖 CRLF、多行语法、替换、语言和主题切换 |
-| 实现选择 | 历史待选择兼容、明确选择的延续，以及模型自主选型策略 |
-| EPL 诊断 | 易语言声明、完整示例、控制结构及机械重复源码 |
-| 检索 | 7 组查询的接口证据、线程/HTTP 组合与候选分类 |
-| Rust 单元测试 | 文件范围/哈希、取消、工程生成、编码、依赖准备、转换器日志、构建暂存及环境统计/Windows junction 循环 |
+## 浏览器界面与 IndexedDB 验证
 
-Agent runtime 使用虚构密钥及模拟 Tauri IPC，不会访问真实模型或编译用户工程。显式 `maxSteps` 测试与超过 70 轮的用例共同检查桌面默认循环和集成约束。
-
-## 浏览器界面回归
-
-浏览器回归需要 Playwright，可使用独立目录安装，避免改变项目锁文件：
+仓库锁定了 Node Playwright 版本。安装依赖后下载 Chromium 并运行浏览器回归：
 
 ```powershell
-npm install --prefix .tmp/browser-tools --no-save --package-lock=false playwright
-node .tmp/browser-tools/node_modules/playwright/cli.js install chromium
-$env:EAICODING_PLAYWRIGHT_MODULE = (Resolve-Path .tmp/browser-tools/node_modules/playwright/index.mjs).Path
+npm ci
+npx playwright install chromium
+npm run build
 npm run test:ui
+npm run test:tool-output-browser
 ```
 
-也可以使用已有 Playwright 模块，并指定系统浏览器，例如：
+若要使用其他已有 Node Playwright 模块或系统 Edge：
 
 ```powershell
 $env:EAICODING_PLAYWRIGHT_MODULE = 'C:\tools\browser-tests\node_modules\playwright\index.mjs'
@@ -75,146 +105,34 @@ $env:EAICODING_BROWSER_CHANNEL = 'msedge'
 npm run test:ui
 ```
 
-脚本依赖当前 `dist/`，请先完成 `npm run build`。它启动本地测试服务器和临时浏览器上下文，模拟账号授权状态、文件、模型流和工具结果，不使用个人会话或密钥。截图写入 `.tmp/ui-validation/`，不提交 Git。
+[界面回归](../scripts/test-ui-smoke.mjs)使用当前生产前端资源、本地测试页面和模拟 Tauri IPC，覆盖账号/模型设置、对话流、文件预览、工作流、并发会话、队列、滚动及布局。生产 Worker 也有独立解析验证。[浏览器归档回归](../scripts/test-tool-output-browser.mjs)使用真实 Chromium IndexedDB，检查重开、并发冲突、会话隔离、损坏拒绝和清理。截图和临时数据保存在本地生成目录，不提交 Git；测试范围以脚本实际断言为准。
 
-覆盖首次登录、浏览器等待/取消/失败重试/退出、账号与工作区切换、设置弹窗、存储失败回滚、模型选择及持久化、输入法与草稿、10,000 条模拟模块分页、Markdown/推理分离、工具过程、文件页签/分页/哈希、停止和中断恢复、窄窗口、主题及代码卡片。环境页验证进页不扫描、扫描期间切页与关闭、防重复调用及过时结果隔离。持续流还会断言 DOM 与行高稳定、底部对齐及上翻阅读保持。
+## 原生桌面与工具链验证
 
-## 原生工作区验证
+原生验证会构建或启动测试程序，耗时和磁盘占用明显高于 Node fixture，按改动需要执行：
 
-`npm run test:native-workbench` 会构建独立标识的调试程序，使用隔离的 WebView2 用户目录和本地测试网页，验证打开路径 ACL、剪贴板、真实 PowerShell 终端的目录/中文/缩放/关闭，以及内嵌网页的导航和桌面权限隔离。环境扫描使用临时目录核对真实嵌套文件计数与并发目录 IPC；还检查托盘注册、关闭后窗口隐藏但 IPC 仍可用、再次启动恢复已有窗口。需要 Playwright（同界面回归的环境变量）。只结束测试自己的进程，不读取用户密钥、不请求模型。`-SkipBuild` 仅用于已完成同配置调试构建时。
+| 检查 | 命令 | 前提与范围 |
+| --- | --- | --- |
+| 原生工作区 | `npm run test:native-workbench` | Windows、Rust/C++、WebView2 与 Playwright；构建独立标识的 debug 程序，使用隔离 WebView2 目录检查文件打开、剪贴板、目录、PowerShell PTY、子网页、托盘和单实例行为。 |
+| Windows 菜单 | `npm run test:native-menu` | 可交互桌面与 Playwright；使用独立应用标识和临时 WebView2 目录，检查实际菜单、编辑快捷键、焦点与退出取消。 |
+| 原生易语言窗口 | `npm run test:native-gui -- -EasyLanguageRoot D:\e` | 指定可用易语言环境；调用被忽略的 Rust fixture，使用 e-packager 回包并以 ecl 编译，启动专用程序检查中文标题、五类控件和按钮事件。 |
+| EXUI 工具链 | `npm run test:exui-native -- D:\e` | 指定含匹配 EXUI 支持库的环境；执行生产生成、回包/解包、静态编译和窗口创建事件验证。 |
+| EXUI 元数据 | `npm run test:exui-metadata -- .tmp/exui-metadata.json` | 先用支持库探针取得对应元数据 JSON；此命令只检查输入 JSON 的身份、覆盖与接口字段，不会自行生成元数据。 |
 
-界面测试同时运行生产 Worker 的 5000 接口解析，确认结果完整且主线程定时器继续响应。内置/导入模块详情测试使用构造数据，不把本机解析文本和会话复制进仓库。
+工作区和菜单脚本的 `-- -SkipBuild` 只用于已经完成同一测试配置的调试构建；不能复用任意安装版或旧 debug 程序。[原生窗口脚本](../scripts/test-native-gui.ps1)未指定目录时使用应用本地数据下的随包易语言环境。EXUI 工具链默认临时环境路径不保证存在，建议始终显式传入目录。更多生成与原生身份信息见 [e-packager 说明](e-packager.md)。
 
-## 原生 GUI 验证
+账号后端可定向运行 `cargo test --offline --locked --lib deepseek_account::tests --manifest-path src-tauri/Cargo.toml`，使用本地回环 HTTP 与临时凭据目录。安装器 helper 的准备、无害 fixture、NSIS 路径检查和发布附件核验见[发布与打包](releasing.md)。这些检查不等同于在用户机器上完整安装或升级。
+
+## 构建与提交卫生
 
 ```powershell
-npm run test:native-gui -- -EasyLanguageRoot D:\e
+npm run build
+git diff --check
+git status --short
 ```
 
-该脚本调用默认忽略的 Rust 原生窗口 fixture，使用仓库工具链回编 `.e` 并编译 `.exe`，启动隔离的测试程序，核对中文窗口标题、五类控件和按钮更新编辑框的事件，最后关闭它自己的进程。产物位于 `.tmp/native-gui-*`。需要可用的易语言安装与 Windows 桌面会话，不要把它当作无桌面的单元测试。
+`npm run build` 执行运行资源准备、TypeScript 构建与 Vite 打包，不生成完整 Windows 发布附件。桌面安装包、便携版和附件集合分别使用 `npm run tauri -- build`、`npm run package:portable`、`npm run package:release`；运行条件、版本同步、产物校验和发布操作统一见[发布与打包](releasing.md)。
 
-## 可选的真实模型检查
+提交源码、锁文件、必要的测试脚本与文档。按 [.gitignore](../.gitignore)排除依赖、构建目录、临时截图、缓存、环境包、本地归档与密钥环境文件；随包工具和许可中明确追踪的二进制属于有意保留的资源，不应一概删除。提交前检查准备脚本是否刷新了受跟踪元数据，保留与本次改动有关的差异，保护工作区已有修改。
 
-真实服务验证通过应用的 DeepSeek 官方浏览器授权入口完成，再在工作区发送任务。也可以在模型设置中添加自己的 API 或中转；不要从账号文件提取令牌用于测试。真实授权与推理不属于离线回归，本轮没有使用真实账号执行。
-
-## 打包与提交
-
-安装包：`npm run tauri -- build`；便携版：`npm run package:portable`。完整工具链包 `e.zip` 需提前准备，分发步骤见 README。便携脚本使用 Tauri 生产构建，并验证 PE 产品版本与清单版本一致，避免普通 Cargo 构建或旧程序混入。
-
-完整发布附件使用 `npm run package:release`，依次构建 NSIS 安装包、复用生产程序生成便携版、复制环境包及发布说明、计算 SHA256。输出位于 `release/v<版本>/`；`-- --skip-build` 仅用于已完成同版本安装包构建的情况。版本必须同时更新 `package.json`、`package-lock.json`、Cargo 清单/锁文件及 Tauri 配置，发布说明放在 `docs/releases/v<版本>.md`。
-
-0.1.2 曾在本机构建 Windows x64 安装包和便携版，并检查版本、工具链、归档及校验值。脚本不创建标签、不上传附件、不发布 GitHub Release；发布页面状态以 GitHub 为准。
-
-0.1.2 产物校验覆盖 x64 PE、0.1.2 产品版本、22 个工具链文件、安装器与 ZIP 归档完整性、SHA256 清单；另通过正常启动及 Windows UI Automation 确认便携版窗口响应并显示消息输入框，未发送模型请求。Tauri 会给安装版主程序写入包类型标记，因此安装包内与便携版的主程序整体哈希不同；本次二进制比对确认仅该三字节元数据存在差异。
-
-提交源码、锁文件、回归脚本和文档。`node_modules/`、`dist/`、`.tmp/`、`public/ort/`、Rust `target/`、密钥环境文件、本地归档和 `e.zip` 不提交；运行时由依赖准备，环境包单独分发。
-
-## 本轮验证记录
-
-2026-10-17 已通过生产构建、Agent runtime、高亮、选择、EPL 与 7 组检索回归，以及 Edge 界面回归。Rust 单元测试为 20 项通过、1 项原生 fixture 默认忽略；原生 GUI 另按上述脚本执行。格式使用 `cargo fmt` 统一后检查。
-
-浏览器持续流测试记录反向位移 0、高度收缩 0、底部最大间隙 0 像素，这是本机模拟数据的结果。Vite 仍提示部分产物超过 500 kB、部分模块混合静态/动态导入；不影响此次构建通过，仍需后续优化。
-
-自动化通过不代表真实 DeepSeek 的延迟和生成质量、任意用户工程依赖或完整编译子进程树取消已经验收。
-
-### 0.1.3 验证说明
-
-生产构建、Agent runtime、模块结构解析、界面与生产 Worker 回归已覆盖本次改动。Rust 工作区单元测试在新增环境扫描回归后为 23 项通过、1 项原生 fixture 默认忽略；其中环境用例已实际创建 Windows junction 循环，确认遍历跳过并报告不完整统计。
-
-2026-10-19 原生工作区脚本已完整通过：真实路径打开 ACL、剪贴板、目录读取、异步环境扫描与嵌套文件计数、PowerShell PTY 的工作目录/中文输出/缩放/关闭，以及实际子网页加载、隐藏/显示/刷新/关闭和桌面命令权限隔离。托盘注册、实际关闭后仍可调用 IPC、再次启动恢复原窗口也已通过。使用独立应用标识和临时 WebView2 用户目录，没有关闭安装版或读取用户密钥。
-
-0.1.3 已完成 Windows x64 NSIS 安装包与便携版构建，附件位于 `release/v0.1.3/`。已验证产品版本、x64 PE、22 个工具链文件、安装器/ZIP 完整性和 SHA256 清单；安装版与便携版主程序仅有 Tauri 包类型标记的三字节差异。没有自动安装、上传附件或发布 GitHub Release，也没有执行真实模型请求。
-
-Tauri JS API 固定在 2.10.x、剪贴板插件在 2.3.x，与 Rust 的同一 minor 版本一致。新增 Worker 使用 ES Module 格式以支持本地嵌入模型的动态加载。Vite 仍有大包与混合导入提示。
-
-## 授权与安装器离线验证
-
-`cargo test --offline --locked --lib deepseek_account::tests --manifest-path src-tauri/Cargo.toml` 使用随机回环端口和临时目录，验证 PKCE、重复/错 state 回调、真实 HTTP 交换、加密保存和重启恢复、退出清理及迟到结果隔离。模拟 token 不进入前端配置，不读取真实账号凭据。
-
-`npm run prepare:installer` 需要 Visual Studio C++ Build Tools（x86/x64）和 Windows SDK；普通前端构建无需该步骤。`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer.ps1` 使用同一套原生安装界面，但只向 `.tmp` 写入无害文本文件；不安装产品、不写产品注册表、不启动实际程序。截图与测试产物均留在 `.tmp`。
-
-`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-path.ps1` 直接运行生产 NSIS 路径检查，使用临时文件和每次运行唯一的 HKCU 测试注册项，覆盖 32/64 位注册表视图下的新目录、空目录、Tauri 格式的已有安装与重复升级，以及无关非空目录、缺少主程序和错误卸载项空值的拒绝。测试结束清理自己的注册项，不更改已安装产品。覆盖安装必须与 Tauri 的 `RestorePreviousInstallLocation` 使用同一 `SHCTX`、产品注册路径及默认值；卸载项的 `InstallLocation` 含引号，其默认值不保存安装目录。
-
-首次启动以未登录窗口验证原生 600×700 尺寸和固定大小行为；账号网络只在用户点击登录后发生。真实官方账号授权和推理不属于无密钥回归。
-
-2026-10-19 授权扩展验证已通过：5 项账号后端测试覆盖完整本地 HTTP 授权、PKCE、凭据恢复、取消竞态与后台鉴权头；Agent runtime 覆盖旧配置迁移后清除密钥及固定官方地址。Edge 界面回归验证退出登录会中止正在运行的 Agent，迟到输出不会覆盖已停止的记录。原生工作区测试验证登录窗口 600×700、不可调整大小、非官方地址与未登录推理均在发送网络请求前拒绝；安装器使用无害 fixture 完成欢迎页、展开路径、安装进度至 100% 和完成页验证。
-
-## 0.1.4 验证与安装构建
-
-账号测试使用本地 HTTP mock，新增资料/余额字段投影、HTTP 401 与业务错误、不可用降级、后台授权头验证。Edge 界面回归覆盖左下角账号名、向上菜单、键盘/焦点、个人中心默认、官方链接、钱包重试及十进制微额规则；退出确认取消保留运行、确认中止任务，迟到模型/账号详情均不能恢复旧状态。界面截图使用模拟资料，未用个人账号读取官方余额。
-
-`npm run prepare:installer` 除编译 x86 原生 helper、生成品牌素材外，还从固定开发依赖准备 7-Zip。NSIS 编译期通过 Node 调用 `scripts/prepare-installer-payload.mjs`，使用 Tauri 的实际主程序（保留包类型标记及文件名），打包内置工具、第三方声明及 LGPL 许可；因此本机编译 NSIS 也需 Node 和已安装 npm 依赖。
-
-`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer.ps1` 使用同一生产 helper，新增 128 MiB 单文件真实解压、哈希比对、工作线程暂停时移动和限时消息响应、缺失压缩包/工具失败验证，确认成功前不显示 100%。另编译运行 `test-installer-progress.cpp`，覆盖百分比跨管道分片、噪声/回退与仅成功到 100% 的门控。它只在 `.tmp` 内操作，不安装产品或修改产品注册表。测试不能代替所有磁盘、显卡和实时杀毒环境下的流畅度验收。
-
-本轮 7 项账号后端测试通过，其中更新后的 401 与数据投影用例另单独通过；完整 Edge 界面及 Worker 回归通过。0.1.4 已完成前端生产构建、Rust release 构建及 NSIS/便携版打包，安装器 fixture 连续复测通过。附件校验覆盖 x64 PE、产品版本、独立 7-Zip 内层包、22 个工具文件、第三方声明/完整 LGPL 文本及 SHA256；安装版和便携版主程序仅有 Tauri 包类型的三字节差异。未自动安装或发布 GitHub Release。
-
-## 0.1.5 设置通知层级
-
-`#root` 的 `position: relative; z-index: 1` 会建立层叠上下文；放在其中的 Sonner 即使自身层级很高，仍低于挂到 body 的设置遮罩。参考 Harness 的 Toast Portal 实现，App 将 Toaster 挂到 `document.body`，让通知与设置浮层在同一外层比较层级。保留模态指针与焦点约束。
-
-`npm run test:ui` 新增模块详情“复制签名”的实际操作：校验剪贴板内容，等待通知入场动画后进行绘制层级命中检查，并检查设置保持打开和焦点仍在弹窗内；截图为 `.tmp/ui-validation/settings-copy-notice.png`。命中检查只临时允许通知参与测试，不修改产品的模态交互。
-
-## 0.1.5 Harness 交互对照
-
-参考 Harness 的 InputBar（34px 圆形、16px SVG）、EnterBehaviorRow、DeveloperToolsRow、PlatformOverlay、TrajectoryTable、ReviewTab 和 FileDiff；具体源码见第三方声明。继续使用 EAiCoding 主题与 Tauri，未引入 Harness 的 Electron 或插件运行时。
-
-运行中有草稿时发送，空草稿时停止；Ctrl+Enter 选择排队/插话的另一行为。插话在模型/工具边界进入上下文，当前正在执行的工具完成后再处理；旧模型轮提出但尚未执行的调用会被跳过。普通排队仅在本轮成功后自动继续；失败或停止后保留供手动发送、编辑或取消。排队按会话隔离，当前版本队列只保留在本次运行内存中。
-
-账号用量与充值使用独立原生 WebView，官方主帧具备与 Harness 相同的 window.dsh embedded 协议。主界面只发送固定页面枚举、视图标识与边界，不接收 token；禁止非官方主页面导航，网页不能调用应用命令。私有网页数据隔离，退出/凭据失效时关闭。用量和充值主页面留在应用内；与 Harness 一致，页面主动打开的 HTTPS 支付/文档新窗口交给系统浏览器，不携带内嵌会话。模拟界面验证加载/返回/重试和焦点恢复；未用真实账号执行用量查询或支付。
-
-轨迹读取会话中已有消息与工具证据，采用表格加右侧检查器、分页与搜索，不伪造请求性能或用量字段。代码差异使用原生写入锁内的真实快照，按文件汇总本轮首尾；正文从 ToolResult.content 分离，模型观察与历史摘要不重复携带完整源码。每侧上限 1 MiB，缺少可靠快照时不推测完整差异；二进制产物继续走文件展示。差异计算限时 150ms，长文件每页最多 300 行，轨迹每页最多 200 条。
-
-## 0.1.6 Harness 更新与多厂商验证
-
-参考 checkout 为 687f282e8625c6b8d11ff58211a90524be2e4317（0.2.1-rc.2）。窗口参考 AppFrame/SidebarRoot、Modal/SettingsRoot；模型参考 ModelsSection、ProviderEditor、CustomProviderCard、ModelListEditor、ModelSelect、llm-deepseek 与 llm-pi-ai。目录可运行 `node scripts/generate-provider-catalog.mjs ../deepseek-harness` 重建，不需要上游 node_modules。
-
-`npm run test:model-providers` 使用真实 pi-ai 实现与本地 IPC/SSE fixture，覆盖三种 SDK 协议、Gemini、Bedrock、官方 DeepSeek Messages 的文本/工具、重放、输出截断、HTTP 401 和无前端鉴权头传输；通知控制器覆盖过期、堆叠、展示确认和注销清理。`npm run test:agent-runtime` 继续检查超过 64 步、最新源码构建、模块检索和取消。
-
-`npm run test:ui` 使用本地模拟 IPC 与 Edge。CSS 模块类名遵循 Vite 的真实作用域算法，并加载生产 CSS，而非用无样式的假组件验证布局；覆盖提供商双入口草稿、发现、多选、加密存储边界、模型分组搜索、按模型推理强度、无账号 API 路线，以及标题栏同色、40px 遮罩起点和 60px 弹窗安全间距。测试不读取真实账号，不请求商业模型、不安装产品。
-
-主窗口默认 1120×720，最小 960×600，支持调整大小与最大化。界面回归包含新默认尺寸下的设置弹窗安全间距、输入框伸缩和模型选择器可见性；登录窗口仍为 600×700。
-
-第三方 API 元数据保存失败会回滚前端新增/选择；编辑涉及 native 凭据与 IndexedDB 两个存储，若后者失败可重新保存该表单，端点不匹配时后台拒绝发出请求。完整内置认证方式见 [模型认证](model-authentication.md)；未移植 Harness 的全部插件系统。网页工具需要官方账号授权、默认关闭。
-
-0.1.6 已通过前端生产构建、模型认证与协议回归、Agent runtime、Edge 全流程回归，以及 Rust 库测试（34 通过、1 忽略）。Windows release、NSIS 和便携包构建完成；附件校验覆盖版本、x64 PE、归档完整性、SHA256、22 个工具文件及完整模型运行时和许可。安装版与便携版主程序只存在 Tauri 包类型三字节差异。实际从安装包解出的 Node/SDK 已用隔离环境和假凭据启动验证，未安装产品或使用真实账号。
-
-## 0.1.7 主题与账号页面
-
-`src/styles/harness-theme.css` 采用 Harness `687f282` 的 `ui-theme/styles/design-platform.css`，将 `body` / `body[data-ds-dark-theme]` 映射为应用的根元素和 `.dark` 类；本项目语义变量由这些原始 token 派生。字体与浮层阴影分别对照 `base.css` / `gradient-shadow-text.css`。终端从已解析的页面配色取色，不保留旧的暖色常量。
-
-个人中心的用量/充值使用按钮触发内嵌操作，不向自动链接插件暴露 `_blank` 链接。原生网页 `on_new_window` 将官方同源 `/usage`、`/top_up`（含查询参数和结尾斜线）导航到现有视图；其他 HTTPS 支付/文档弹出窗口保留外部打开行为。测试包含自动链接监听器的界面环境、原生 URL 分类，以及删除弹窗的实际标题内边距和浅色/深色像素配色；不调用真实账号接口或执行支付。
-
-0.1.7 前端生产构建、原生账号网页路由测试与 Edge 全流程回归均通过。Windows release、NSIS 与便携包已构建并校验版本、x64 PE、归档完整性、SHA256、22 个工具文件和完整模型运行时及许可；安装版与便携版主程序只存在 Tauri 包类型标记差异。实际解出的模型运行时可在隔离环境用假凭据启动。
-
-## 0.1.8 原生菜单与错误诊断
-
-`window-menu.tsx` / `desktop_menu.rs` 对照 Harness `preload-menu.ts` 与 Windows `main.ts` 菜单模板：28px 高、14px 字号、6px 圆角的标题栏入口，使用 Tauri 原生弹出菜单。指针按下不抢输入焦点，键盘访问先恢复编辑器选区；Windows 编辑动作发送真实快捷键，且校验前台窗口属于应用。关闭窗口仍隐藏到托盘，应用菜单退出前单独确认。更新检查仅访问 EAiCoding GitHub Releases，不使用 Harness 托管更新服务或 dsh 命令管理。
-
-已移除 Radix Tooltip 组件与依赖、界面原生 title 提示和输入框/终端底部快捷键说明。仍保留 aria-label、必要状态与错误、弹窗确认及第三方认证提示。
-
-DeepSeek 错误解析只投影 JSON 错误消息并隐藏 Bearer / sk 凭据；HTTP 400 不自动重试。序列化跳过空消息，从当前消息取文本/工具调用，仅从原生重放状态恢复 thinking/signature，发送前检查工具结果配对。协议 fixture 覆盖空消息、旧工具重放、无效历史不出网和脱敏的 400 详情；UI fixture 覆盖菜单打开前后的焦点/选区、应用操作和无悬浮提示。
-
-原生菜单回归：`npm run test:native-menu` 编译独立 identifier 的 WebView2 验证程序，使用临时浏览器数据目录；通过 Windows 原生菜单项坐标验证全部编辑动作、实际按键和 textarea 撤销/剪贴板历史，以及关于和退出取消。输入注入前检查前台进程，仅关闭本次创建的测试进程。`-SkipBuild` 只适用于已按测试配置编译的 debug 程序；不会启动安装器、读取真实凭据或调用付费模型。
-
-0.1.8 已通过上述前端、协议、Edge 和真实 Windows 菜单回归；release、NSIS 与便携包已完成，校验覆盖版本、x64 PE、SHA256、归档完整性、22 个工具文件及完整 Node/SDK 运行时许可。安装版与便携版主程序只存在 Tauri 包类型标记差异；从安装包实际解出的运行时已用隔离环境和假凭据启动验证。
-
-## 0.1.9 思考模式工具续调
-
-对照 Harness `687f282` 的 `llm-deepseek/src/serialize.ts`、`replay.ts`、`tests/runtime.e2e.ts` 和 `tests/adapter.e2e.ts`：推理文本是持久内容，签名是可降级且限定模型的原生重放信息。不能因原生重放失效而删除推理，更不能用空字符串或编造内容补齐思考。
-
-`runtimeToolResultToMessage` 将应用自动预查结果作为带调用参数、工具名和实际结果的用户上下文观察传入；执行轨迹仍记录真实调用。只有模型发起的工具使用原生 assistant/tool_result 协议。DeepSeek 基线替换保留思考块，文本和工具以当前消息为准；其他协议的整消息重放仍失效处理。
-
-最终回复从最后一个 answer 步骤保存推理，不使用已被 onStep 清空的界面缓冲。历史整理从已存的最终回答轨迹恢复旧记录，压缩正文时保留推理和重放；不会把之前工具步骤的推理冒充最终回答的推理。自检修正也记录 providerMessage。历史原本没有保存的思考不补造。
-
-`npm run test:model-providers` 使用含 thinking 初始内容、thinking_delta、分片 signature_delta 的官方协议 SSE，覆盖工具续调、JSON 恢复、丢失/损坏/跨模型重放，以及当前调用不能被旧调用覆盖。`npm run test:agent-runtime` 使用真实 DeepSeek Messages 适配器经过自动用户库检索、两轮原生工具和模拟编译交付，并验证旧回复的推理恢复。新增 fixture 在修复前分别复现了推理缺失和自动工具续调失败，全程不请求商业模型。
-
-## 0.1.10 会话与队列回归
-
-对照 Harness `687f282` 的 QueueDock、submission-policy 和 ReasoningRow：运行状态按会话读取，单条排队直接预览，多条默认折叠，指定发送使用 steer；本项目还允许停止后直接启动指定队列消息。
-
-`npm run test:ui` 的 IPC fixture 按 requestId 保存独立 SSE 状态，可以同时维持两个真实适配器请求。覆盖新任务不继承思考状态、并行输出归属、停止隔离、两种完成顺序、后台自动续队和会话草稿；还检查配置读取期间创建新任务、删除运行中任务和迟到事件。队列回归覆盖原位编辑、删除、指定插话、空输入 Ctrl+Enter 发送全部及停止后的指定发送。长连续推理在 960/1120 宽度、折叠/展开、右侧工作区开关下均检查 viewport 与页面的 scrollWidth，不能只隐藏全局滚动条。
-
-截图 `.tmp/ui-validation/harness-queue-single.png` 展示生产样式下的单条队列。通用流式滚动回归仍检查代码节点复用、高度不收缩、跟随不倒退和上翻保留阅读位置；模拟测试不评估真实商业模型延迟。
-
-0.1.10 已通过生产前端构建、Agent runtime、模型协议与 Edge 全流程回归。Windows release、NSIS 和便携包已构建；校验通过版本、x64 PE、归档完整性、SHA256、22 个工具文件、第三方许可及完整模型运行时。安装版与便携版主程序只存在 Tauri 包类型标记差异，实际解包的 Node/SDK 已在隔离环境用假凭据成功启动。
+验证记录应写明日期、版本/提交、命令、环境、通过或失败的范围，以及是否实际调用模型、编译/运行原生程序或安装产品。历史验证数量和本机性能值不能直接沿用到当前版本。

@@ -13,6 +13,12 @@ import catalogData from "@/lib/provider-catalog.json";
 import css from "./ModelsSection.module.css";
 import authCatalog from "@/lib/provider-auth-catalog.json";
 import { ProviderAuthorization } from "./provider-authorization";
+import { ModelReasoningSelect, ModelRequestHeaders, ModelTokenLimits, modelDrafts, type ModelDraft } from './model-options';
+import { parseRequestHeaders } from '@/lib/model-headers';
+import { DEFAULT_CUSTOM_MAX_TOKENS, validateModelLimits } from '@/lib/model-limits';
+import { resolveRetryPolicy, type RetryPolicyConfig } from '../../runtime/llm-errors.mjs';
+import { RetryPolicyEditor } from './retry-policy-editor';
+import { DeepSeekProfileCard } from './deepseek-profile-card';
 
 export const PROVIDER_CATALOG = catalogData as unknown as {
   id: string;
@@ -32,7 +38,9 @@ export const PROTOCOLS: [LLMProtocol, string][] = [
 ];
 export function ModelSettings() {
   const profiles = useSettingsStore((s) => s.profiles),
-    remove = useSettingsStore((s) => s.removeProfile);
+    remove = useSettingsStore((s) => s.removeProfile),
+    update = useSettingsStore((s) => s.updateProfile);
+  const account = profiles.find(p => p.authMode !== "api-key");
   const view = useDeepSeekAccount((s) => s.view),
     start = useDeepSeekAccount((s) => s.start);
   const [editing, setEditing] = useState<string | null>(null),
@@ -84,16 +92,43 @@ export function ModelSettings() {
                 {view.signedIn ? "已登录" : "未登录"}
               </span>
             </span>
-            {!view.signedIn && (
-              <button
-                type="button"
-                className={css.secondaryButton}
-                onClick={() => void start()}
-              >
-                登录
-              </button>
-            )}
+            <span className={css.rowActions}>
+              {!view.signedIn && (
+                <button
+                  type="button"
+                  className={css.secondaryButton}
+                  disabled={busy}
+                  onClick={() => void start()}
+                >
+                  登录
+                </button>
+              )}
+              {account && (
+                <button
+                  type="button"
+                  className={css.secondaryButton}
+                  disabled={busy}
+                  aria-label="编辑 DeepSeek 账号"
+                  aria-expanded={editing === account.id}
+                  onClick={() => {
+                    setAdding(false);
+                    setEditing(editing === account.id ? null : account.id);
+                    setNotice("");
+                  }}
+                >
+                  编辑
+                </button>
+              )}
+            </span>
           </div>
+          {account && editing === account.id && (
+            <DeepSeekProfileCard
+              key={account.id}
+              profile={account}
+              onUpdate={patch => update(account.id, patch)}
+              onBusy={setBusy}
+            />
+          )}
         </li>
         {profiles
           .filter((p) => p.authMode === "api-key")
@@ -312,6 +347,7 @@ function ProviderForm({
   const [authMethod, setAuthMethod] = useState(authMethods[0]?.id ?? "api_key");
   const [authorization, setAuthorization] = useState<{ id: string; method: string } | null>(null);
   const savedId = useRef(profile?.id);
+  const [retryPolicy, setRetryPolicy] = useState<RetryPolicyConfig | undefined>(profile?.retryPolicy);
   const [route, setRoute] = useState(profile?.provider ?? ""),
     [name, setName] = useState(profile?.name ?? entry?.name ?? ""),
     [base, setBase] = useState(profile?.baseUrl ?? entry?.baseUrl ?? ""),
@@ -320,8 +356,8 @@ function ProviderForm({
     );
   const [key, setKey] = useState(""),
     [showKey, setShowKey] = useState(false),
-    [models, setModels] = useState<ProviderModel[]>(
-      profile?.models ?? entry?.models ?? [],
+    [models, setModels] = useState<ModelDraft[]>(
+      () => modelDrafts(profile?.models ?? entry?.models ?? [], profile?.maxTokens),
     ),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -332,6 +368,23 @@ function ProviderForm({
     [page, setPage] = useState(0);
   const add = useSettingsStore((s) => s.addProfile),
     update = useSettingsStore((s) => s.updateProfile);
+  const busyRef = useRef(false);
+  const operationSequence = useRef(0);
+  const discoverySequence = useRef(0);
+  const draftRevision = useRef(0);
+  const beginOperation = () => {
+    if (busyRef.current) return null;
+    busyRef.current = true;
+    const operationId = ++operationSequence.current;
+    setBusy(true);
+    return operationId;
+  };
+  const finishOperation = (operationId: number) => {
+    if (operationSequence.current !== operationId || !busyRef.current) return;
+    busyRef.current = false;
+    setBusy(false);
+  };
+  const bumpDraftRevision = () => { draftRevision.current++; };
   useEffect(() => {
     onBusy(busy);
   }, [busy, onBusy]);
@@ -348,13 +401,15 @@ function ProviderForm({
         aria-label={label}
         type={type}
         value={value}
-        onChange={(e) => set(e.target.value)}
+        onChange={(e) => { bumpDraftRevision(); set(e.target.value); }}
         disabled={busy}
       />
     </label>
   );
-  const patchModel = (index: number, patch: Partial<ProviderModel>) =>
+  const patchModel = (index: number, patch: Partial<ModelDraft>) => {
+    bumpDraftRevision();
     setModels((ms) => ms.map((m, i) => (i === index ? { ...m, ...patch } : m)));
+  };
   const validate = () => {
     const url = base ? new URL(base) : null;
     if (
@@ -375,18 +430,22 @@ function ProviderForm({
     )
       throw new Error("提供商标识已存在，请换一个。");
   };
-  const save = async (closeAfter = true): Promise<string | undefined> => {
+  const saveDraft = async (closeAfter = true): Promise<string | undefined> => {
     setError("");
     try {
       validate();
-      setBusy(true);
-      const normalized = models.map((m) => ({
+      resolveRetryPolicy(retryPolicy);
+      const normalized = models.map(({ draftKey: _key, headerRows, contextWindowInput, maxTokensInput, ...m }) => ({
         ...m,
+        contextWindow: Number(contextWindowInput),
+        maxTokens: Number(maxTokensInput),
+        headers: headerRows === undefined ? m.headers : parseRequestHeaders(headerRows),
         protocol: custom ? m.protocol : "pi-ai" as const,
         baseUrl: custom ? undefined : m.baseUrl,
         id: m.id.trim(),
         name: m.name?.trim() || m.id.trim(),
       }));
+      normalized.forEach(validateModelLimits);
       const value = {
         name: name.trim() || route || entry?.name || "自定义",
         provider: custom ? route : (entry?.id ?? profile!.provider),
@@ -396,8 +455,9 @@ function ProviderForm({
         model: normalized.some((m) => m.id === profile?.model)
           ? profile!.model
           : normalized[0]?.id ?? "",
-        maxTokens: profile?.maxTokens ?? normalized[0]?.maxTokens ?? 8192,
+        maxTokens: normalized[0]?.maxTokens ?? profile?.maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS,
         temperature: profile?.temperature ?? 0.2,
+        retryPolicy,
         custom,
         envKey: entry?.envKey,
         apiKey: key,
@@ -409,16 +469,30 @@ function ProviderForm({
       return savedId.current;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const save = async (closeAfter = true): Promise<string | undefined> => {
+    const operationId = beginOperation();
+    if (operationId === null) return;
+    try {
+      return await saveDraft(closeAfter);
     } finally {
-      setBusy(false);
+      finishOperation(operationId);
     }
   };
   const discover = async () => {
+    const operationId = beginOperation();
+    if (operationId === null) return;
+    const discoveryId = ++discoverySequence.current;
+    const revision = draftRevision.current;
+    const current = () => operationSequence.current === operationId
+      && discoverySequence.current === discoveryId
+      && draftRevision.current === revision;
     setError("");
-    setBusy(true);
+    setCandidates(null);
     try {
-      const id = !custom ? await save(false) : undefined;
-      if (!custom && !id) return;
+      const id = !custom ? await saveDraft(false) : undefined;
+      if ((!custom && !id) || !current()) return;
       const found = !custom ? await invoke<ProviderModel[]>("model_runtime_run", { requestId: crypto.randomUUID(), profileId: id, input: { operation: "discover" } }) : await invoke<ProviderModel[]>("model_provider_discover", {
         input: {
           id: profile?.id ?? "draft",
@@ -428,6 +502,7 @@ function ProviderForm({
           envKey: entry?.envKey,
         },
       });
+      if (!current()) return;
       if (!found.length) throw new Error("没有发现可用模型，请手动添加。");
       setCandidates(found);
       setCandidateQuery("");
@@ -440,9 +515,9 @@ function ProviderForm({
         ),
       );
     } catch (e) {
-      setError(String(e));
+      if (current()) setError(String(e));
     } finally {
-      setBusy(false);
+      finishOperation(operationId);
     }
   };
   const filteredCandidates = useMemo(
@@ -473,7 +548,7 @@ function ProviderForm({
               aria-label="API 协议"
               value={protocol}
               disabled={busy}
-              onChange={(e) => setProtocol(e.target.value as LLMProtocol)}
+              onChange={(e) => { bumpDraftRevision(); setProtocol(e.target.value as LLMProtocol); }}
             >
               {PROTOCOLS.slice(0, 4).map(([id, label]) => (
                 <option key={id} value={id}>
@@ -503,7 +578,7 @@ function ProviderForm({
             }
             value={key}
             disabled={busy}
-            onChange={(e) => setKey(e.target.value)}
+            onChange={(e) => { bumpDraftRevision(); setKey(e.target.value); }}
           />
           <button
             className={css.keyToggle}
@@ -526,7 +601,7 @@ function ProviderForm({
       </div>}
       {authorization && <ProviderAuthorization profileId={authorization.id} name={name || entry?.name || "提供商"} method={authorization.method} onClose={() => setAuthorization(null)} onSuccess={async (found) => {
         await update(authorization.id, { credentialConfigured: true });
-        if (found.length) { setModels(found); await update(authorization.id, { models: found, model: found.some(m => m.id === profile?.model) ? profile!.model : found[0].id }); }
+        if (found.length) { bumpDraftRevision(); setModels(modelDrafts(found)); await update(authorization.id, { models: found, model: found.some(m => m.id === profile?.model) ? profile!.model : found[0].id }); }
         onClose(true);
       }} />}
       <CustomSettings custom={custom}>
@@ -565,7 +640,7 @@ function ProviderForm({
             <span />
           </div>
           {filteredModels.slice(0, 40).map(({ m, index }) => (
-            <div className={css.modelEntry} key={index}>
+            <div className={css.modelEntry} key={m.draftKey}>
               <div className={css.modelRow}>
                 <input
                   className={css.input}
@@ -587,46 +662,20 @@ function ProviderForm({
                   aria-label={`移除模型 ${m.id}`}
                   disabled={busy}
                   onClick={() =>
-                    setModels((ms) => ms.filter((_, i) => i !== index))
+                    {
+                      bumpDraftRevision();
+                      setModels((ms) => ms.filter((_, i) => i !== index));
+                    }
                   }
                 >
                   <X size={14} />
                 </button>
               </div>
-              {custom && (
-                <details>
-                  <summary className={css.advancedHint}>推理强度</summary>
-                  <input
-                    className={css.input}
-                    aria-label={`推理强度 ${index + 1}`}
-                    placeholder="例如 low,medium,high（留空为不支持）"
-                    value={Object.entries(m.thinkingLevelMap ?? {})
-                      .filter(([, v]) => v !== null)
-                      .map(([k]) => k)
-                      .join(",")}
-                    onChange={(e) => {
-                      const levels = e.target.value
-                        .split(",")
-                        .map((v) => v.trim())
-                        .filter(Boolean);
-                      patchModel(index, {
-                        reasoning: levels.length > 0,
-                        thinkingLevelMap: Object.fromEntries(
-                          [
-                            "off",
-                            "minimal",
-                            "low",
-                            "medium",
-                            "high",
-                            "xhigh",
-                            "max",
-                          ].map((v) => [v, levels.includes(v) ? v : null]),
-                        ),
-                      });
-                    }}
-                  />
-                </details>
-              )}
+              <div className={css.modelAdvanced}>
+                <ModelTokenLimits model={m} index={index} disabled={busy} onChange={patch => patchModel(index, patch)} />
+                <ModelReasoningSelect model={m} index={index} disabled={busy} onChange={patch => patchModel(index, patch)} />
+              </div>
+              <ModelRequestHeaders model={m} index={index} disabled={busy} onChange={headerRows => patchModel(index, { headerRows })} />
             </div>
           ))}
           {filteredModels.length > 40 && (
@@ -644,7 +693,8 @@ function ProviderForm({
             disabled={busy}
             onClick={() => {
               setQuery("");
-              setModels((ms) => [{ id: "", name: "", ownedBy: null }, ...ms]);
+              bumpDraftRevision();
+              setModels((ms) => [...modelDrafts([{ id: '', name: '', ownedBy: null }]), ...ms]);
             }}
           >
             <Plus size={14} />
@@ -652,6 +702,7 @@ function ProviderForm({
           </button>
         </div>
       </CustomSettings>
+      <RetryPolicyEditor value={retryPolicy} onChange={value => { bumpDraftRevision(); setRetryPolicy(value); setError(""); }} disabled={busy} />
       {error && (
         <p className={css.error} role="alert">
           {error}
@@ -753,13 +804,14 @@ function ProviderForm({
               <button
                 className={css.primaryButton}
                 onClick={() => {
+                  bumpDraftRevision();
                   setModels((ms) => [
                     ...ms,
-                    ...(candidates ?? []).filter(
+                    ...modelDrafts((candidates ?? []).filter(
                       (m) =>
                         picked.has(m.id) &&
                         !ms.some((saved) => saved.id === m.id),
-                    ),
+                    )),
                   ]);
                   setCandidates(null);
                 }}

@@ -12,14 +12,26 @@ dist
 dist-ssr
 release
 .tmp/
+
+# Local caches, diagnostics, and tool state
+/.cache/
+/out/
+/.codegraph/
+/.dsh/
+
 src-tauri/target/
 *.tsbuildinfo
+/vite.config.js
+/vite.config.d.ts
 *.local
 *.exe
+!src-tauri/resources/eagent-tools/e-packager/*.exe
+!src-tauri/resources/eagent-tools/support-library/support-library-probe.exe
 *.pdb
 *.ilk
 *.obj
 *.lib
+!src-tauri/resources/eagent-tools/support-library/exui-20240921_static.lib
 *.exp
 .claude/settings.local.json
 

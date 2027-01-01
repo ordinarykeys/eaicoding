@@ -6,6 +6,7 @@ export interface LlmProxyResponse {
   status: number;
   statusText: string;
   text: string;
+  headers?: Record<string, string>;
 }
 
 interface LlmProxyStreamChunk {
@@ -53,8 +54,13 @@ export async function streamJsonViaTauri(
     },
   );
 
+  let unlistenStart: (() => void) | undefined;
+  let responseHeaders: Record<string, string> | undefined;
   try {
-    return await invokeTask<LlmProxyResponse>("llm_proxy_stream", {
+    unlistenStart = await listen<{ requestId: string; headers: Record<string, string> }>("llm-proxy-stream-start", ({ payload }) => {
+      if (payload.requestId === requestId) responseHeaders = payload.headers;
+    });
+    const response = await invokeTask<LlmProxyResponse>("llm_proxy_stream", {
       request: {
         requestId,
         url,
@@ -64,7 +70,9 @@ export async function streamJsonViaTauri(
         timeoutSecs,
       },
     }, signal);
+    return { ...response, headers: responseHeaders ?? response.headers };
   } finally {
+    unlistenStart?.();
     unlisten();
   }
 }

@@ -11,58 +11,29 @@ export interface SearchReplaceResult {
   bytes: number;
 }
 
-export function normalizeLineEndingsForExistingFile(
-  original: string,
-  replacement: string,
-): string {
-  if (original.includes("\r\n")) {
-    return replacement.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
-  }
-  return replacement.replace(/\r\n/g, "\n");
-}
-
-export function applySearchReplaceToText(
-  original: string,
-  edit: Pick<SearchReplaceEdit, "search" | "replace">,
-): { content: string; replacements: number } {
-  if (!edit.search) {
-    throw new Error("SEARCH/REPLACE 缺少 SEARCH 内容");
-  }
-  const firstIndex = original.indexOf(edit.search);
-  if (firstIndex < 0) {
-    throw new Error("SEARCH/REPLACE 未找到匹配内容");
-  }
-  const secondIndex = original.indexOf(edit.search, firstIndex + edit.search.length);
-  if (secondIndex >= 0) {
-    throw new Error("SEARCH/REPLACE 匹配到多处内容，请扩大 SEARCH 上下文后重试");
+export function resolveSearchReplaceEdit(args: Record<string, unknown>): SearchReplaceEdit | null {
+  const { patch, path, search, replace } = args;
+  if (typeof patch !== "string" || !patch.trim()) {
+    // An omitted replacement must not silently delete the matched text.
+    return typeof path === "string" && path.trim() && typeof search === "string" && search && typeof replace === "string"
+      ? { path: path.trim(), search, replace }
+      : null;
   }
 
-  const replace = normalizeLineEndingsForExistingFile(original, edit.replace);
-  return {
-    content:
-      original.slice(0, firstIndex) +
-      replace +
-      original.slice(firstIndex + edit.search.length),
-    replacements: 1,
-  };
-}
-
-export function parseSearchReplaceBlock(text: string): SearchReplaceEdit {
-  const pathMatch = text.match(/(?:^|\n)PATH:\s*(.+)\s*(?:\n|$)/i);
-  const searchStart = text.indexOf("<<<<<<< SEARCH");
-  const sep = text.indexOf("=======");
-  const replaceEnd = text.indexOf(">>>>>>> REPLACE");
-
-  if (!pathMatch?.[1]?.trim()) throw new Error("SEARCH/REPLACE 缺少 PATH 行");
-  if (searchStart < 0 || sep < 0 || replaceEnd < 0 || !(searchStart < sep && sep < replaceEnd)) {
-    throw new Error("SEARCH/REPLACE 格式错误，应包含 <<<<<<< SEARCH、=======、>>>>>>> REPLACE");
+  // Only complete marker lines delimit the single block. Keep CRLF inside each field.
+  const lines = patch.split("\n");
+  const markers = ["<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE"];
+  const positions: number[] = [];
+  for (const [i, raw] of lines.entries()) {
+    const line = raw.replace(/\r$/, "");
+    if (!markers.includes(line)) continue;
+    if (line !== markers[positions.length]) return null;
+    positions.push(i);
   }
-
-  const search = text.slice(searchStart + "<<<<<<< SEARCH".length, sep).replace(/^\r?\n/, "");
-  const replace = text.slice(sep + "=======".length, replaceEnd).replace(/^\r?\n/, "");
-  return {
-    path: pathMatch[1].trim(),
-    search: search.replace(/\r?\n$/, ""),
-    replace: replace.replace(/\r?\n$/, ""),
-  };
+  if (positions.length !== 3) return null;
+  const [start, separator, end] = positions;
+  const target = lines.slice(0, start).find(line => /^PATH:/i.test(line))?.slice(5).trim();
+  const field = (from: number, to: number) => lines.slice(from + 1, to).join("\n").replace(/\r$/, "");
+  const original = field(start, separator);
+  return target && original ? { path: target, search: original, replace: field(separator, end) } : null;
 }

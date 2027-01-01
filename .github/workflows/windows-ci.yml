@@ -1,0 +1,71 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: npm
+
+      - name: Pin npm
+        run: npm install --global npm@11.21.3
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install locked Node dependencies
+        run: npm ci
+
+      - name: Check production dependency advisories
+        run: npm audit --omit=dev
+
+      - name: Check high and critical Node advisories
+        run: npm audit --audit-level=high
+
+      - name: Install Chromium
+        run: npx playwright install chromium
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build and test the headless CLI
+        run: |
+          npm run build:cli
+          npm run test:cli
+      - name: Run CI regression tiers
+        run: npm run test:ci
+
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Rust library tests
+        run: cargo test --locked --lib --manifest-path src-tauri/Cargo.toml

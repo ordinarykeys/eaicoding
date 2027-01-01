@@ -1,0 +1,6 @@
+.mcp-app-viewer { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.mcp-app-viewer-trigger { flex: none; min-height: 24px; padding: 2px 7px; font-size: 11px; }
+.mcp-app-open-error, .mcp-app-open-notice { max-width: 240px; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.mcp-app-open-error { color: var(--destructive); }
+.mcp-app-open-notice { color: var(--muted-foreground); }
+.mcp-app-viewer button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }

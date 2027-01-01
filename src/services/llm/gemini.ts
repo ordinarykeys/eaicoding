@@ -4,9 +4,15 @@ import type {
   StreamOptions,
   ToolCall,
 } from "@/types/llm";
-import { BaseLLMProvider, LLMOutputLimitError, LLMError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, httpLlmError, toLlmError } from "./base";
 import { providerFetch } from "./provider-fetch";
 import { createSseJsonEventParser } from "./openai-shared";
+import { piContext } from './pi-provider';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { normalizeUsage } from './usage';
+import { prepareImageData } from './image-content';
+import { toolJsonSchema } from '../agent/tool-json-schema';
 
 // pi-ai google-shared wire mapping (MIT), kept local to avoid its Node auth imports.
 function usesGoogleThinkingLevel(model: { id: string }) {
@@ -41,6 +47,7 @@ function getDisabledGoogleThinkingConfig(model: {
   };
 }
 type Part = {
+  inlineData?: { mimeType: string; data: string };
   text?: string;
   thought?: boolean;
   thoughtSignature?: string;
@@ -56,6 +63,9 @@ export class GeminiProvider extends BaseLLMProvider {
     const controller = new AbortController();
     this.abortController = controller;
     try {
+      const imageData = await prepareImageData(messages, this.config, controller.signal);
+      const limits = resolveModelLimits({ contextWindow: this.config.contextWindow, maxTokens: this.config.maxTokens });
+      const budget = outputBudget(piContext(messages, this.config, options, imageData), limits.contextWindow, limits.maxTokens);
       const contents: { role: string; parts: Part[] }[] = [];
       const names = new Map(
         messages.flatMap((m) =>
@@ -80,6 +90,7 @@ export class GeminiProvider extends BaseLLMProvider {
                 ? replay.geminiContent?.parts.map((p) => ({ ...p }))
                 : undefined) ?? [
                 ...(m.content ? [{ text: m.content }] : []),
+                ...(m.images ?? []).map(image => ({ inlineData: { mimeType: image.mimeType, data: imageData.get(image.id)!.data } })),
                 ...(m.toolCalls ?? []).map((c) => ({
                   functionCall: { name: c.name, args: c.arguments, id: c.id },
                 })),
@@ -92,7 +103,7 @@ export class GeminiProvider extends BaseLLMProvider {
       const body: Record<string, unknown> = {
         contents,
         generationConfig: {
-          maxOutputTokens: this.config.maxTokens,
+          maxOutputTokens: budget.maxTokens,
           temperature: this.config.temperature,
         },
       };
@@ -107,7 +118,7 @@ export class GeminiProvider extends BaseLLMProvider {
             functionDeclarations: options.tools.map((t) => ({
               name: t.name,
               description: t.description,
-              parameters: t.parameters,
+              parametersJsonSchema: toolJsonSchema(t.parameters, true),
             })),
           },
         ];
@@ -141,6 +152,7 @@ export class GeminiProvider extends BaseLLMProvider {
       const response = await providerFetch(
         this.config.profileId,
         this.config.protocol,
+        this.config.model,
       )(
         `${this.config.baseUrl.replace(/\/+$/, "")}/models/${encodeURIComponent(this.config.model)}:streamGenerateContent?alt=sse`,
         {
@@ -151,14 +163,17 @@ export class GeminiProvider extends BaseLLMProvider {
         },
       );
       if (!response.ok)
-        throw new LLMError(`模型接口 HTTP ${response.status}`, response.status);
+        throw httpLlmError(response.status, await response.text(), response.headers);
       let text = "",
         reasoning = "",
         length = false,
         finished = false;
+      let latestUsage: import('@/types/llm').TokenUsage | undefined;
       const parts: Part[] = [];
       const calls: ToolCall[] = [];
       const parser = createSseJsonEventParser((json) => {
+        callbacks.onActivity?.();
+        const usage = normalizeUsage((json as { usageMetadata?: unknown }).usageMetadata); if (usage) latestUsage = usage;
         const chunk = json as {
           candidates?: {
             content?: { parts?: Part[] };
@@ -200,7 +215,8 @@ export class GeminiProvider extends BaseLLMProvider {
       }
       parser.feed(decoder.decode());
       parser.flush();
-      if (length) throw new LLMOutputLimitError(this.config.maxTokens);
+      if (latestUsage) callbacks.onUsage?.(latestUsage);
+      if (length) throw new LLMOutputLimitError(budget.maxTokens, limits.maxTokens, limits.contextWindow);
       if (!finished)
         throw new Error("模型响应在结束标记之前中断，本轮工具未执行。");
       for (const call of calls) callbacks.onToolCall?.(call);
@@ -215,7 +231,7 @@ export class GeminiProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error),
         );
     }
   }

@@ -70,23 +70,70 @@ export interface SearchUserModulesOptions {
 
 // ---------------------------------------------------------------------------
 // In-memory cache of StoredModuleIndex objects, keyed by moduleId.
-// IDB load is async + JSON parse is non-trivial; cache once per session.
+// Bound the retained indexes; in-flight reads use identity checks so a rebuild
+// or removal cannot repopulate the cache with an earlier IndexedDB snapshot.
 // ---------------------------------------------------------------------------
 
-const indexCache = new Map<string, StoredModuleIndex>();
+export const MODULE_CACHE_MAX_ENTRIES = 32;
+export const MODULE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const indexCache = new Map<string, { index: StoredModuleIndex; bytes: number }>();
+const indexLoads = new Map<string, Promise<StoredModuleIndex | null>>();
+let indexCacheBytes = 0;
+
+function estimateIndexBytes(index: StoredModuleIndex): number {
+  const textBytes = (values: string[]) => values.reduce((bytes, value) => bytes + (value?.length ?? 0) * 2, 0);
+  let bytes = 256 + textBytes([index.moduleId, index.parsedTextHash]);
+  for (const api of index.apis) {
+    bytes += 192 + textBytes([api.id, api.name, api.className, api.returnType, api.signature, api.description]);
+    for (const param of api.params) bytes += 96 + textBytes([param.name, param.type, param.description]);
+  }
+  for (const assembly of index.assemblies) bytes += 96 + textBytes([assembly.name, assembly.description]);
+  for (const declaration of index.declarations ?? []) bytes += 96 + textBytes([declaration.kind, declaration.name, declaration.signature]);
+  if (index.vectorIndex) bytes += 192 + textBytes([index.vectorIndex.model, index.vectorIndex.data]) + textBytes(index.vectorIndex.apiOrder);
+  return bytes;
+}
+
+function dropCachedIndex(moduleId: string): void {
+  const cached = indexCache.get(moduleId);
+  if (cached) indexCacheBytes -= cached.bytes;
+  indexCache.delete(moduleId);
+}
 
 async function fetchIndex(moduleId: string): Promise<StoredModuleIndex | null> {
   const cached = indexCache.get(moduleId);
-  if (cached) return cached;
-  const stored = await loadStoredIndex(moduleId);
-  if (!stored) return null;
-  indexCache.set(moduleId, stored);
-  return stored;
+  if (cached) {
+    indexCache.delete(moduleId);
+    indexCache.set(moduleId, cached);
+    return cached.index;
+  }
+  const loading = indexLoads.get(moduleId);
+  if (loading) return loading;
+  const attempt: Promise<StoredModuleIndex | null> = Promise.resolve().then(async () => {
+    try {
+      const stored = await loadStoredIndex(moduleId);
+      if (indexLoads.get(moduleId) !== attempt || !stored) return null;
+      const bytes = estimateIndexBytes(stored);
+      // A single huge index can be searched without retaining it for the session.
+      if (bytes <= MODULE_CACHE_MAX_BYTES) {
+        indexCache.set(moduleId, { index: stored, bytes });
+        indexCacheBytes += bytes;
+        while (indexCache.size > MODULE_CACHE_MAX_ENTRIES || indexCacheBytes > MODULE_CACHE_MAX_BYTES) {
+          dropCachedIndex(indexCache.keys().next().value!);
+        }
+      }
+      return stored;
+    } finally {
+      if (indexLoads.get(moduleId) === attempt) indexLoads.delete(moduleId);
+    }
+  });
+  indexLoads.set(moduleId, attempt);
+  return attempt;
 }
 
 /** Drop a module's cache when it's rebuilt or removed. */
 export function evictModuleCache(moduleId: string): void {
-  indexCache.delete(moduleId);
+  dropCachedIndex(moduleId);
+  indexLoads.delete(moduleId);
 }
 
 // ---------------------------------------------------------------------------

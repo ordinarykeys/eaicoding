@@ -1,7 +1,8 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
     io::{Read, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -48,39 +49,58 @@ fn list_directory(
     root: &str,
     directory: Option<&str>,
     offset: usize,
+    allow_outside: bool,
 ) -> Result<WorkspaceListing, String> {
     let root = directory_path(root)?;
     let directory = directory_path(directory.unwrap_or(root.to_str().ok_or("工作区路径无效")?))?;
-    if !directory.starts_with(&root) {
+    if !allow_outside && !directory.starts_with(&root) {
         return Err("此目录不在当前工作区内".into());
     }
-    let mut entries = Vec::new();
+    let entry_root = if allow_outside && !directory.starts_with(&root) {
+        &directory
+    } else {
+        &root
+    };
+    // Keep only the requested page and one sentinel while scanning the full directory.
+    let keep_count = offset.saturating_add(201);
+    let mut entries: BTreeMap<(Reverse<bool>, String, String), WorkspaceEntry> = BTreeMap::new();
+    let mut total_entries = 0usize;
     for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let kind = entry.file_type().map_err(|e| e.to_string())?;
-        // Do not follow symlinks/junctions outside the workspace.
+        // Keep symlinks and junctions within the active browsing boundary.
         let canonical = match entry.path().canonicalize() {
-            Ok(p) if p.starts_with(&root) => p,
+            Ok(p) if p.starts_with(entry_root) => p,
             _ => continue,
         };
-        entries.push(WorkspaceEntry {
-            name: entry.file_name().to_string_lossy().into(),
-            path: canonical.to_string_lossy().into(),
-            directory: kind.is_dir() || canonical.is_dir(),
-        });
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let directory = kind.is_dir() || canonical.is_dir();
+        let key = (Reverse(directory), name.to_lowercase(), name.clone());
+        total_entries = total_entries.saturating_add(1);
+        if entries.len() < keep_count
+            || entries
+                .last_key_value()
+                .is_some_and(|(last, _)| &key < last)
+        {
+            if entries.len() >= keep_count {
+                entries.pop_last();
+            }
+            entries.insert(
+                key,
+                WorkspaceEntry {
+                    name,
+                    path: canonical.to_string_lossy().into(),
+                    directory,
+                },
+            );
+        }
     }
-    entries.sort_by(|a, b| {
-        b.directory
-            .cmp(&a.directory)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
     let next_offset =
-        (offset.saturating_add(200) < entries.len()).then_some(offset.saturating_add(200));
+        (offset.saturating_add(200) < total_entries).then_some(offset.saturating_add(200));
     Ok(WorkspaceListing {
         root: root.to_string_lossy().into(),
         directory: directory.to_string_lossy().into(),
-        entries: entries.into_iter().skip(offset).take(200).collect(),
+        entries: entries.into_values().skip(offset).take(200).collect(),
         next_offset,
     })
 }
@@ -90,9 +110,15 @@ pub async fn list_workspace_directory(
     root: String,
     directory: Option<String>,
     offset: Option<usize>,
+    allow_outside: Option<bool>,
 ) -> Result<WorkspaceListing, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        list_directory(&root, directory.as_deref(), offset.unwrap_or(0))
+        list_directory(
+            &root,
+            directory.as_deref(),
+            offset.unwrap_or(0),
+            allow_outside.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -414,19 +440,55 @@ mod tests {
         for i in 0..205 {
             std::fs::write(root.join(format!("file-{i:03}.txt")), "test").unwrap();
         }
-        let first = list_directory(root.to_str().unwrap(), None, 0).unwrap();
+        std::fs::write(root.join("B-case.txt"), "test").unwrap();
+        std::fs::write(root.join("a-case.txt"), "test").unwrap();
+        let first = list_directory(root.to_str().unwrap(), None, 0, false).unwrap();
         assert_eq!(first.entries.len(), 200);
         assert!(first.entries[0].directory);
+        assert_eq!(first.entries[1].name, "a-case.txt");
+        assert_eq!(first.entries[2].name, "B-case.txt");
         assert_eq!(first.next_offset, Some(200));
-        let last = list_directory(root.to_str().unwrap(), None, 200).unwrap();
-        assert_eq!(last.entries.len(), 6);
+        let last = list_directory(root.to_str().unwrap(), None, 200, false).unwrap();
+        assert_eq!(last.entries.len(), 8);
         assert_eq!(last.next_offset, None);
         assert!(list_directory(
             root.to_str().unwrap(),
             root.parent().and_then(Path::to_str),
-            0
+            0,
+            false,
         )
         .is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn full_access_can_list_an_external_directory_with_its_own_symlink_boundary() {
+        let base = std::env::temp_dir().join(format!(
+            "eaicoding-workspace-outside-{}",
+            std::process::id()
+        ));
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(outside.join("source.e"), "source").unwrap();
+        std::fs::write(elsewhere.join("secret.txt"), "secret").unwrap();
+
+        assert!(list_directory(root.to_str().unwrap(), outside.to_str(), 0, false,).is_err());
+        let listing = list_directory(root.to_str().unwrap(), outside.to_str(), 0, true).unwrap();
+        assert!(listing.entries.iter().any(|entry| entry.name == "source.e"));
+
+        #[cfg(windows)]
+        let symlink = std::os::windows::fs::symlink_dir(&elsewhere, outside.join("escape"));
+        #[cfg(unix)]
+        let symlink = std::os::unix::fs::symlink(&elsewhere, outside.join("escape"));
+        if symlink.is_ok() {
+            let listing =
+                list_directory(root.to_str().unwrap(), outside.to_str(), 0, true).unwrap();
+            assert!(!listing.entries.iter().any(|entry| entry.name == "escape"));
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

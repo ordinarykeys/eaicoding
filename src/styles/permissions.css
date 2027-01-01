@@ -1,0 +1,33 @@
+/* DSH PermissionSelect.module.css and PermissionRow.module.css, da0d984, MIT © 2026 DeepSeek. */
+.permission-trigger { display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:220px;height:28px;padding:0 4px 0 12px;border:none;border-radius:var(--dsw-radius-sm,6px);outline:none;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;font-weight:500;cursor:pointer; }
+.permission-trigger-label { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.permission-trigger svg { flex:none; }
+.permission-chevron-open { transform:rotate(180deg); }
+.permission-trigger:disabled { color:var(--dsw-alias-label-dimmed);cursor:default; }
+.permission-trigger:focus-visible,.permission-selector:focus-visible { box-shadow:0 0 0 2px var(--ring); }
+@container (max-width:460px) { .permission-trigger-label { display:none; } }
+.permission-default-row { display:flex;align-items:center;gap:8px;padding:16px 0;border-bottom:.5px solid var(--dsw-alias-border-l2); }
+.permission-row-text { flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;padding-right:48px; }
+.permission-row-title { font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary); }
+.permission-row-description { font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary); }
+.permission-selector { display:inline-flex;align-items:center;gap:12px;height:36px;padding:0 14px;border:none;border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-module-platform);font:inherit;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);cursor:pointer; }
+.permission-menu { position:fixed;z-index:1200;width:300px;max-width:calc(100vw - 24px);max-height:calc(100vh - 64px);overflow:auto;padding:6px;border-radius:8px;background:var(--popover);color:var(--popover-foreground);box-shadow:0 0 0 .5px var(--border),0 3px 16px #00000018; }
+.permission-option { display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:10px 8px;border:none;border-radius:5px;background:transparent;color:inherit;text-align:left;cursor:pointer; }
+.permission-option>svg { flex:none; }
+.permission-option>span { flex:1;min-width:0; }
+.permission-option-label { display:block;font-size:13px;line-height:20px; }
+.permission-option-description { display:block;margin-top:2px;font-size:12px;line-height:18px;color:var(--muted-foreground);overflow-wrap:anywhere; }
+.permission-option:focus-visible { outline:2px solid var(--ring);outline-offset:-2px; }
+.permission-risk-overlay { position:fixed;inset:var(--window-chrome-top,40px) 0 0;z-index:1210;background:var(--dsw-alias-bg-mask-1); }
+.permission-risk-dialog { position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:1211;width:min(448px,calc(100vw - 32px));max-height:calc(100vh - 80px);overflow:auto;padding:24px;border-radius:16px;background:var(--popover);color:var(--popover-foreground);box-shadow:0 12px 48px #0003; }
+.permission-risk-dialog h2 { font-size:18px;font-weight:600;line-height:26px;margin:0 0 12px; }
+.permission-risk-dialog p { margin:0;color:var(--muted-foreground);font-size:14px;line-height:22px; }
+.permission-risk-ack { display:flex;align-items:flex-start;gap:8px;margin-top:20px;font-size:13px;line-height:20px;cursor:pointer; }
+.permission-risk-ack input { margin-top:3px;flex:none;accent-color:var(--primary); }
+.permission-risk-actions { display:flex;justify-content:flex-end;gap:8px;margin-top:24px; }
+.permission-risk-actions button { min-height:32px;padding:6px 12px;border:.5px solid var(--border);border-radius:6px;background:transparent;color:inherit;font-size:13px;cursor:pointer; }
+.permission-risk-actions .permission-enable { background:var(--primary);color:var(--primary-foreground);border-color:transparent; }
+.permission-risk-actions button:disabled { opacity:.45;cursor:default; }
+.permission-error { color:var(--destructive);font-size:12px;overflow-wrap:anywhere; }
+@media (hover:hover) { .permission-trigger:hover:not(:disabled),.permission-selector:hover:not(:disabled),.permission-option:hover { background:var(--dsw-alias-interactive-bg-hover); } }
+@media (max-width:767px) { .permission-row-text { padding-right:16px; } }

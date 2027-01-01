@@ -1,12 +1,12 @@
 //! API-provider credentials are encrypted on disk and injected only in native HTTP.
 use crate::{crypto, deepseek_account::ACCOUNT_HTTP};
 use reqwest::{
-    header::{HeaderMap, HeaderValue},
+    header::{HeaderMap, HeaderName, HeaderValue},
     Url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 static WRITE: Mutex<()> = Mutex::const_new(());
@@ -60,7 +60,31 @@ fn valid_base(base: &str) -> Result<Url, String> {
     {
         return Err("请输入不带账号、查询参数或片段的 HTTP/HTTPS 接口地址".into());
     }
+    if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
+        return Err("远端接口必须使用 HTTPS，HTTP 仅允许回环地址".into());
+    }
     Ok(url)
+}
+fn validate_model_endpoints(models: &[Value], routes: &[Endpoint]) -> Result<(), String> {
+    for model in models {
+        if let Some(value) = model.get("baseUrl").filter(|value| !value.is_null()) {
+            let base = value.as_str().ok_or("模型接口地址无效")?;
+            if !base.is_empty() {
+                valid_base(base)?;
+            }
+        }
+    }
+    for endpoint in routes {
+        valid_base(&endpoint.base_url)?;
+    }
+    Ok(())
+}
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_start_matches('[').trim_end_matches(']');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 fn path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
@@ -105,8 +129,124 @@ fn protocol_valid(protocol: &str) -> bool {
             | "pi-ai"
     )
 }
+
+fn model_request_headers(model: &Value) -> Result<BTreeMap<String, String>, String> {
+    let headers: BTreeMap<String, String> =
+        if let Some(encrypted) = model["headersEncrypted"].as_str().filter(|s| !s.is_empty()) {
+            let text = crypto::decrypt_secret(encrypted.to_string())
+                .map_err(|_| "无法解密模型请求头，请重新保存模型")?;
+            serde_json::from_str(&text).map_err(|_| "模型请求头格式无效")?
+        } else if let Some(headers) = model.get("headers") {
+            serde_json::from_value(headers.clone()).map_err(|_| "模型请求头格式无效")?
+        } else {
+            BTreeMap::new()
+        };
+    if headers.len() > 64
+        || headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+            > 65536
+    {
+        return Err("自定义请求头过多或过长".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    for (name, value) in &headers {
+        let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "请求头名称无效")?;
+        if matches!(
+            header.as_str(),
+            "host" | "content-length" | "connection" | "transfer-encoding" | "x-dsh-auth-token"
+        ) {
+            return Err("不能自定义此请求头".into());
+        }
+        if !names.insert(header.as_str().to_string()) {
+            return Err("请求头名称重复，名称不区分大小写".into());
+        }
+        HeaderValue::from_str(value).map_err(|_| "请求头的值包含无效字符")?;
+    }
+    Ok(headers)
+}
+
+fn protect_model_headers(model: &mut Value) -> Result<(), String> {
+    let headers = model_request_headers(model)?;
+    if model.get("headers").is_some() {
+        model
+            .as_object_mut()
+            .ok_or("模型配置格式无效")?
+            .remove("headers");
+        model["headerNames"] = json!(headers.keys().collect::<Vec<_>>());
+        model["headersEncrypted"] = if headers.is_empty() {
+            Value::Null
+        } else {
+            json!(crypto::encrypt_secret(
+                serde_json::to_string(&headers).map_err(|_| "无法保存模型请求头")?
+            )?)
+        };
+    }
+    Ok(())
+}
+
+fn model_token_capability(row: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        row[*key]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
+    })
+}
+
+fn discovered_model_limits(row: &Value) -> Value {
+    let mut limits = json!({});
+    if let Some(context) = model_token_capability(
+        row,
+        &[
+            "contextWindow",
+            "context_window",
+            "context_length",
+            "inputTokenLimit",
+        ],
+    ) {
+        limits["contextWindow"] = json!(context);
+    }
+    if let Some(output) = model_token_capability(
+        row,
+        &[
+            "maxTokens",
+            "max_output_tokens",
+            "max_completion_tokens",
+            "outputTokenLimit",
+        ],
+    )
+    .or_else(|| model_token_capability(&row["top_provider"], &["max_completion_tokens"]))
+    {
+        limits["maxTokens"] = json!(output);
+    }
+    limits
+}
+
+fn discovered_input_modalities(row: &Value) -> Option<Value> {
+    let values = [
+        &row["inputModalities"],
+        &row["input"],
+        &row["input_modalities"],
+        &row["architecture"]["input_modalities"],
+    ];
+    for value in values {
+        if let Some(modalities) = value.as_array() {
+            let input: Vec<&str> = modalities
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|value| matches!(*value, "text" | "image"))
+                .collect();
+            if !input.is_empty() {
+                return Some(json!(input));
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
-pub async fn model_provider_save(app: AppHandle, input: ProviderInput) -> Result<(), String> {
+pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Result<(), String> {
     if input.id == "default" || input.id.is_empty() || input.id.len() > 128 {
         return Err("提供商标识无效".into());
     }
@@ -126,14 +266,17 @@ pub async fn model_provider_save(app: AppHandle, input: ProviderInput) -> Result
     if input.models.len() > 10000 {
         return Err("模型数量过多".into());
     }
-    if !protocol_valid(&input.protocol) {
-        return Err("不支持的模型协议".into());
-    }
     if input.routes.len() > 10000 {
         return Err("模型端点过多".into());
     }
+    validate_model_endpoints(&input.models, &input.routes)?;
+    for model in &mut input.models {
+        protect_model_headers(model)?;
+    }
+    if !protocol_valid(&input.protocol) {
+        return Err("不支持的模型协议".into());
+    }
     for endpoint in &input.routes {
-        valid_base(&endpoint.base_url)?;
         if !protocol_valid(&endpoint.protocol) {
             return Err("不支持的模型协议".into());
         }
@@ -142,6 +285,9 @@ pub async fn model_provider_save(app: AppHandle, input: ProviderInput) -> Result
     let _profile_lock = profile_lock.lock().await;
     let _lock = WRITE.lock().await;
     let mut routes = read(&app).await?;
+    let previous_routes = routes.clone();
+    let id = input.id.clone();
+    let provider = input.provider.clone();
     let old = routes.get(&input.id);
     if old.is_some_and(|r| !r.provider.is_empty() && r.provider != input.provider) {
         return Err("不能修改已保存的提供商标识".into());
@@ -153,7 +299,10 @@ pub async fn model_provider_save(app: AppHandle, input: ProviderInput) -> Result
             return Err("API 密钥包含无效字符或过长".into())
         }
         Some(key) if !key.is_empty() => crypto::encrypt_secret(key)?,
-        _ => old.map(|r| r.encrypted_key.clone()).unwrap_or_default(),
+        _ => old
+            .map(|route| crypto::migrate_secret(route.encrypted_key.clone()))
+            .transpose()?
+            .unwrap_or_default(),
     };
     let env_key = input.env_key.unwrap_or_default();
     if !env_key
@@ -161,10 +310,6 @@ pub async fn model_provider_save(app: AppHandle, input: ProviderInput) -> Result
         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
     {
         return Err("环境变量名称无效".into());
-    }
-    if replacing_key {
-        crate::model_runtime::store_credential(&app, &input.id, &input.provider, Value::Null)
-            .await?;
     }
     routes.insert(
         input.id,
@@ -179,7 +324,23 @@ pub async fn model_provider_save(app: AppHandle, input: ProviderInput) -> Result
             routes: input.routes,
         },
     );
-    write(&app, &routes).await
+    // Commit the route file first. If it fails, the runtime grant remains
+    // available and the caller can retry without losing credentials.
+    write(&app, &routes).await?;
+    if replacing_key {
+        if let Err(error) =
+            crate::model_runtime::store_credential(&app, &id, &provider, Value::Null).await
+        {
+            // Do not leave a newly saved route paired with an old runtime grant
+            // when cleanup itself fails. Restore the previous route snapshot.
+            let rollback = write(&app, &previous_routes).await;
+            return match rollback {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(format!("{error}；恢复模型配置失败：{rollback_error}")),
+            };
+        }
+    }
+    Ok(())
 }
 #[tauri::command]
 pub async fn model_provider_remove(app: AppHandle, id: String) -> Result<(), String> {
@@ -187,10 +348,33 @@ pub async fn model_provider_remove(app: AppHandle, id: String) -> Result<(), Str
     let _profile_lock = profile_lock.lock().await;
     let _lock = WRITE.lock().await;
     let mut routes = read(&app).await?;
-    crate::model_runtime::store_credential(&app, &id, "", Value::Null).await?;
+    let previous_routes = routes.clone();
     routes.remove(&id);
-    write(&app, &routes).await
+    write(&app, &routes).await?;
+    if let Err(error) = crate::model_runtime::store_credential(&app, &id, "", Value::Null).await {
+        let rollback = write(&app, &previous_routes).await;
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!("{error}；恢复模型配置失败：{rollback_error}")),
+        };
+    }
+    Ok(())
 }
+#[tauri::command]
+pub async fn model_provider_environment_status(
+    app: AppHandle,
+) -> Result<BTreeMap<String, bool>, String> {
+    Ok(read(&app)
+        .await?
+        .into_iter()
+        .filter(|(_, route)| !route.env_key.is_empty())
+        .map(|(id, route)| {
+            let configured = std::env::var(&route.env_key).is_ok_and(|value| !value.is_empty());
+            (id, configured)
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub async fn model_provider_status(app: AppHandle) -> Result<BTreeMap<String, bool>, String> {
     let routes = read(&app).await?;
@@ -238,23 +422,51 @@ pub async fn model_provider_logout(app: AppHandle, id: String) -> Result<(), Str
     let _profile_lock = profile_lock.lock().await;
     let _lock = WRITE.lock().await;
     let mut routes = read(&app).await?;
-    let route = routes.get_mut(&id).ok_or("提供商已删除")?;
-    crate::model_runtime::store_credential(&app, &id, &route.provider, Value::Null).await?;
-    route.encrypted_key.clear();
-    write(&app, &routes).await
+    let previous_routes = routes.clone();
+    let provider = routes.get(&id).ok_or("提供商已删除")?.provider.clone();
+    routes
+        .get_mut(&id)
+        .ok_or("提供商已删除")?
+        .encrypted_key
+        .clear();
+    write(&app, &routes).await?;
+    if let Err(error) =
+        crate::model_runtime::store_credential(&app, &id, &provider, Value::Null).await
+    {
+        let rollback = write(&app, &previous_routes).await;
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!("{error}；恢复模型配置失败：{rollback_error}")),
+        };
+    }
+    Ok(())
 }
 pub async fn runtime_registration(app: &AppHandle, id: &str) -> Result<Value, String> {
     let route = read(app).await?.remove(id).ok_or("提供商已删除")?;
     if !route.runtime {
         return Err("提供商未启用本地认证运行时，请重新保存模型设置".into());
     }
+    if !route.base_url.is_empty() {
+        valid_base(&route.base_url)?;
+    }
+    validate_model_endpoints(&route.models, &route.routes)?;
     let key = if !route.encrypted_key.is_empty() {
         crypto::decrypt_secret(route.encrypted_key)?
     } else {
         std::env::var(route.env_key).unwrap_or_default()
     };
+    let mut models = route.models;
+    for model in &mut models {
+        let headers = model_request_headers(model)?;
+        let object = model.as_object_mut().ok_or("模型配置格式无效")?;
+        object.remove("headersEncrypted");
+        object.remove("headerNames");
+        if !headers.is_empty() {
+            object.insert("headers".into(), json!(headers));
+        }
+    }
     Ok(
-        json!({"provider":route.provider,"baseUrl":route.base_url,"models":route.models,"credential":if key.is_empty(){Value::Null}else{json!({"type":"api_key","key":key})}}),
+        json!({"provider":route.provider,"baseUrl":route.base_url,"models":models,"credential":if key.is_empty(){Value::Null}else{json!({"type":"api_key","key":key})}}),
     )
 }
 fn scoped_url(base: &str, requested: &str) -> Result<(), String> {
@@ -312,12 +524,48 @@ pub async fn headers(
     url: &str,
     headers: HeaderMap,
     protocol: Option<&str>,
+    model_id: Option<&str>,
 ) -> Result<HeaderMap, String> {
     let routes = read(app).await?;
     let route = routes
         .get(id)
         .ok_or("模型提供商未保存，请在设置中重新保存")?;
-    scoped_headers(route, url, headers, protocol)
+    scoped_model_headers(route, url, headers, protocol, model_id)
+}
+
+fn scoped_model_headers(
+    route: &Route,
+    url: &str,
+    headers: HeaderMap,
+    protocol: Option<&str>,
+    model_id: Option<&str>,
+) -> Result<HeaderMap, String> {
+    let mut headers = scoped_headers(route, url, headers, protocol)?;
+    let model = model_id.and_then(|id| {
+        route
+            .models
+            .iter()
+            .find(|model| model["id"].as_str() == Some(id))
+    });
+    if let Some(model) = model {
+        let custom = model_request_headers(model)?;
+        if !custom.is_empty() {
+            let base = model["baseUrl"].as_str().unwrap_or(&route.base_url);
+            let saved_protocol = model["protocol"].as_str().unwrap_or(&route.protocol);
+            if protocol.unwrap_or(&route.protocol) != saved_protocol {
+                return Err("模型协议与已保存配置不匹配".into());
+            }
+            scoped_url(base, url)?;
+            for (name, value) in custom {
+                let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "请求头名称无效")?;
+                let mut value =
+                    HeaderValue::from_str(&value).map_err(|_| "请求头的值包含无效字符")?;
+                value.set_sensitive(true);
+                headers.insert(name, value);
+            }
+        }
+    }
+    Ok(headers)
 }
 fn scoped_headers(
     route: &Route,
@@ -429,7 +677,14 @@ pub async fn model_provider_discover(
                 .or_else(|| row["display_name"].as_str())
                 .or_else(|| row["name"].as_str())
                 .unwrap_or(&id);
-            Some(json!({"id":id,"name":name,"ownedBy":null}))
+            let mut model = json!({"id":id,"name":name,"ownedBy":null});
+            if let Some(input) = discovered_input_modalities(&row) {
+                model["inputModalities"] = input;
+            }
+            model
+                .as_object_mut()?
+                .extend(discovered_model_limits(&row).as_object()?.clone());
+            Some(model)
         })
         .take(10000)
         .collect();
@@ -438,6 +693,195 @@ pub async fn model_provider_discover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_input_capabilities_preserve_only_declared_modalities() {
+        for row in [
+            json!({"inputModalities":["text","image"]}),
+            json!({"input":["text","image"]}),
+            json!({"architecture":{"input_modalities":["text","image"]}}),
+        ] {
+            assert_eq!(
+                discovered_input_modalities(&row),
+                Some(json!(["text", "image"]))
+            );
+        }
+        assert_eq!(
+            discovered_input_modalities(&json!({"input":["text"]})),
+            Some(json!(["text"]))
+        );
+        assert_eq!(
+            discovered_input_modalities(&json!({"id":"vision-sounding-model"})),
+            None
+        );
+    }
+    #[test]
+    fn discovered_model_limits_preserve_declared_capabilities() {
+        for row in [
+            json!({"contextWindow": 262144, "maxTokens": 65536}),
+            json!({"context_length": 262144, "top_provider": {"max_completion_tokens": 65536}}),
+            json!({"inputTokenLimit": 262144, "outputTokenLimit": 65536}),
+        ] {
+            assert_eq!(
+                discovered_model_limits(&row),
+                json!({"contextWindow": 262144, "maxTokens": 65536})
+            );
+        }
+        assert_eq!(
+            discovered_model_limits(&json!({"context_length": -1, "max_output_tokens": 0})),
+            json!({})
+        );
+        assert_eq!(
+            discovered_model_limits(&json!({"id": "unknown"})),
+            json!({})
+        );
+    }
+    #[test]
+    fn remote_http_is_rejected_but_loopback_http_is_allowed() {
+        assert!(valid_base("http://gateway.example/v1").is_err());
+        assert!(valid_base("http://127.0.0.1:8080/v1").is_ok());
+        assert!(valid_base("http://[::1]:8080/v1").is_ok());
+        assert!(valid_base("http://localhost:8080/v1").is_ok());
+        assert!(valid_base("https://gateway.example/v1").is_ok());
+    }
+
+    #[test]
+    fn saved_model_endpoints_reject_remote_http_and_allow_loopback() {
+        assert!(
+            validate_model_endpoints(&[json!({"baseUrl":"http://gateway.example/v1"})], &[])
+                .is_err()
+        );
+        assert!(validate_model_endpoints(
+            &[],
+            &[Endpoint {
+                base_url: "http://gateway.example/v1".into(),
+                protocol: "pi-ai".into(),
+            }]
+        )
+        .is_err());
+        assert!(validate_model_endpoints(
+            &[json!({"baseUrl":"http://127.0.0.1:8080/v1"})],
+            &[Endpoint {
+                base_url: "https://gateway.example/v1".into(),
+                protocol: "pi-ai".into(),
+            }]
+        )
+        .is_ok());
+        assert!(validate_model_endpoints(&[json!({"baseUrl":""})], &[]).is_ok());
+    }
+
+    #[test]
+    fn model_headers_are_encrypted_and_isolated_by_model_and_endpoint() {
+        let mut model = json!({"id":"coder","headers":{"X-Fixture-Route":"fixture-header-secret","Authorization":"Bearer fixture-model-key"}});
+        protect_model_headers(&mut model).unwrap();
+        let stored = serde_json::to_string(&model).unwrap();
+        assert!(!stored.contains("fixture-header-secret"));
+        assert!(!stored.contains("fixture-model-key"));
+        assert!(model.get("headers").is_none());
+        assert_eq!(
+            model_request_headers(&model).unwrap()["X-Fixture-Route"],
+            "fixture-header-secret"
+        );
+        let route = Route {
+            base_url: "https://gateway.example/v1".into(),
+            protocol: "openai-responses".into(),
+            encrypted_key: crypto::encrypt_secret("fixture-provider-key".into()).unwrap(),
+            models: vec![model, json!({"id":"other"})],
+            ..Default::default()
+        };
+        let headers = scoped_model_headers(
+            &route,
+            "https://gateway.example/v1/responses",
+            HeaderMap::new(),
+            None,
+            Some("coder"),
+        )
+        .unwrap();
+        assert_eq!(headers["x-fixture-route"], "fixture-header-secret");
+        assert_eq!(headers["authorization"], "Bearer fixture-model-key");
+        assert!(headers["x-fixture-route"].is_sensitive());
+        assert!(!format!("{headers:?}").contains("fixture-header-secret"));
+        let other = scoped_model_headers(
+            &route,
+            "https://gateway.example/v1/responses",
+            HeaderMap::new(),
+            None,
+            Some("other"),
+        )
+        .unwrap();
+        assert!(!other.contains_key("x-fixture-route"));
+        assert_eq!(other["authorization"], "Bearer fixture-provider-key");
+        assert!(scoped_model_headers(
+            &route,
+            "https://other.example/v1/responses",
+            HeaderMap::new(),
+            None,
+            Some("coder")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn model_header_validation_rejects_duplicates_framing_and_corrupt_ciphertext() {
+        for headers in [
+            json!({"X-Tenant":"a","x-tenant":"b"}),
+            json!({"Host":"other.example"}),
+            json!({"Content-Length":"1"}),
+            json!({"x-dsh-auth-token":"fixture"}),
+            json!({"bad name":"fixture"}),
+            json!({"X-Fixture":format!("a{}b", char::from(10))}),
+        ] {
+            assert!(model_request_headers(&json!({"headers":headers})).is_err());
+        }
+        assert!(model_request_headers(&json!({"headersEncrypted":"broken"})).is_err());
+        let empty = model_request_headers(&json!({"headers":{}})).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saved_model_headers_reach_the_http_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while !buffer.windows(4).any(|w| w == [13, 10, 13, 10]) {
+                let size = socket.read(&mut chunk).await.unwrap();
+                if size == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..size]);
+            }
+            let request = String::from_utf8(buffer).unwrap().to_ascii_lowercase();
+            assert!(request.contains("x-fixture-tenant: fixture-tenant"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let mut model = json!({"id":"coder","headers":{"X-Fixture-Tenant":"fixture-tenant"}});
+        protect_model_headers(&mut model).unwrap();
+        let route = Route {
+            base_url: base.clone(),
+            protocol: "openai-responses".into(),
+            models: vec![model],
+            ..Default::default()
+        };
+        let url = format!("{base}/responses");
+        let headers =
+            scoped_model_headers(&route, &url, HeaderMap::new(), None, Some("coder")).unwrap();
+        let response = ACCOUNT_HTTP
+            .get(url)
+            .headers(headers)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        server.await.unwrap();
+    }
+
     #[test]
     fn mixed_protocol_routes_use_only_registered_endpoint_and_header() {
         let route = Route {

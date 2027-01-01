@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
-import { invokeTask, throwIfAborted } from "@/services/tauri-task";
+import { invokeHistoryNative } from '@/services/session-history';
+import { bindAgentNativeCommand, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { useSettingsStore } from "@/stores/settings";
+import { isECodeBackendPath, isECodeTextSourcePath } from "./ecode-paths";
 import {
   findEplSourceDiagnostics,
   type EplSyntaxDiagnostic,
 } from "@/services/agent/epl-syntax";
 import type {
   CompileResult,
+  EclDiagnostic,
   ECodeBaselineBuildResult,
   ECodeContextPackResult,
   ECodeProjectAnalysisResult,
@@ -18,8 +21,16 @@ import type {
   WriteTextResult,
 } from "@/services/agent/tools";
 
+import { withAgentPermission } from '@/services/permissions';
+function invokeTask<T>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const permission = withAgentPermission({}, signal);
+  return invokeHistoryNative(command, args, signal, (resolved, protectedWrite) => protectedWrite
+    ? bindAgentNativeCommand(command, { ...resolved, ...permission }, signal)
+      .then((authorized) => invoke<T>(command, authorized))
+    : nativeInvokeTask<T>(command, { ...resolved, ...permission }, signal));
+}
+
 const SNAPSHOT_READ_MAX_CHARS = 8_000_000;
-const DIFF_READ_MAX_CHARS = 8_000_000;
 const DEFAULT_WORKFLOW_MAX_FILES = 500;
 
 export interface ClosedLoopWorkflowDeps {
@@ -27,6 +38,7 @@ export interface ClosedLoopWorkflowDeps {
     ecodeDir: string,
     includeModules: boolean,
     maxFiles: number | null,
+    signal?: AbortSignal,
   ) => Promise<ECodeProjectAnalysisResult>;
   buildContextPack: (
     ecodeDir: string,
@@ -34,6 +46,8 @@ export interface ClosedLoopWorkflowDeps {
     includeModules: boolean,
     maxFiles: number | null,
     maxSnippets: number | null,
+    signal?: AbortSignal,
+    analysisMaxFiles?: number | null,
   ) => Promise<ECodeContextPackResult>;
 }
 
@@ -47,12 +61,14 @@ export interface ClosedLoopWorkflowInput {
   modulePaths?: string[];
   staticLink?: boolean;
   runBaseline?: boolean;
+  continueOnBaselineFailure?: boolean;
   sourceOutputPath?: string | null;
   exeOutputPath?: string | null;
   onStatus?: (status: string) => void;
 }
 
 export interface ClosedLoopFinishInput {
+  chooseOutput?: (dir: string, path: string) => Promise<string>;
   signal?: AbortSignal;
   workflowId?: string | null;
   workflowStatePath?: string | null;
@@ -71,6 +87,8 @@ export interface ClosedLoopRestoreInput {
   workflowStatePath?: string | null;
   snapshotPath?: string | null;
   ecodeDir?: string | null;
+  expectedCurrentHashes: Array<{ relativePath: string; currentHash: string | null }>;
+  allowCreateDeleted?: boolean;
   onStatus?: (status: string) => void;
 }
 
@@ -87,8 +105,6 @@ export interface ClosedLoopStageLog {
 export interface ClosedLoopSnapshotFile {
   path: string;
   relativePath: string;
-  encoding: string;
-  content: string;
   bytes: number;
   hash: string;
 }
@@ -103,6 +119,7 @@ export interface ClosedLoopSnapshot {
   sourceFileCount: number;
   capturedFileCount: number;
   complete: boolean;
+  rootHash: string;
   files: ClosedLoopSnapshotFile[];
 }
 
@@ -194,6 +211,8 @@ export interface ClosedLoopRestoreResult {
   ecode_dir: string;
   restored_count: number;
   restored_files: string[];
+  deleted_count?: number;
+  deleted_files?: string[];
   logs: ClosedLoopStageLog[];
 }
 
@@ -298,6 +317,7 @@ function generatedSourcePathFor(
   workflowId: string,
   sourceHint: string | null | undefined,
 ): string {
+  if (looksLikeEFile(sourceHint)) return normalizeWinPath(sourceHint!.trim());
   const explicitDir = configuredGenerateDir();
   const baseDir = explicitDir || artifactRoot(ecodeDir);
   const stem = sanitizeFileName(fileStem(sourceHint || ecodeDir, "project"), "project");
@@ -313,15 +333,6 @@ function compiledExePathFor(
   const baseDir = explicitDir || artifactRoot(ecodeDir);
   const stem = sanitizeFileName(fileStem(sourceHint || ecodeDir, "project"), "project");
   return joinPath(baseDir, `${stem}-${workflowId}.exe`);
-}
-
-function hashText(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 function normalizeNewlines(text: string): string {
@@ -369,27 +380,33 @@ function makeDiffPreview(before: string, after: string): {
   };
 }
 
-function encodingForWrite(readEncoding: string): "gbk" | "utf-8" {
-  return /gbk|gb18030/i.test(readEncoding) ? "gbk" : "utf-8";
-}
-
-async function readTextFile(filePath: string, maxChars: number): Promise<ReadFileResult> {
-  return invoke<ReadFileResult>("read_text_file_for_agent", {
+async function readTextFile(filePath: string, maxChars: number, signal?: AbortSignal): Promise<ReadFileResult> {
+  return invokeTask<ReadFileResult>("read_text_file_for_agent", {
     filePath,
     maxChars,
-  });
+  }, signal);
 }
 
 async function writeTextFile(
   filePath: string,
   content: string,
   encoding: "gbk" | "utf-8" = "utf-8",
+  signal?: AbortSignal,
 ): Promise<WriteTextResult> {
-  return invoke<WriteTextResult>("write_text_file", {
+  let expectedHash: string | null = null;
+  try {
+    const current = await readTextFile(filePath, 1, signal);
+    if (!current.code_hash) throw new Error("workflow_state_hash_missing");
+    expectedHash = current.code_hash;
+  } catch (error) {
+    if (!/not_found:/.test(String(error))) throw error;
+  }
+  return invokeTask<WriteTextResult>("write_text_file", {
     filePath,
     content,
     encoding,
-  });
+    expectedHash,
+  }, signal);
 }
 
 async function runStage<T>(
@@ -477,94 +494,89 @@ function compactSourceLikeObject(value: unknown): unknown {
   };
 }
 
-async function createSnapshot(input: {
-  workflowId: string;
-  goal: string;
-  ecodeDir: string;
-  sourcePath?: string | null;
-  projectMap: ECodeProjectMapResult;
-}): Promise<{ snapshot: ClosedLoopSnapshot; snapshotPath: string }> {
-  // Parallel reads: each file is one IPC round-trip; serial awaits made large
-  // projects pay hundreds of sequential round-trips.
-  const files: ClosedLoopSnapshotFile[] = await Promise.all(
-    input.projectMap.source_files.map(async (file) => {
-      const read = await readTextFile(file.path, SNAPSHOT_READ_MAX_CHARS);
-      if (read.truncated) {
-        throw new Error(`Snapshot aborted: source file is too large/truncated: ${file.path}`);
-      }
-      return {
-        path: read.path,
-        relativePath: file.relative_path,
-        encoding: read.encoding,
-        content: read.content,
-        bytes: read.bytes,
-        hash: hashText(read.content),
-      };
-    }),
-  );
-
-  const snapshot: ClosedLoopSnapshot = {
-    id: `${input.workflowId}_snapshot`,
-    workflowId: input.workflowId,
-    createdAt: Date.now(),
-    goal: input.goal,
-    ecodeDir: input.ecodeDir,
-    sourcePath: input.sourcePath ?? null,
-    sourceFileCount: input.projectMap.source_file_count,
-    capturedFileCount: files.length,
-    complete: files.length >= input.projectMap.source_file_count,
-    files,
-  };
+interface NativeSnapshot {
+  version: number; workflow_id: string; project_dir: string; root_hash: string;
+  file_count: number; total_bytes: number; complete: boolean;
+  files: Array<{relative_path: string; absolute_path: string; bytes: number; hash: string}>;
+}
+interface NativeSnapshotChange {
+  path: string; relative_path: string; change_kind: string;
+  before_hash: string | null; after_hash: string | null; before_bytes: number; after_bytes: number;
+  before_text: string | null; after_text: string | null;
+}
+function identityPath(path: string): string {
+  let value = path.trim().replace(/\\/g, "/");
+  if (/^\/\/\?\/UNC\//i.test(value)) value = "//" + value.slice(8);
+  else value = value.replace(/^\/\/\?\//, "");
+  const drive = /^[a-z]:\//i.test(value);
+  if (!drive && !value.startsWith("//") && !value.startsWith("/")) throw new Error("project_identity_requires_absolute_path");
+  const prefix = drive ? value.slice(0, 3) : value.startsWith("//") ? "//" : "/";
+  value = value.slice(prefix.length);
+  const parts: string[] = [];
+  for (const part of value.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (!parts.length) throw new Error("project_identity_path_escape"); parts.pop(); } else parts.push(part);
+  }
+  return (prefix + parts.join("/")).replace(/\/$/, "").toLowerCase();
+}
+function sameIdentityPath(a: string, b: string): boolean { return identityPath(a) === identityPath(b); }
+function checkWorkflowId(id: string): void { if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("workflow_id_invalid"); }
+function snapshotFromNative(raw: NativeSnapshot, workflowId: string, ecodeDir: string): ClosedLoopSnapshot {
+  if (raw.version !== 1 || !raw.complete || raw.workflow_id !== workflowId || !sameIdentityPath(raw.project_dir, ecodeDir)
+      || raw.file_count !== raw.files.length) throw new Error("snapshot_identity_or_completeness_mismatch");
+  return { id: `${workflowId}_snapshot`, workflowId, ecodeDir: raw.project_dir, goal: "", createdAt: 0,
+    sourceFileCount: raw.file_count, capturedFileCount: raw.file_count, complete: true, rootHash: raw.root_hash,
+    files: raw.files.map(file => ({path: file.absolute_path, relativePath: file.relative_path, bytes: file.bytes, hash: file.hash})) };
+}
+async function createSnapshot(input: {signal?: AbortSignal; workflowId: string; goal: string; ecodeDir: string; sourcePath?: string | null; projectMap: ECodeProjectMapResult}): Promise<{snapshot: ClosedLoopSnapshot; snapshotPath: string}> {
+  checkWorkflowId(input.workflowId);
   const path = snapshotPathFor(input.ecodeDir, input.workflowId);
-  await writeTextFile(path, JSON.stringify(snapshot, null, 2), "utf-8");
-  return { snapshot, snapshotPath: path };
-}
-
-async function readSnapshot(path: string): Promise<ClosedLoopSnapshot> {
-  const read = await readTextFile(path, SNAPSHOT_READ_MAX_CHARS);
-  if (read.truncated) {
-    throw new Error(`Snapshot file is truncated: ${path}`);
+  const raw = await invokeTask<NativeSnapshot>("snapshot_project", {request: {projectDir: input.ecodeDir, snapshotPath: path, workflowId: input.workflowId}}, input.signal);
+  const created = snapshotFromNative(raw, input.workflowId, input.ecodeDir);
+  const persisted = await readSnapshot(path, input.workflowId, input.ecodeDir, input.signal);
+  if (persisted.rootHash !== created.rootHash || persisted.capturedFileCount !== created.capturedFileCount) {
+    throw new Error("snapshot_readback_mismatch");
   }
-  const parsed = JSON.parse(read.content) as ClosedLoopSnapshot;
-  if (!parsed || !Array.isArray(parsed.files) || !parsed.ecodeDir) {
-    throw new Error(`Invalid closed-loop snapshot: ${path}`);
-  }
-  return parsed;
+  return {snapshot: {...persisted, goal: input.goal, sourcePath: input.sourcePath ?? null, createdAt: Date.now()}, snapshotPath: path};
 }
-
-async function writeWorkflowState(state: ClosedLoopWorkflowState): Promise<string> {
-  await writeTextFile(state.statePath, JSON.stringify(state, null, 2), "utf-8");
-  return state.statePath;
+async function readSnapshot(path: string, workflowId: string, ecodeDir: string, signal?: AbortSignal): Promise<ClosedLoopSnapshot> {
+  const raw = await invokeTask<NativeSnapshot>("read_project_snapshot", {request: {projectDir: ecodeDir, snapshotPath: path, workflowId}}, signal);
+  return snapshotFromNative(raw, workflowId, ecodeDir);
 }
-
-async function readWorkflowState(path: string): Promise<ClosedLoopWorkflowState> {
-  const read = await readTextFile(path, SNAPSHOT_READ_MAX_CHARS);
-  if (read.truncated) {
-    throw new Error(`Workflow state file is truncated: ${path}`);
-  }
-  const parsed = JSON.parse(read.content) as ClosedLoopWorkflowState;
-  if (!parsed || !parsed.workflowId || !parsed.ecodeDir) {
-    throw new Error(`Invalid closed-loop workflow state: ${path}`);
-  }
-  return parsed;
+async function writeWorkflowState(state: ClosedLoopWorkflowState, signal?: AbortSignal): Promise<string> {
+  await writeTextFile(state.statePath, JSON.stringify(state, null, 2), "utf-8", signal); return state.statePath;
 }
-
-async function maybeReadWorkflowState(input: {
-  workflowStatePath?: string | null;
-  ecodeDir?: string | null;
-  workflowId?: string | null;
-}): Promise<ClosedLoopWorkflowState | null> {
+async function readWorkflowState(path: string, signal?: AbortSignal): Promise<ClosedLoopWorkflowState> {
+  const read = await readTextFile(path, SNAPSHOT_READ_MAX_CHARS, signal);
+  if (read.truncated) throw new Error(`workflow_state_truncated:${path}`);
+  const state = JSON.parse(read.content) as ClosedLoopWorkflowState;
+  if (!state || typeof state.workflowId !== "string" || typeof state.ecodeDir !== "string" || typeof state.snapshotPath !== "string" || typeof state.statePath !== "string" || !Array.isArray(state.modulePaths)) throw new Error(`workflow_state_invalid:${path}`);
+  checkWorkflowId(state.workflowId);
+  if (!sameIdentityPath(path, state.statePath) || !sameIdentityPath(state.statePath, statePathFor(state.ecodeDir, state.workflowId))
+      || !sameIdentityPath(state.snapshotPath, snapshotPathFor(state.ecodeDir, state.workflowId))) throw new Error("workflow_state_path_mismatch");
+  return state;
+}
+async function maybeReadWorkflowState(input: {workflowStatePath?: string | null; ecodeDir?: string | null; workflowId?: string | null}, signal?: AbortSignal): Promise<ClosedLoopWorkflowState | null> {
   const explicit = input.workflowStatePath?.trim();
-  const inferred = input.ecodeDir && input.workflowId
-    ? statePathFor(input.ecodeDir, input.workflowId)
-    : null;
-  const path = explicit || inferred;
+  if (input.workflowId) checkWorkflowId(input.workflowId);
+  const path = explicit || (input.ecodeDir && input.workflowId ? statePathFor(input.ecodeDir, input.workflowId) : null);
   if (!path) return null;
-  try {
-    return await readWorkflowState(path);
-  } catch {
-    return null;
+  try { return await readWorkflowState(path, signal); } catch (error) {
+    if (!explicit && /not_found:/.test(String(error))) return null;
+    throw error;
   }
+}
+async function resolveWorkflowIdentity(input: ClosedLoopFinishInput | ClosedLoopRestoreInput) {
+  const state = await maybeReadWorkflowState(input, input.signal);
+  if (state && ((input.workflowId && input.workflowId !== state.workflowId) || (input.ecodeDir && !sameIdentityPath(input.ecodeDir, state.ecodeDir))
+      || (input.snapshotPath && !sameIdentityPath(input.snapshotPath, state.snapshotPath)))) throw new Error("workflow_input_state_identity_mismatch");
+  const workflowId = input.workflowId?.trim() || state?.workflowId;
+  const ecodeDir = input.ecodeDir?.trim() || state?.ecodeDir;
+  if (!workflowId || !ecodeDir) throw new Error("workflow_identity_required: provide state or workflowId + ecodeDir");
+  checkWorkflowId(workflowId);
+  const snapshotPath = input.snapshotPath?.trim() || state?.snapshotPath || snapshotPathFor(ecodeDir, workflowId);
+  if (!sameIdentityPath(snapshotPath, snapshotPathFor(ecodeDir, workflowId))) throw new Error("snapshot_path_identity_mismatch");
+  return {state, workflowId, ecodeDir, snapshotPath};
 }
 
 async function buildECodeProjectForWorkflow(input: {
@@ -589,6 +601,7 @@ async function buildECodeProjectForWorkflow(input: {
     return {
       success: false,
       ecode_dir: input.ecodeDir,
+      diagnostics: [],
       stage: "ecode_to_efile",
       source_path: generated.output_path,
       output_path: null,
@@ -614,12 +627,12 @@ async function buildECodeProjectForWorkflow(input: {
     outputPath: exeOutputPath,
     staticLink: input.staticLink,
     modulePaths: input.modulePaths.length > 0 ? input.modulePaths : null,
-    easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
   }, input.signal);
 
   return {
     success: compiled.success,
     ecode_dir: input.ecodeDir,
+    diagnostics: compiled.diagnostics ?? [],
     stage: compiled.success ? "done" : "ecl_compile",
     source_path: generated.output_path,
     output_path: compiled.output_path,
@@ -631,7 +644,11 @@ async function buildECodeProjectForWorkflow(input: {
     },
     compiled: {
       success: compiled.success,
+      source_path: compiled.source_path ?? generated.output_path,
       output_path: compiled.output_path,
+      input_sha256: compiled.input_sha256,
+      output_sha256: compiled.output_sha256,
+      diagnostics: compiled.diagnostics ?? [],
       stdout: trimOutput(compiled.stdout, 2_500),
       stderr: trimOutput(compiled.stderr, 5_000),
     },
@@ -649,6 +666,7 @@ function baselineFromBuild(input: {
 }): ECodeBaselineBuildResult {
   return {
     success: input.build.success,
+    diagnostics: input.build.diagnostics ?? [],
     source_path: input.sourcePath || input.ecodeDir,
     ecode_dir: input.ecodeDir,
     output_path: input.build.output_path,
@@ -684,6 +702,12 @@ function recommendedReadsFrom(
   ]).slice(0, 16);
 }
 
+function formatCompilerDiagnostics(diagnostics: EclDiagnostic[] = []): string {
+  if (!diagnostics.length) return "";
+  const details = diagnostics.slice(0, 12).map(diagnostic => JSON.stringify(diagnostic));
+  return `ecl diagnostics with compiler-reported coordinates\n${trimOutput(details.join("\n"), 4_000)}`;
+}
+
 function makeStartInstruction(result: {
   ready: boolean;
   snapshotComplete: boolean;
@@ -695,6 +719,7 @@ function makeStartInstruction(result: {
       "STOP before editing source.",
       "The original project baseline did not compile/regenerate successfully.",
       "Ask the user to provide missing .ec modules or fix the EasyLanguage/ecl environment, then run start_project_closed_loop again.",
+      formatCompilerDiagnostics(result.baseline?.diagnostics),
       result.baseline?.stderr ? `Key stderr:\n${trimOutput(result.baseline.stderr, 1_200)}` : "",
     ].filter(Boolean).join("\n");
   }
@@ -702,12 +727,16 @@ function makeStartInstruction(result: {
     .slice(0, 8)
     .map((path, index) => `${index + 1}. ${path}`)
     .join("\n");
+  const baselineNote = result.baseline && !result.baseline.success
+    ? "The unmodified project failed its baseline ECL compile. This is pre-existing evidence. Continue only with the requested compile repair, keep the original diagnostics separate from new failures, and do not report the project as building until a later finish_project_closed_loop succeeds."
+    : "";
   return [
     "Closed-loop project workspace is ready.",
+    baselineNote,
     result.snapshotComplete
       ? "A complete rollback snapshot has been captured."
       : "Snapshot is partial because the project has more files than the current map returned; only edit files included in recommended reads/snapshot.",
-    "Next: read the relevant .e.txt files, edit with apply_search_replace/save_text_file, then call finish_project_closed_loop.",
+    "Next: read the relevant src/*.txt source and src/*.xml windows, edit with apply_search_replace/save_text_file, then call finish_project_closed_loop. Preserve project/_meta.json and all hidden native files; IDs and bindings are maintained by the backend.",
     reads ? `Recommended reads:\n${reads}` : "",
   ].filter(Boolean).join("\n");
 }
@@ -722,21 +751,22 @@ function makeRepairInstruction(build: ECodeProjectBuildResult, changedFiles: Clo
   }
   if (build.stage === "ecode_to_efile") {
     return [
-      "Regenerating .e from ecode failed. Read stderr and fix the modified .e.txt source.",
+      "Regenerating .e with e-packager failed. Read stderr and fix the relevant src/*.txt source or src/*.xml window. Legacy e2txt projects must be re-exported from the original .e before building.",
       "Priority checks: variable declaration lines must not contain default values; EasyLanguage control blocks must use real paired syntax; do not rewrite GUI structure into a single file.",
       changed ? `Changed files:\n${changed}` : "No changed file was detected against the snapshot.",
       build.stderr ? `stderr:\n${trimOutput(build.stderr, 1_800)}` : "",
     ].filter(Boolean).join("\n");
   }
   return [
-    "ecl compile failed. Use stderr to locate missing modules/support libraries or syntax errors, then read and patch the corresponding .e.txt file and call finish_project_closed_loop again.",
+    "ecl compile failed. Use diagnostics and the original compiler output to locate missing modules/support libraries or syntax errors, then read and patch the corresponding src/*.txt source or src/*.xml window and call finish_project_closed_loop again. Confirm the exported source location by its assembly/subprogram before applying a compiler line number.",
+    formatCompilerDiagnostics(build.diagnostics),
     changed ? `Changed files:\n${changed}` : "No changed file was detected against the snapshot.",
     build.stderr ? `stderr:\n${trimOutput(build.stderr, 2_200)}` : "",
   ].filter(Boolean).join("\n");
 }
 
 // ---------------------------------------------------------------------------
-// EL pre-flight: cheap control-structure pairing check on edited .e.txt files,
+// EL pre-flight: cheap control-structure pairing check on edited src/*.txt (or legacy .e.txt) files,
 // run before the expensive regenerate + ecl compile. ecl would reject these
 // too, but at the cost of a binary round-trip; catching them here is instant
 // and gives line-precise Chinese-keyword diagnostics instead of raw stderr.
@@ -748,6 +778,7 @@ function preflightChangedFiles(
 ): ClosedLoopPreflightFinding[] {
   const findings: ClosedLoopPreflightFinding[] = [];
   for (const file of changedFiles) {
+    if (!isECodeTextSourcePath(file.relativePath || file.path)) continue;
     const content = currentContentByPath.get(file.path);
     if (content === undefined) continue;
     for (const diag of findEplSourceDiagnostics(content)) {
@@ -772,51 +803,27 @@ function makePreflightRepairInstruction(findings: ClosedLoopPreflightFinding[]):
     .map((f) => `- ${f.relativePath || f.path} 第 ${f.line} 行：${f.message}${f.source ? `\n  源码：${f.source}` : ""}`)
     .join("\n");
   return [
-    "跳过回编/编译：修改后的 .e.txt 存在易语言控制结构配对错误，ecl 必然会拒绝。",
+    "跳过回编/编译：修改后的易语言文本源码存在控制结构配对错误，ecl 必然会拒绝。",
     "请先修复下列配对问题（如果/如果结束、计次循环首/计次循环尾 等必须成对且类型匹配），再调用 finish_project_closed_loop。",
     lines,
     "提醒：不要把控制结构开始语句拼成结束语句；结束语句必须来自真实配对表。",
   ].filter(Boolean).join("\n");
 }
 
-async function computeChangedFiles(snapshotPath: string): Promise<{
-  snapshot: ClosedLoopSnapshot;
-  changedFiles: ClosedLoopChangedFile[];
-  /** Current on-disk content of each changed file, keyed by absolute path.
-   *  Captured here (the diff already read it) so pre-flight validation does
-   *  not need a second read. */
-  currentContentByPath: Map<string, string>;
-}> {
-  const snapshot = await readSnapshot(snapshotPath);
-  const changedFiles: ClosedLoopChangedFile[] = [];
+async function computeChangedFiles(snapshotPath: string, workflowId: string, ecodeDir: string, signal?: AbortSignal): Promise<{snapshot: ClosedLoopSnapshot; changedFiles: ClosedLoopChangedFile[]; currentContentByPath: Map<string, string>}> {
+  const raw = await invokeTask<{snapshot: NativeSnapshot; changes: NativeSnapshotChange[]}>("diff_project_snapshot", {request: {projectDir: ecodeDir, snapshotPath, workflowId}}, signal);
+  const snapshot = snapshotFromNative(raw.snapshot, workflowId, ecodeDir);
   const currentContentByPath = new Map<string, string>();
-  const currentReads = await Promise.all(
-    snapshot.files.map(async (original) => {
-      const current = await readTextFile(original.path, DIFF_READ_MAX_CHARS);
-      if (current.truncated) {
-        throw new Error(`Diff aborted: source file is too large/truncated: ${original.path}`);
-      }
-      return { original, current };
-    }),
-  );
-  for (const { original, current } of currentReads) {
-    const currentHash = hashText(current.content);
-    if (currentHash === original.hash) continue;
-    const diff = makeDiffPreview(original.content, current.content);
-    changedFiles.push({
-      path: original.path,
-      relativePath: original.relativePath,
-      beforeHash: original.hash,
-      afterHash: currentHash,
-      beforeBytes: original.bytes,
-      afterBytes: current.bytes,
-      addedLines: diff.addedLines,
-      removedLines: diff.removedLines,
-      preview: diff.preview,
-    });
-    currentContentByPath.set(original.path, current.content);
-  }
-  return { snapshot, changedFiles, currentContentByPath };
+  const changedFiles = raw.changes.map(file => {
+    const backendOnly = isECodeBackendPath(file.relative_path);
+    if (!backendOnly && file.after_text !== null) currentContentByPath.set(file.path, file.after_text);
+    const diff = !backendOnly && (file.before_text !== null || file.after_text !== null)
+      ? makeDiffPreview(file.before_text ?? "", file.after_text ?? "")
+      : {addedLines: 0, removedLines: 0, preview: `${file.change_kind}: byte-level change (${file.before_bytes} -> ${file.after_bytes})`};
+    return {path: file.path, relativePath: file.relative_path, beforeHash: file.before_hash ?? "missing", afterHash: file.after_hash ?? "missing",
+      beforeBytes: file.before_bytes, afterBytes: file.after_bytes, ...diff};
+  });
+  return {snapshot, changedFiles, currentContentByPath};
 }
 
 export async function startProjectClosedLoopWorkflow(
@@ -840,6 +847,8 @@ export async function startProjectClosedLoopWorkflow(
 
   if (!goal) throw new Error("Missing closed-loop goal.");
   if (!sourcePath && !ecodeDir) throw new Error("Provide targetPath (.e) or ecodeDir.");
+  if (sourcePath && ecodeDir) throw new Error("ambiguous_project_identity: provide targetPath or ecodeDir, not both");
+  if (sourcePath && !looksLikeEFile(sourcePath)) throw new Error("target_path_must_be_efile");
 
   try {
     if (sourcePath && looksLikeEFile(sourcePath)) {
@@ -865,7 +874,7 @@ export async function startProjectClosedLoopWorkflow(
           parse,
           baseline: null,
           recommended_reads: [],
-          next_instruction: `Export failed. Fix e2txt/toolchain first.\n${trimOutput(exported.stderr || exported.stdout, 1_800)}`,
+          next_instruction: `Export failed. Fix e-packager/toolchain first.\n${trimOutput(exported.stderr || exported.stdout, 1_800)}`,
         };
       }
       ecodeDir = exported.ecode_dir;
@@ -920,14 +929,14 @@ export async function startProjectClosedLoopWorkflow(
         "analyze_ecode_project",
         "Running static project analysis",
         input.onStatus,
-        () => deps.analyzeProject(ecodeDir!, includeModules, maxFiles),
+        () => deps.analyzeProject(ecodeDir!, includeModules, maxFiles, input.signal),
       ),
       stage(
         logs,
         "inspect_ecode_context",
         "Building focused context package",
         input.onStatus,
-        () => deps.buildContextPack(ecodeDir!, goal, includeModules, maxFiles, 16),
+        () => deps.buildContextPack(ecodeDir!, goal, includeModules, maxFiles, 16, input.signal, maxFiles),
       ),
     ]);
 
@@ -937,6 +946,7 @@ export async function startProjectClosedLoopWorkflow(
       "Capturing rollback snapshot",
       input.onStatus,
       () => createSnapshot({
+        signal: input.signal,
         workflowId,
         goal,
         ecodeDir: ecodeDir!,
@@ -965,9 +975,12 @@ export async function startProjectClosedLoopWorkflow(
       baseline,
     };
     await stage(logs, "write_workflow_state", "Writing closed-loop workflow state", input.onStatus, () =>
-      writeWorkflowState(state));
+      writeWorkflowState(state, input.signal));
 
-    const readyForEdit = baseline ? baseline.success : true;
+    const canRepairCompileFailure = input.continueOnBaselineFailure === true
+      && baseline?.success === false
+      && baseline.stage === "ecl_compile";
+    const readyForEdit = baseline ? baseline.success || canRepairCompileFailure : true;
     const recommendedReads = recommendedReadsFrom(projectMap, analysis, contextPack);
 
     return {
@@ -1013,15 +1026,7 @@ export async function finishProjectClosedLoopWorkflow(
 ): Promise<ClosedLoopFinishResult> {
   const stage = workflowStages(input.signal);
   const logs: ClosedLoopStageLog[] = [];
-  const state = await maybeReadWorkflowState(input);
-  const workflowId = input.workflowId?.trim() || state?.workflowId || makeWorkflowId();
-  const ecodeDir = input.ecodeDir?.trim() || state?.ecodeDir;
-  if (!ecodeDir) throw new Error("Provide ecodeDir or workflowStatePath.");
-  const snapshotPath =
-    input.snapshotPath?.trim()
-    || state?.snapshotPath
-    || (input.workflowId ? snapshotPathFor(ecodeDir, workflowId) : null);
-  if (!snapshotPath) throw new Error("Provide snapshotPath or workflowId + ecodeDir.");
+  const {state, workflowId, ecodeDir, snapshotPath} = await resolveWorkflowIdentity(input);
   const modulePaths = uniqueStrings([...(state?.modulePaths ?? []), ...(input.modulePaths ?? [])]);
   const staticLink = input.staticLink ?? state?.staticLink ?? true;
 
@@ -1030,7 +1035,7 @@ export async function finishProjectClosedLoopWorkflow(
     "diff_from_snapshot",
     "Computing source diff against snapshot",
     input.onStatus,
-    () => computeChangedFiles(snapshotPath),
+    () => computeChangedFiles(snapshotPath, workflowId, ecodeDir, input.signal),
   );
 
   // EL pre-flight: reject obvious control-structure pairing errors before the
@@ -1047,6 +1052,7 @@ export async function finishProjectClosedLoopWorkflow(
       reportPath,
       JSON.stringify({ workflowId, ecodeDir, snapshotPath, changedFiles, preflightFindings, repairInstruction }, null, 2),
       "utf-8",
+      input.signal,
     ).catch(() => {});
     return {
       success: false,
@@ -1064,10 +1070,12 @@ export async function finishProjectClosedLoopWorkflow(
       preflight_findings: preflightFindings,
       repair_instruction: repairInstruction,
       next_instruction:
-        "EL 预检发现控制结构配对错误，已跳过回编/编译。请按 repair_instruction 修复对应 .e.txt 的配对问题后再次调用 finish_project_closed_loop。",
+        "EL 预检发现控制结构配对错误，已跳过回编/编译。请按 repair_instruction 修复对应 src/*.txt 源码的配对问题后再次调用 finish_project_closed_loop。",
     };
   }
 
+  const proposed = input.sourceOutputPath?.trim() || generatedSourcePathFor(ecodeDir, workflowId, state?.sourcePath || ecodeDir);
+  const sourceOutputPath = input.chooseOutput ? await input.chooseOutput(ecodeDir, proposed) : proposed;
   const build = await stage(
     logs,
     "build_ecode_project",
@@ -1078,7 +1086,7 @@ export async function finishProjectClosedLoopWorkflow(
       ecodeDir,
       modulePaths,
       staticLink,
-      sourceOutputPath: input.sourceOutputPath ?? null,
+      sourceOutputPath,
       exeOutputPath: input.exeOutputPath ?? null,
       sourceHint: state?.sourcePath || ecodeDir,
       signal: input.signal,
@@ -1096,14 +1104,14 @@ export async function finishProjectClosedLoopWorkflow(
     repairInstruction,
   };
   await stage(logs, "write_build_report", "Writing build report", input.onStatus, () =>
-    writeTextFile(reportPath, JSON.stringify(resultWithoutLogs, null, 2), "utf-8"));
+    writeTextFile(reportPath, JSON.stringify(resultWithoutLogs, null, 2), "utf-8", input.signal));
 
   if (state) {
     await writeWorkflowState({
       ...state,
       updatedAt: Date.now(),
       buildReportPath: reportPath,
-    });
+    }, input.signal);
   }
 
   return {
@@ -1126,47 +1134,15 @@ export async function finishProjectClosedLoopWorkflow(
   };
 }
 
-export async function restoreClosedLoopSnapshot(
-  input: ClosedLoopRestoreInput,
-): Promise<ClosedLoopRestoreResult> {
-  const stage = workflowStages(input.signal);
-  const logs: ClosedLoopStageLog[] = [];
-  const state = await maybeReadWorkflowState(input);
-  const workflowId = input.workflowId?.trim() || state?.workflowId || null;
-  const ecodeDirFromInput = input.ecodeDir?.trim() || state?.ecodeDir || null;
-  const snapshotPath =
-    input.snapshotPath?.trim()
-    || state?.snapshotPath
-    || (ecodeDirFromInput && workflowId ? snapshotPathFor(ecodeDirFromInput, workflowId) : null);
-  if (!snapshotPath) throw new Error("Provide snapshotPath or workflowId + ecodeDir.");
-
-  const snapshot = await stage(
-    logs,
-    "read_snapshot",
-    "Reading rollback snapshot",
-    input.onStatus,
-    () => readSnapshot(snapshotPath),
-  );
-
-  const restoredFiles: string[] = [];
-  await stage(logs, "restore_files", "Restoring source files from snapshot", input.onStatus, async () => {
-    for (const file of snapshot.files) {
-      throwIfAborted(input.signal);
-      await writeTextFile(file.path, file.content, encodingForWrite(file.encoding));
-      restoredFiles.push(file.path);
-    }
-    return { restored: restoredFiles.length };
-  });
-
-  return {
-    success: true,
-    workflow_id: workflowId || snapshot.workflowId,
-    snapshot_path: snapshotPath,
-    ecode_dir: snapshot.ecodeDir,
-    restored_count: restoredFiles.length,
-    restored_files: restoredFiles,
-    logs,
-  };
+export async function restoreClosedLoopSnapshot(input: ClosedLoopRestoreInput): Promise<ClosedLoopRestoreResult> {
+  const stage = workflowStages(input.signal); const logs: ClosedLoopStageLog[] = [];
+  const {workflowId, ecodeDir, snapshotPath} = await resolveWorkflowIdentity(input);
+  if (!Array.isArray(input.expectedCurrentHashes)) throw new Error("expected_current_hashes_required");
+  const snapshot = await stage(logs, "read_snapshot", "Validating rollback snapshot identity", input.onStatus, () => readSnapshot(snapshotPath, workflowId, ecodeDir, input.signal));
+  const restored = await stage(logs, "restore_files", "Restoring original bytes with explicit batch CAS", input.onStatus, () =>
+    invokeTask<{restored_files: string[]; deleted_files: string[]; restored_count: number; deleted_count: number}>("restore_project_snapshot",
+      {request: {projectDir: ecodeDir, snapshotPath, workflowId, expectedCurrentHashes: input.expectedCurrentHashes, allowCreateDeleted: input.allowCreateDeleted ?? false}}, input.signal));
+  return {success: true, workflow_id: workflowId, snapshot_path: snapshotPath, ecode_dir: snapshot.ecodeDir, ...restored, logs};
 }
 
 function workflowStages(signal?: AbortSignal) {

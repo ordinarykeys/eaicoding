@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectBuildInfo } from "./create-build-info.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
@@ -28,15 +29,22 @@ if (!args.includes("--skip-build")) await npmRun("tauri", "build", "--bundles", 
 const installerName = `${config.productName}_${version}_x64-setup.exe`;
 const installerPath = join(root, "src-tauri", "target", "release", "bundle", "nsis", installerName);
 await stat(installerPath); // Fail before building an archive if the installer is absent.
+const buildInfoPath = join(root, "src-tauri", "target", "build-info.json");
+const buildInfo = JSON.parse(await readFile(buildInfoPath, "utf8"));
+const currentSource = await collectBuildInfo(root);
+if (buildInfo.applicationVersion !== version || buildInfo.sourceRevision !== currentSource.sourceRevision || buildInfo.sourceChangesSha256 !== currentSource.sourceChangesSha256) {
+  throw new Error("安装包缺少与当前版本匹配的源码身份清单，请重新构建");
+}
 await npmRun("package:portable", "--skip-build");
 
 const output = join(root, "release", `v${version}`);
 await mkdir(output, { recursive: true });
 await copyFile(installerPath, join(output, installerName));
+await copyFile(buildInfoPath, join(output, "BUILD-INFO.json"));
 await copyFile(join(root, "src-tauri", "resources", "eagent-tools", "eroot", "e.zip"), join(output, "e.zip"));
 await copyFile(join(root, "docs", "releases", `v${version}.md`), join(output, "RELEASE_NOTES.md"));
 
-const files = [installerName, `EAiCoding_${version}_x64-portable.zip`, "e.zip", "RELEASE_NOTES.md"];
+const files = [installerName, `EAiCoding_${version}_x64-portable.zip`, "e.zip", "RELEASE_NOTES.md", "BUILD-INFO.json"];
 const checksums = [];
 for (const name of files) {
   const digest = createHash("sha256");

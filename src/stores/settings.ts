@@ -5,6 +5,12 @@ import type { LLMProvider, LLMProtocol, LLMConfig } from "@/types/llm";
 import { idbStorage } from "@/lib/idb-storage";
 import { DEEPSEEK_DEFAULT_MAX_TOKENS, deepSeekModelCatalog, normalizeDeepSeekModel } from "@/lib/deepseek-models";
 import type { UserModuleEntry } from "@/services/knowledge/module-library";
+import { parseRequestHeaders } from '@/lib/model-headers';
+import { resolveReasoningEffort, supportedReasoningLevels, type ReasoningLevel } from '@/lib/model-reasoning';
+import { migrateCustomModelLimits, resolveModelLimits, validateModelLimits } from '@/lib/model-limits';
+import { resolveRetryPolicy, type RetryPolicyConfig } from '../../runtime/llm-errors.mjs';
+
+let environmentSyncTimer: ReturnType<typeof setTimeout> | undefined;
 
 export interface ProviderProfile {
   id: string;
@@ -13,6 +19,7 @@ export interface ProviderProfile {
   envKey?: string;
   credentialConfigured?: boolean;
   reasoningEffort?: string;
+  retryPolicy?: RetryPolicyConfig;
   name: string;
   provider: LLMProvider;
   protocol: LLMProtocol;
@@ -26,6 +33,10 @@ export interface ProviderProfile {
 }
 
 export interface ProviderModel {
+  /** Plaintext exists only in an unsaved editor draft; protect before persistence. */
+  headers?: Record<string, string>;
+  headersEncrypted?: string;
+  headerNames?: string[];
   api?: string;
   baseUrl?: string;
   id: string;
@@ -38,6 +49,11 @@ export interface ProviderModel {
   thinkingLevelMap?: Record<string, string | null>;
   compat?: Record<string, unknown>;
   contextWindow?: number;
+  /** Opt in to request-only history folding for gateways with assistant-turn limits. */
+  foldHistoryForTurnLimit?: boolean;
+  inputModalities?: string[];
+  /** pi-ai catalog spelling, preserved during model discovery. */
+  input?: string[];
 }
 
 export const DEFAULT_PROVIDER_PROFILE = {
@@ -64,6 +80,7 @@ interface SettingsState {
   /** UI theme. */
   theme: "dark" | "light";
   busyEnterBehavior: "queue" | "steer";
+  defaultPermissionMode: "read-only" | "workspace-write" | "danger-full-access";
   codeWorkView: boolean;
   deepseekWebEnabled: boolean;
   deepseekWebCount: number;
@@ -100,6 +117,7 @@ interface SettingsState {
   setSystemPrompt: (prompt: string) => void;
   setTheme: (theme: "dark" | "light") => void;
   setBusyEnterBehavior: (behavior: "queue" | "steer") => void;
+  setDefaultPermissionMode: (value: "read-only" | "workspace-write" | "danger-full-access") => void;
   setCodeWorkView: (enabled: boolean) => void;
   setDeepseekWebEnabled: (enabled: boolean) => void;
   setDeepseekWebCount: (count: number) => void;
@@ -144,6 +162,23 @@ const shouldReplaceSystemPrompt = (prompt: unknown) =>
   prompt.includes("解析器") ||
   prompt.includes("编译链");
 
+async function protectModelHeaders(models?: ProviderModel[]): Promise<ProviderModel[] | undefined> {
+  if (!models) return models;
+  return Promise.all(models.map(async ({ headers, ...model }) => {
+    validateModelLimits(model);
+    if (headers === undefined) return model;
+    const normalized = parseRequestHeaders(Object.entries(headers).map(([name, value]) => ({ name, value })));
+    const headerNames = Object.keys(normalized);
+    return { ...model, headerNames, headersEncrypted: headerNames.length
+      ? await invoke<string>('encrypt_secret', { plaintext: JSON.stringify(normalized) }) : undefined };
+  }));
+}
+
+function copyRetryPolicy(config?: RetryPolicyConfig): RetryPolicyConfig | undefined {
+  resolveRetryPolicy(config);
+  return config === undefined ? undefined : structuredClone(config);
+}
+
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
@@ -159,6 +194,8 @@ export const useSettingsStore = create<SettingsState>()(
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
       theme: "light",
       busyEnterBehavior: "queue",
+      defaultPermissionMode: "danger-full-access",
+      setDefaultPermissionMode: (value) => { if (["read-only", "workspace-write", "danger-full-access"].includes(value)) set({ defaultPermissionMode: value }); },
       codeWorkView: true,
       deepseekWebEnabled: false,
       deepseekWebCount: 10,
@@ -169,7 +206,7 @@ export const useSettingsStore = create<SettingsState>()(
       petEnabled: true,
       petSoundEnabled: false,
       petPosition: null,
-      easyLanguageRoot: "D:\\e",
+      easyLanguageRoot: "",
       easyLanguageGenerateDir: "",
       easyLanguageCompileDir: "",
       approveSourceEdits: false,
@@ -178,10 +215,12 @@ export const useSettingsStore = create<SettingsState>()(
       addProfile: async (input) => {
         const previous = get();
         const { apiKey, ...metadata } = input;
+        metadata.retryPolicy = copyRetryPolicy(metadata.retryPolicy);
+        metadata.models = await protectModelHeaders(metadata.models);
         const id = `p_${crypto.randomUUID()}`;
-        await invoke("model_provider_save", { input: { id, provider: input.provider, runtime: input.protocol === "pi-ai", models: input.models, baseUrl: input.baseUrl, protocol: input.protocol, apiKey, envKey: input.envKey, routes: (input.models??[]).filter(m=>m.baseUrl).map(m=>({baseUrl:m.baseUrl,protocol:m.protocol??input.protocol})) } });
+        await invoke("model_provider_save", { input: { id, provider: input.provider, runtime: input.protocol === "pi-ai", models: metadata.models, baseUrl: input.baseUrl, protocol: input.protocol, apiKey, envKey: input.envKey, routes: (metadata.models??[]).filter(m=>m.baseUrl).map(m=>({baseUrl:m.baseUrl,protocol:m.protocol??input.protocol})) } });
         const profile: ProviderProfile = { ...metadata, id, authMode: "api-key", apiKeyEncrypted: "", credentialConfigured: !!apiKey.trim() };
-        try { await set(s => ({ profiles: [...s.profiles, profile], modelCatalogs: { ...s.modelCatalogs, [id]: input.models ?? [] } })); }
+        try { await set(s => ({ profiles: [...s.profiles, profile], modelCatalogs: { ...s.modelCatalogs, [id]: metadata.models ?? [] } })); }
         catch (error) {
           try { await set({ profiles: previous.profiles, modelCatalogs: previous.modelCatalogs }); } catch {}
           await invoke("model_provider_remove", { id }).catch(() => {}); throw error;
@@ -193,7 +232,10 @@ export const useSettingsStore = create<SettingsState>()(
         const profile = previous.profiles.find(p => p.id === id);
         if (!profile) throw new Error("模型提供商已删除");
         const { apiKey, ...rest } = patch;
+        rest.retryPolicy = copyRetryPolicy("retryPolicy" in rest ? rest.retryPolicy : profile.retryPolicy);
+        if (rest.models) rest.models = await protectModelHeaders(rest.models);
         const next = { ...profile, ...rest, apiKeyEncrypted: "" };
+        if (next.reasoningEffort && !supportedReasoningLevels(next.models?.find(m => m.id === next.model)).includes(next.reasoningEffort as ReasoningLevel)) next.reasoningEffort = undefined;
         if (profile.authMode !== "api-key") {
           next.model = normalizeDeepSeekModel(next.model);
           next.baseUrl = DEFAULT_PROVIDER_PROFILE.baseUrl;
@@ -234,7 +276,14 @@ export const useSettingsStore = create<SettingsState>()(
       setPetEnabled: (petEnabled) => set({ petEnabled }),
       setPetSoundEnabled: (petSoundEnabled) => set({ petSoundEnabled }),
       setPetPosition: (petPosition) => set({ petPosition }),
-      setEasyLanguageRoot: (easyLanguageRoot) => set({ easyLanguageRoot }),
+      setEasyLanguageRoot: (easyLanguageRoot) => {
+        set({ easyLanguageRoot });
+        clearTimeout(environmentSyncTimer);
+        environmentSyncTimer = setTimeout(() => {
+          void invoke("sync_easy_language_env", { sourcePath: easyLanguageRoot.trim() })
+            .catch(error => console.warn("易语言环境同步失败", error));
+        }, 1200);
+      },
       setEasyLanguageGenerateDir: (easyLanguageGenerateDir) =>
         set({ easyLanguageGenerateDir }),
       setEasyLanguageCompileDir: (easyLanguageCompileDir) =>
@@ -261,11 +310,13 @@ export const useSettingsStore = create<SettingsState>()(
         const { profiles, activeProfileId, systemPrompt } = get();
         const profile = profiles.find((item) => item.id === activeProfileId) ?? profiles[0];
         if (!profile) return null;
+        const retryPolicy = copyRetryPolicy(profile.retryPolicy);
         if (profile.authMode !== "api-key") {
           const account = await invoke<{ signedIn: boolean }>("deepseek_account_status");
           if (!account.signedIn) throw new Error("请先登录 DeepSeek 或在模型设置中添加其他提供商。");
         }
         const model = profile.models?.find(m => m.id === profile.model);
+        const limits = resolveModelLimits(model, profile.maxTokens);
         return {
           profileId: profile.authMode === "api-key" ? profile.id : undefined,
           provider: profile.provider,
@@ -273,9 +324,13 @@ export const useSettingsStore = create<SettingsState>()(
           apiKey: "",
           baseUrl: profile.authMode !== "api-key" ? "https://api.deepseek.com/anthropic" : model?.baseUrl ?? profile.baseUrl,
           model: profile.authMode === "api-key" ? profile.model : normalizeDeepSeekModel(profile.model),
-          reasoningEffort: model?.reasoning ? profile.reasoningEffort ?? model.defaultEffort : undefined,
+          reasoningEffort: resolveReasoningEffort(model, profile.reasoningEffort),
+          retryPolicy,
           modelMetadata: model as unknown as Record<string, unknown>,
-          maxTokens: profile.authMode === "api-key" ? model?.maxTokens ?? profile.maxTokens : profile.maxTokens,
+          inputModalities: model?.inputModalities ?? model?.input,
+          foldHistoryForTurnLimit: model?.foldHistoryForTurnLimit === true,
+          maxTokens: profile.authMode === 'api-key' ? limits.maxTokens : profile.maxTokens,
+          contextWindow: profile.authMode === 'api-key' ? limits.contextWindow : undefined,
           temperature: profile.temperature,
           systemPrompt,
         };
@@ -284,7 +339,13 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: "eaicoding-settings",
       storage: createJSONStorage(() => idbStorage),
-      version: 9,
+      onRehydrateStorage: () => (state, error) => {
+        if (error || !state) return;
+        // Existing settings also become the sync source on the first upgraded launch.
+        void invoke("sync_easy_language_env", { sourcePath: state.easyLanguageRoot.trim() })
+          .catch(error => console.warn("易语言环境启动同步失败", error));
+      },
+      version: 11,
       migrate: (persistedState, fromVersion) => {
         if (!persistedState || typeof persistedState !== "object") {
           return persistedState;
@@ -302,7 +363,7 @@ export const useSettingsStore = create<SettingsState>()(
               },
             ];
         const normalizedProfiles: ProviderProfile[] = profiles.map(profile => {
-          if (profile.authMode === "api-key") return { ...profile, apiKeyEncrypted: "" };
+          if (profile.authMode === 'api-key') return { ...(fromVersion < 10 ? migrateCustomModelLimits(profile) : profile), apiKeyEncrypted: '' };
           const maxTokens = fromVersion < 7 && profile.maxTokens === 8192 && /^https:\/\/api\.deepseek\.com\/?$/.test(profile.baseUrl) ? DEEPSEEK_DEFAULT_MAX_TOKENS : profile.maxTokens || DEEPSEEK_DEFAULT_MAX_TOKENS;
           return { ...profile, ...DEFAULT_PROVIDER_PROFILE, authMode: "account", apiKeyEncrypted: "", maxTokens, temperature: profile.temperature ?? 0.2,
             model: normalizeDeepSeekModel(profile.model), models: deepSeekModelCatalog() };
@@ -325,6 +386,7 @@ export const useSettingsStore = create<SettingsState>()(
           profiles: normalizedProfiles,
           modelCatalogs: Object.fromEntries(normalizedProfiles.map(p => [p.id, p.models ?? DEFAULT_PROVIDER_PROFILE.models])),
           activeProfileId,
+          defaultPermissionMode: state.defaultPermissionMode === "read-only" || state.defaultPermissionMode === "workspace-write" ? state.defaultPermissionMode : "danger-full-access",
           systemPrompt: shouldReplaceSystemPrompt(state.systemPrompt)
             ? DEFAULT_SYSTEM_PROMPT
             : state.systemPrompt,
@@ -338,6 +400,7 @@ export const useSettingsStore = create<SettingsState>()(
         systemPrompt: s.systemPrompt,
         theme: s.theme,
         busyEnterBehavior: s.busyEnterBehavior,
+        defaultPermissionMode: s.defaultPermissionMode,
         codeWorkView: s.codeWorkView,
         deepseekWebEnabled: s.deepseekWebEnabled,
         deepseekWebCount: s.deepseekWebCount,

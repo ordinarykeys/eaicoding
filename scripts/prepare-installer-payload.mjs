@@ -20,7 +20,10 @@ if (dirname(staging) !== output) throw new Error('Invalid payload staging direct
 await rm(staging, { recursive: true, force: true });
 await mkdir(staging, { recursive: true });
 await copyFile(executable, join(staging, basename(executable)));
+await copyFile(join(root, 'src-tauri/target/build-info.json'), join(staging, 'build-info.json'));
 await cp(join(root, 'src-tauri/resources/eagent-tools'), join(staging, 'eagent-tools'), { recursive: true });
+await mkdir(join(staging, 'bin'), { recursive: true });
+await copyFile(join(root, 'src-tauri/target/bin/eaicoding.exe'), join(staging, 'bin/eaicoding.exe'));
 await cp(join(root, 'src-tauri/target/model-runtime'), join(staging, 'model-runtime'), { recursive: true });
 await copyFile(join(root, 'THIRD_PARTY_NOTICES.md'), join(staging, 'THIRD_PARTY_NOTICES.md'));
 await cp(join(root, 'third_party/7zip'), join(staging, 'licenses/7zip'), { recursive: true });

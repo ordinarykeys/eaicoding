@@ -1,7 +1,4 @@
-import {
-  JINGYI_ITEMS,
-  type JingyiSearchItem,
-} from "@/services/agent/knowledge/jingyi-data";
+import type { JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
 
 type FeatureExtractionPipeline = (
   input: string,
@@ -26,9 +23,16 @@ interface PrebuiltVectorIndex {
 const PUBLIC_MODEL_PATH = "/models/Xenova/bge-small-zh-v1.5";
 const PREBUILT_INDEX_PATH = "/models/jingyi-vector-index.json";
 const BATCH_SIZE = 32;
+export const MODEL_RETRY_COOLDOWN_MS = 1000;
+/** Bump when the bundled weights, embedding text or pooling format changes. */
+export const JINGYI_MODEL_SIGNATURE = "Xenova/bge-small-zh-v1.5:q8:mean:normalized:v1";
 
 let extractorPromise: Promise<FeatureExtractionPipeline> | null = null;
 let indexPromise: Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }>> | null = null;
+let extractorRetryAt = 0;
+let extractorError: unknown;
+let indexRetryAt = 0;
+let indexError: unknown;
 
 function getModelPath(): string {
   const runtime = globalThis as typeof globalThis & {
@@ -51,25 +55,22 @@ function vectorText(item: JingyiSearchItem): string {
     .join(" ");
 }
 
-function indexableItems(): JingyiSearchItem[] {
-  return JINGYI_ITEMS;
-}
-
 function currentItemKey(item: JingyiSearchItem): string {
   return `${item.category}:${item.name}:${item.return_type}:${item.signature}`;
 }
 
-function hydratePrebuiltItem(item: JingyiSearchItem): JingyiSearchItem {
-  const current = JINGYI_ITEMS.find((entry) => currentItemKey(entry) === currentItemKey(item));
-  return current ? { ...item, ...current } : { ...item, class_name: item.class_name ?? "" };
-}
 
 async function getExtractor(): Promise<FeatureExtractionPipeline> {
+  if (!extractorPromise && Date.now() < extractorRetryAt) throw extractorError;
   if (!extractorPromise) {
-    extractorPromise = (async () => {
+    const attempt = (async () => {
       const { env, pipeline } = await import("@huggingface/transformers");
       env.allowLocalModels = true;
       env.allowRemoteModels = false;
+      // These assets already ship with the app. Transformers 4.x exposes both
+      // switches; avoid an additional persistent copy in the browser Cache API.
+      env.useBrowserCache = false;
+      env.useWasmCache = false;
       // Pin onnxruntime-web wasm assets to our own /ort/ folder so the runtime
       // never falls back to the jsdelivr CDN (slow / unreachable in CN). The
       // wasm + mjs pairs are copied from node_modules/onnxruntime-web/dist into
@@ -80,6 +81,17 @@ async function getExtractor(): Promise<FeatureExtractionPipeline> {
       }
       return pipeline("feature-extraction", getModelPath(), { dtype: "q8" }) as Promise<FeatureExtractionPipeline>;
     })();
+    extractorPromise = attempt;
+    try {
+      return await attempt;
+    } catch (error) {
+      if (extractorPromise === attempt) {
+        extractorPromise = null;
+        extractorError = error;
+        extractorRetryAt = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+      }
+      throw error;
+    }
   }
   return extractorPromise;
 }
@@ -105,10 +117,10 @@ function cosineNormalized(left: Float32Array, right: Float32Array): number {
 }
 
 async function buildIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }>> {
-  const prebuilt = await loadPrebuiltIndex();
+  const { JINGYI_ITEMS: items } = await import("@/services/agent/knowledge/jingyi-data");
+  const prebuilt = await loadPrebuiltIndex(items);
   if (prebuilt) return prebuilt;
 
-  const items = indexableItems();
   const entries: Array<{ item: JingyiSearchItem; vector: Float32Array }> = [];
 
   for (let start = 0; start < items.length; start += BATCH_SIZE) {
@@ -122,12 +134,22 @@ async function buildIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Flo
   return entries;
 }
 
-async function loadPrebuiltIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }> | null> {
+async function loadPrebuiltIndex(items: JingyiSearchItem[]): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }> | null> {
   try {
     const response = await fetch(PREBUILT_INDEX_PATH, { cache: "force-cache" });
     if (!response.ok) return null;
     const index = (await response.json()) as PrebuiltVectorIndex;
     if (!Array.isArray(index.items)) return null;
+
+    const byKey = new Map<string, JingyiSearchItem>();
+    for (const entry of items) {
+      const key = currentItemKey(entry);
+      if (!byKey.has(key)) byKey.set(key, entry);
+    }
+    const hydratePrebuiltItem = (item: JingyiSearchItem): JingyiSearchItem => {
+      const current = byKey.get(currentItemKey(item));
+      return current ? { ...item, ...current } : { ...item, class_name: item.class_name ?? "" };
+    };
 
     if (index.vector_file && index.vector_encoding === "int8_symmetric") {
       const vectorResponse = await fetch(`/models/${index.vector_file}`, { cache: "force-cache" });
@@ -159,8 +181,20 @@ async function loadPrebuiltIndex(): Promise<Array<{ item: JingyiSearchItem; vect
 }
 
 async function getIndex(): Promise<Array<{ item: JingyiSearchItem; vector: Float32Array }>> {
+  if (!indexPromise && Date.now() < indexRetryAt) throw indexError;
   if (!indexPromise) {
-    indexPromise = buildIndex();
+    const attempt = buildIndex();
+    indexPromise = attempt;
+    try {
+      return await attempt;
+    } catch (error) {
+      if (indexPromise === attempt) {
+        indexPromise = null;
+        indexError = error;
+        indexRetryAt = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+      }
+      throw error;
+    }
   }
   return indexPromise;
 }

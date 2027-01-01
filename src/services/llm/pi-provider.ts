@@ -5,11 +5,17 @@ import type {
   Model,
   Api,
   SimpleStreamOptions,
+  ProviderResponse,
 } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { LLMConfig, ChatMessage, StreamCallbacks, StreamOptions } from "@/types/llm";
-import { BaseLLMProvider, LLMOutputLimitError } from "./base";
+import { BaseLLMProvider, LLMOutputLimitError, toLlmError } from "./base";
 import { providerFetch } from "./provider-fetch";
+import { outputBudget } from '../../../runtime/token-budget.mjs';
+import { resolveModelLimits } from '@/lib/model-limits';
+import { normalizeUsage } from './usage';
+import { toolJsonSchema } from '../agent/tool-json-schema';
+import { prepareImageData, userImageContent, modelInputModalities, type ImageData } from './image-content';
 
 const zeroUsage = {
   input: 0,
@@ -27,8 +33,10 @@ export class PiProvider extends BaseLLMProvider {
   ): Promise<void> {
     const controller = new AbortController();
     this.abortController = controller;
+    let lastResponse: ProviderResponse | undefined;
     try {
       const config = this.config;
+      const imageData = await prepareImageData(messages, config, controller.signal);
       const api =
         config.protocol === "openai-chat-completions"
           ? "openai-completions"
@@ -41,6 +49,7 @@ export class PiProvider extends BaseLLMProvider {
             : await import("@earendil-works/pi-ai/api/openai-completions");
       if (controller.signal.aborted) return;
       const metadata = config.modelMetadata ?? {};
+      const limits = resolveModelLimits({ contextWindow: config.contextWindow ?? metadata.contextWindow as number | undefined, maxTokens: config.maxTokens ?? metadata.maxTokens as number | undefined });
       const model = {
         ...metadata,
         id: config.model,
@@ -50,19 +59,35 @@ export class PiProvider extends BaseLLMProvider {
         api,
         baseUrl: config.baseUrl,
         reasoning: metadata.reasoning ?? false,
-        input: ["text"],
-        contextWindow: metadata.contextWindow ?? 128000,
-        maxTokens: config.maxTokens ?? metadata.maxTokens ?? 8192,
+        input: modelInputModalities(config) ?? ['text'],
+        contextWindow: limits.contextWindow,
+        maxTokens: limits.maxTokens,
         cost: zeroUsage.cost,
       } as unknown as Model<Api>;
-      const context = piContext(messages, config, options);
+      // The SDK's neutral enum ends at max; preserve the configured wire value for ultra.
+      if (config.reasoningEffort === 'ultra') model.thinkingLevelMap = { ...model.thinkingLevelMap, max: 'ultra' };
+      const context = piContext(messages, config, options, imageData);
+      const budget = outputBudget(context, limits.contextWindow, limits.maxTokens);
+      let actualMaxTokens = budget.maxTokens;
+      const requestFetch = providerFetch(config.profileId, config.protocol, config.model);
       const streamOptions: SimpleStreamOptions = {
         signal: controller.signal,
         apiKey: "native-provider-key",
-        fetch: providerFetch(config.profileId, config.protocol),
-        maxTokens: config.maxTokens,
+        fetch: async (input, init) => {
+          lastResponse = undefined;
+          const response = await requestFetch(input, init);
+          lastResponse = { status: response.status, headers: Object.fromEntries(response.headers) };
+          return response;
+        },
+        maxTokens: budget.maxTokens,
+        onResponse: response => { lastResponse = response; },
+        onPayload: payload => {
+          const body = payload as Record<string, unknown>;
+          const actual = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens;
+          if (typeof actual === 'number') actualMaxTokens = actual;
+        },
         temperature: config.temperature,
-        reasoning: config.reasoningEffort as SimpleStreamOptions["reasoning"],
+        reasoning: (config.reasoningEffort === 'off' ? undefined : config.reasoningEffort === 'ultra' ? 'max' : config.reasoningEffort) as SimpleStreamOptions['reasoning'],
         maxRetries: 0,
       };
       let text = "",
@@ -74,6 +99,7 @@ export class PiProvider extends BaseLLMProvider {
         streamOptions,
       );
       for await (const event of stream) {
+        callbacks.onActivity?.();
         if (controller.signal.aborted) return;
         if (event.type === "text_delta") {
           text += event.delta;
@@ -84,10 +110,11 @@ export class PiProvider extends BaseLLMProvider {
           callbacks.onReasoningToken?.(event.delta);
         }
         if (event.type === "error")
-          throw new Error(event.error.errorMessage || "模型请求失败");
+          throw toLlmError(event.error.errorMessage || "模型请求失败", lastResponse, event.error.rawStopReason);
         if (event.type === "done") {
+          const usage = normalizeUsage(event.message.usage); if (usage) callbacks.onUsage?.(usage);
           if (event.message.stopReason === "length")
-            throw new LLMOutputLimitError(config.maxTokens);
+            throw new LLMOutputLimitError(actualMaxTokens, limits.maxTokens, limits.contextWindow);
           for (const part of event.message.content)
             if (part.type === "toolCall")
               callbacks.onToolCall?.({
@@ -108,69 +135,70 @@ export class PiProvider extends BaseLLMProvider {
     } catch (error) {
       if (!controller.signal.aborted)
         callbacks.onError(
-          error instanceof Error ? error : new Error(String(error)),
+          toLlmError(error, lastResponse),
         );
     }
   }
 }
 
-export function piContext(messages: ChatMessage[], config: LLMConfig, options?: StreamOptions) {
+export function piContext(messages: ChatMessage[], config: LLMConfig, options?: StreamOptions, images?: ImageData) {
   const api = config.modelMetadata?.api ?? (config.protocol === "openai-chat-completions" ? "openai-completions" : config.protocol);
-      const history: Message[] = messages
-        .filter((m) => m.role !== "system")
-        .map((m) => {
-          if (m.role === "tool")
-            return {
-              role: "toolResult",
-              toolCallId: m.toolCallId ?? "unknown",
-              toolName: m.toolName ?? "tool",
-              content: [{ type: "text", text: m.content }],
-              isError: false,
-              timestamp: m.timestamp,
-            };
-          if (m.role === "user")
-            return { role: "user", content: m.content, timestamp: m.timestamp };
-          // Preserve signatures and provider replay metadata within and across tool steps.
-          if (
-            m.providerMessage &&
-            typeof m.providerMessage === "object" &&
-            (m.providerMessage as AssistantMessage).role === "assistant" &&
-            Array.isArray((m.providerMessage as AssistantMessage).content) &&
-            typeof (m.providerMessage as AssistantMessage).api === "string"
-          )
-            return m.providerMessage as AssistantMessage;
-          const content: AssistantMessage["content"] = m.content
-            ? [{ type: "text", text: m.content }]
-            : [];
-          for (const call of m.toolCalls ?? [])
-            content.push({
-              type: "toolCall",
-              id: call.id,
-              name: call.name,
-              arguments: call.arguments as never,
-            });
-          return {
-            role: "assistant",
-            content,
-            api,
-            provider: config.provider,
-            model: config.model,
-            usage: zeroUsage,
-            stopReason: m.toolCalls?.length ? "toolUse" : "stop",
-            timestamp: m.timestamp,
-          } as AssistantMessage;
-        });
-      return normalizeContext({
-        systemPrompt:
-          messages
-            .filter((m) => m.role === "system")
-            .map((m) => m.content)
-            .join("\n\n") || config.systemPrompt,
-        messages: history,
-        tools: (options?.tools ?? []).map((t) => ({
-          name: t.name,
-          description: t.description,
-          parameters: t.parameters,
-        })),
+  const history: Message[] = [];
+  const system: string[] = [];
+  for (const m of messages) {
+    if (m.role === "system") {
+      system.push(m.content);
+    } else if (m.role === "tool") {
+      history.push({
+        role: "toolResult",
+        toolCallId: m.toolCallId ?? "unknown",
+        toolName: m.toolName ?? "tool",
+        content: [{ type: "text", text: m.content }],
+        isError: false,
+        timestamp: m.timestamp,
       });
+    } else if (m.role === "user") {
+      history.push({ role: "user", content: m.images?.length ? userImageContent(m, images) : m.content, timestamp: m.timestamp });
+    } else if (
+      m.providerMessage &&
+      typeof m.providerMessage === "object" &&
+      (m.providerMessage as AssistantMessage).role === "assistant" &&
+      Array.isArray((m.providerMessage as AssistantMessage).content) &&
+      typeof (m.providerMessage as AssistantMessage).api === "string"
+    ) {
+      // Preserve signatures and provider replay metadata within and across tool steps.
+      history.push(m.providerMessage as AssistantMessage);
+    } else {
+      const content: AssistantMessage["content"] = m.content ? [{ type: "text", text: m.content }] : [];
+      if (m.toolCalls) {
+        for (const call of m.toolCalls) {
+          content.push({
+            type: "toolCall",
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments as never,
+          });
+        }
+      }
+      history.push({
+        role: "assistant",
+        content,
+        api,
+        provider: config.provider,
+        model: config.model,
+        usage: zeroUsage,
+        stopReason: m.toolCalls?.length ? "toolUse" : "stop",
+        timestamp: m.timestamp,
+      } as AssistantMessage);
+    }
+  }
+  return normalizeContext({
+    systemPrompt: system.join("\n\n") || config.systemPrompt,
+    messages: history,
+    tools: (options?.tools ?? []).map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters: toolJsonSchema(t.parameters, true) as typeof t.parameters,
+    })),
+  });
 }

@@ -1,4 +1,6 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { readFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath } from "url";
@@ -32,13 +34,56 @@ const ortMjsDevRedirect = {
   },
 };
 
+// Keep the large, read-only catalogs out of the JS parser. Dev and CLI use the source JSON.
+const compressedCatalogs: Plugin = {
+  name: "compressed-catalogs",
+  apply: "build",
+  enforce: "post",
+  async transform(_, id) {
+    if (!/\/(?:provider-catalog|jingyi-raw|jingyi-docs)\.json$/.test(id)) return;
+    const json = await readFile(id);
+    // A .gz suffix makes some HTTP servers decode the body before DecompressionStream.
+    const ref = this.emitFile({ type: "asset", name: `${path.basename(id)}.bin`, source: gzipSync(json) });
+    return `
+      const response = await fetch(import.meta.ROLLUP_FILE_URL_${ref});
+      if (!response.ok) throw new Error("Failed to load ${path.basename(id)}: " + response.status);
+      const data = await new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).json();
+      export default data;
+      ${id.endsWith("/jingyi-raw.json") ? "export const totalItems = data.totalItems;" : ""}
+    `;
+  },
+};
+
+function manualChunks(id: string) {
+  if (id.includes("/node_modules/onnxruntime-")) return "onnxruntime";
+  if (id.includes("/node_modules/@phosphor-icons/")) return "icons";
+  if (/\/node_modules\/(react|react-dom|scheduler|@radix-ui|sonner)\//.test(id)) return "react";
+  if (/\/node_modules\/(zod|jsonschema)\//.test(id)) return "validation";
+  if (/\/node_modules\/(@tauri-apps|tailwind-merge|i18next|react-i18next)\//.test(id)) return "platform";
+}
+
+const rollupOptions = {
+  output: {
+    manualChunks,
+    // Reuse the file prepared in public/ort instead of shipping a second 27 MB copy.
+    assetFileNames({ names }: { names: string[] }) {
+      return names.includes("ort-wasm-simd-threaded.asyncify.wasm")
+        ? "ort/[name][extname]"
+        : "assets/[name]-[hash][extname]";
+    },
+  },
+};
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [ortMjsDevRedirect, react(), tailwindcss()],
-  worker: { format: "es" as const },
+  plugins: [ortMjsDevRedirect, compressedCatalogs, react(), tailwindcss()],
+  build: { rollupOptions },
+  worker: { format: "es" as const, rollupOptions },
   resolve: {
     alias: {
       "@": rootDir + "src",
+      // Shiki accepts Vite's WASM initializer; keep the binary out of JavaScript.
+      "shiki/wasm": "shiki/onig.wasm?init",
     },
   },
   clearScreen: false,

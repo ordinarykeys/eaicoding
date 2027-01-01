@@ -7,6 +7,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { X } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { useChatStore } from "@/stores/chat";
+import { flushChatStorage } from "@/stores/chat-storage";
+import { compareVersions } from "@/lib/semantic-version";
 import { version } from "../../package.json";
 import "@/styles/account.css";
 
@@ -15,11 +17,14 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
   const [tab, setTab] = useState(0);
   const [dialog, setDialog] = useState<"about" | "updates" | "exit" | null>(null);
   const [update, setUpdate] = useState<{ version: string; url: string } | null>(null);
+  const [buildInfo, setBuildInfo] = useState<{ sourceRevision: string; sourceDirty: boolean; sourceChangesSha256: string; builtAt: string } | null>(null);
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
+  const [exiting, setExiting] = useState(false);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const restoreEditor = useRef(() => {});
   const running = useChatStore(s => s.sessions.some(session => session.messages.some(message => message.isStreaming)));
+  const updateRelation = update ? compareVersions(version, update.version) : null;
 
   useEffect(() => {
     const remember = (event: FocusEvent) => {
@@ -57,6 +62,14 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
       .finally(() => { if (active) setChecking(false); });
     return () => { active = false; };
   }, [dialog]);
+  useEffect(() => {
+    if (dialog !== "about") return;
+    let active = true;
+    void invoke<{ sourceRevision: string; sourceDirty: boolean; sourceChangesSha256: string; builtAt: string }>("application_build_info")
+      .then(value => { if (active && value && /^[a-f0-9]{40}$/.test(value.sourceRevision) && /^[a-f0-9]{64}$/.test(value.sourceChangesSha256)) setBuildInfo(value); })
+      .catch(() => { if (active) setBuildInfo(null); });
+    return () => { active = false; };
+  }, [dialog]);
 
   const open = async (index: number) => {
     if (expanded !== null) return;
@@ -69,6 +82,13 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
     try { await invoke("show_caption_menu", { name, x: rect.left, y: rect.bottom }); }
     catch (reason) { toast.error(String(reason)); }
     finally { setExpanded(null); }
+  };
+  const exit = async () => {
+    if (exiting) return;
+    setExiting(true); setError("");
+    try { await flushChatStorage(); await invoke("exit_application"); }
+    catch (reason) { const message = `保存会话或退出失败：${String(reason)}`; setError(message); toast.error(message); }
+    finally { setExiting(false); }
   };
 
   return <>
@@ -85,10 +105,12 @@ export function WindowMenu({ onOverlayChange }: { onOverlayChange: (open: boolea
         <header><Dialog.Title>{dialog === "about" ? "关于 EAiCoding" : dialog === "updates" ? "检查更新" : "退出 EAiCoding？"}</Dialog.Title><Dialog.Close aria-label="关闭应用对话框"><X size={14} /></Dialog.Close></header>
         <Dialog.Description>{dialog === "about" ? `EAiCoding · 版本 V${version}` : dialog === "exit" ? (running ? "当前正在运行的任务将会中断。" : "是否退出应用？") : `当前版本 V${version}`}</Dialog.Description>
         {dialog === "about" && <img className="window-about-icon" src="/icon.ico" alt="EAiCoding" />}
-        {dialog === "updates" && <p className="window-update-status" role="status">{checking ? "正在检查更新…" : error || (update ? `最新发布版本 ${update.version}` : "")}</p>}
+        {dialog === "about" && buildInfo && <p className="window-update-status" aria-label="构建来源">源码 {buildInfo.sourceRevision.slice(0, 12)} · {buildInfo.sourceDirty ? "含本地改动" : "干净版本"} · 指纹 {buildInfo.sourceChangesSha256.slice(0, 12)}</p>}
+        {dialog === "updates" && <p className="window-update-status" role="status">{checking ? "正在检查更新…" : error || (update ? updateRelation === "older" ? `发现新版本 ${update.version}` : updateRelation === "current" ? `当前已是最新版本 ${version}` : updateRelation === "newer" ? `当前版本 ${version} 高于最新发布版本 ${update.version}` : "更新服务返回无效版本。" : "")}</p>}
+        {dialog === "exit" && error && <p className="window-update-status" role="alert">{error}</p>}
         <footer><Dialog.Close>{dialog === "exit" ? "取消" : "关闭"}</Dialog.Close>
-          {dialog === "updates" && update && <button type="button" className="account-primary" onClick={() => void openUrl(update.url).catch(reason => toast.error(String(reason)))}>查看发布版本</button>}
-          {dialog === "exit" && <button type="button" className="account-primary" onClick={() => void invoke("exit_application").catch(reason => toast.error(String(reason)))}>退出</button>}
+          {dialog === "updates" && update && updateRelation !== "invalid" && <button type="button" className="account-primary" onClick={() => void openUrl(update.url).catch(reason => toast.error(String(reason)))}>查看发布版本</button>}
+          {dialog === "exit" && <button type="button" className="account-primary" disabled={exiting} onClick={() => void exit()}>{exiting ? "正在保存…" : "退出"}</button>}
         </footer>
       </Dialog.Content></Dialog.Portal>
     </Dialog.Root>

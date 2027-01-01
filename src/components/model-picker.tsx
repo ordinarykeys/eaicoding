@@ -23,8 +23,8 @@ import {
 } from "@/stores/settings";
 import { useDeepSeekAccount } from "@/stores/deepseek-account";
 import { deepSeekModelLabel } from "@/lib/deepseek-models";
+import { supportedReasoningLevels, resolveReasoningEffort } from '@/lib/model-reasoning';
 
-const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const LEVEL_NAMES: Record<string, string> = {
   off: "关闭",
   minimal: "极低",
@@ -33,6 +33,7 @@ const LEVEL_NAMES: Record<string, string> = {
   high: "高",
   xhigh: "极高",
   max: "最高",
+  ultra: "ultra",
 };
 function modelName(profile: ProviderProfile, model: ProviderModel) {
   return (
@@ -109,15 +110,8 @@ export function ModelPicker({ disabled }: { disabled: boolean }) {
         .filter((g) => g.models.length),
     [groups, query],
   );
-  const levels = current?.reasoning
-    ? LEVELS.filter(
-        (level) =>
-          current.thinkingLevelMap?.[level] !== null &&
-          (!["xhigh", "max"].includes(level) ||
-            current.thinkingLevelMap?.[level] !== undefined),
-      )
-    : [];
-  const effort = profile?.reasoningEffort ?? current?.defaultEffort;
+  const levels = supportedReasoningLevels(current);
+  const effort = resolveReasoningEffort(current, profile?.reasoningEffort);
   const effortChoices = current?.defaultEffort
     ? [...levels]
     : [undefined, ...levels];

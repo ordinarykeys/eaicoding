@@ -1,5 +1,7 @@
 # 模型认证
 
+[文档总览](README.md) · [使用指南](usage.md#模型配置) · [开发与验证](development.md)
+
 对照 DeepSeek Harness `687f282`（0.2.1-rc.2）的 `llm-pi-ai/src/login.ts`、`auth.ts` 和 `provider-data.generated.ts`，使用同版本 `@earendil-works/pi-ai 1.1.0`。
 
 ## 使用方式

@@ -39,16 +39,17 @@ export function DocumentPreview({ items, activeId, onSelect, onClose, onCloseTab
     if (visible) tabs.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [active?.id, visible]);
 
-  async function read(more = false) {
+  async function read(more = false, fromStart = false) {
     if (!active?.path || !document || inFlight.current) return;
     const snapshot = document;
+    const line = !more && !fromStart && (active.startLine ?? 1) > 1 ? active.startLine : null;
     const source = version(active);
     inFlight.current = true; setBusyId(active.id);
     setErrors(previous => ({ ...previous, [active.id]: { source, message: "" } }));
     try {
       const result = await invoke<ReadFileResult>("read_text_file_for_agent", {
         filePath: active.path, maxChars: 24000,
-        startChar: more ? document.nextStartChar : 0, startLine: null, maxLines: null,
+        startChar: more ? document.nextStartChar : line ? null : 0, startLine: line, maxLines: line ? 160 : null,
       });
       if (!mounted.current) return;
       if (more && snapshot.hash && result.code_hash && snapshot.hash !== result.code_hash) {
@@ -58,7 +59,7 @@ export function DocumentPreview({ items, activeId, onSelect, onClose, onCloseTab
         ...active, code: more ? snapshot.code + result.content : result.content,
         hash: result.code_hash, startLine: more ? snapshot.startLine : result.start_line ?? 1,
         startChar: more ? snapshot.startChar : result.start_char ?? 0,
-        nextStartChar: result.next_start_char, partial: result.truncated,
+        nextStartChar: result.next_start_char, partial: result.truncated || !!line,
         loadFromDisk: false,
       };
       setLoaded(previous => ({ ...previous, [active.id]: { source, document: next } }));
@@ -126,7 +127,7 @@ export function DocumentPreview({ items, activeId, onSelect, onClose, onCloseTab
     </div>
     {error && <div className="document-notice document-error" role="alert">{error}<button type="button" disabled={busy} onClick={() => void read()}>重试</button></div>}
     {document.partial && <div className="document-notice">{(document.startChar ?? 0) > 0 ? `文件片段 · 从第 ${document.startLine ?? 1} 行开始` : "已加载部分文件"}
-      <button type="button" disabled={busy} onClick={() => void read((document.startChar ?? 0) === 0 && document.nextStartChar != null)}>{busy ? "读取中…" : (document.startChar ?? 0) > 0 ? "从头加载" : "加载更多"}</button></div>}
+      <button type="button" disabled={busy} onClick={() => void read((document.startChar ?? 0) === 0 && document.nextStartChar != null, (document.startChar ?? 0) > 0)}>{busy ? "读取中…" : (document.startChar ?? 0) > 0 ? "从头加载" : "加载更多"}</button></div>}
     <div className="document-body" ref={body} onScroll={event => { if (visible) scroll.current.set(active.id, { top: event.currentTarget.scrollTop, left: event.currentTarget.scrollLeft }); }}>
       {document.loadFromDisk && !document.code ? <div className="document-loading" role="status">{busy ? "正在读取文件…" : "尚未加载文件"}</div>
         : <CodeBlock key={active.id} code={document.code} language={document.language} startLine={document.startLine} embedded />}

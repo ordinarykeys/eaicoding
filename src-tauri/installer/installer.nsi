@@ -625,6 +625,7 @@ Section Install
   ; The payload is already compressed. Avoid a second solid decompression pass.
   SetCompress off
   File /oname=$PLUGINSDIR\payload.7z "${EAICODING_UI_SOURCE_DIR}\..\target\installer-ui\payload.7z"
+  !system 'node "${EAICODING_UI_SOURCE_DIR}\..\..\scripts\cleanup-installer-payload.mjs"' = 0
   SetCompress auto
   !insertmacro InstallerPublishStage 1
   System::Store /NOUNLOAD "S"

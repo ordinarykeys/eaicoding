@@ -1,11 +1,19 @@
-//! Native e2txt window projects. Geometry lives in .form.json; properties and
+//! Native e-packager window projects. Geometry and event bindings live in XML;
 //! event handlers are emitted as Easy Language source so they remain editable.
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{collections::HashSet, fs, path::Path};
+use serde_json::json;
+#[cfg(test)]
+use std::fs;
+use std::{collections::HashSet, path::Path};
+
+fn default_backend() -> String {
+    "native".to_string()
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct GuiProject {
+    #[serde(default = "default_backend")]
+    pub backend: String,
     pub windows: Vec<GuiWindow>,
 }
 
@@ -78,6 +86,15 @@ fn validate_events(events: &[GuiEvent], supported: &[&str]) -> Result<(), String
 
 impl GuiProject {
     pub fn validate(&self) -> Result<(), String> {
+        if self.backend == "exui" && self.windows.len() > 1 {
+            return Err("EXUI backend 当前仅支持启动窗口；附加窗口请使用 native backend".into());
+        }
+        if self.backend != "native" && self.backend != "exui" {
+            return Err(format!(
+                "不支持的 GUI backend：{}；可用 native 或 exui",
+                self.backend
+            ));
+        }
         if self.windows.is_empty() || self.windows.len() > 8 || self.windows[0].name != "_启动窗口"
         {
             return Err("需要 1–8 个窗口，第一个窗口必须命名为 _启动窗口".into());
@@ -88,6 +105,9 @@ impl GuiProject {
             if !identifier(&window.name) || !names.insert(window.name.clone()) {
                 return Err(format!("窗口名无效或重复：{}", window.name));
             }
+        }
+        if self.backend == "exui" && !names.insert(format!("{}_EXUI", self.windows[0].name)) {
+            return Err("EXUI 生成的内部窗口名与用户控件重名".into());
         }
         for window in &self.windows {
             if !(160..=4096).contains(&window.width)
@@ -118,15 +138,29 @@ impl GuiProject {
                 {
                     return Err(format!("控件 {} 超出窗口范围或尺寸为零", control.name));
                 }
-                let supported: &[&str] = match control.kind.as_str() {
-                    "按钮" | "选择框" | "单选框" => &["被单击"],
-                    "编辑框" => &["内容被改变"],
-                    "标签" => &["被单击"],
-                    _ => {
-                        return Err(format!(
-                            "暂不支持控件类型：{}；支持按钮、编辑框、标签、选择框、单选框",
+                let supported: &[&str] = if self.backend == "exui" {
+                    match control.kind.as_str() {
+                        "按钮" | "按钮EX" | "选择框" | "选择框EX" | "单选框" | "单选框EX"
+                        | "标签" | "标签EX" => &["被单击"],
+                        "编辑框" | "编辑框EX" => &["内容被改变"],
+                        _ => {
+                            return Err(format!(
+                            "EXUI backend 暂不支持控件类型：{}；可用按钮/编辑框/标签/选择框/单选框",
                             control.kind
                         ))
+                        }
+                    }
+                } else {
+                    match control.kind.as_str() {
+                        "按钮" | "选择框" | "单选框" => &["被单击"],
+                        "编辑框" => &["内容被改变"],
+                        "标签" => &["被单击"],
+                        _ => {
+                            return Err(format!(
+                                "暂不支持控件类型：{}；支持按钮、编辑框、标签、选择框、单选框",
+                                control.kind
+                            ))
+                        }
                     }
                 };
                 validate_events(&control.events, supported)?;
@@ -139,13 +173,56 @@ impl GuiProject {
     }
 }
 
-fn native_control(name: &str, kind: &str, left: u32, top: u32, width: u32, height: u32) -> Value {
-    json!({"Children":[],"Comment":"","Cursor":"00000000","DataType":kind,
-        "Disable":false,"ExtensionData":"","Height":height,"Left":left,"Name":name,
-        "Tag":"","Top":top,"UnknownBeforeEvents":0,
-        "UnknownBeforeExtensionData":"0000000000000000000000000000000000000000",
-        "UnknownBeforeLeft":0,"UnknownBeforeName":"0000000000000000000000000000000000000000",
-        "UnknownBeforeParent":0,"UnknownBeforeVisible":0,"Visible":true,"Width":width})
+fn exui_control_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "按钮" | "按钮EX" => "按钮EX",
+        "编辑框" | "编辑框EX" => "编辑框EX",
+        "标签" | "标签EX" => "标签EX",
+        "选择框" | "选择框EX" => "选择框EX",
+        "单选框" | "单选框EX" => "单选框EX",
+        _ => return None,
+    })
+}
+
+fn event_name_for_backend<'a>(backend: &str, event: &'a str) -> &'a str {
+    if backend == "exui" && event == "被单击" {
+        "鼠标左键单击"
+    } else {
+        event
+    }
+}
+
+fn exui_text_property(kind: &str, is_window: bool) -> Option<&'static str> {
+    if is_window {
+        return Some("标题");
+    }
+    Some(match kind {
+        "按钮" | "按钮EX" | "标签" | "标签EX" | "选择框" | "选择框EX" | "单选框" | "单选框EX" => {
+            "标题"
+        }
+        "编辑框" | "编辑框EX" => "内容",
+        _ => return None,
+    })
+}
+
+fn xml_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\r', "&#13;")
+        .replace('\n', "&#10;")
+}
+
+fn event_binding(tag: &str, owner: &str, event: &str, assembly: &str) -> String {
+    format!(
+        "    <{tag}.事件 名称=\"{}\" 处理器=\"{}::_{}_{}\" />\r\n",
+        xml_attribute(event),
+        xml_attribute(assembly),
+        xml_attribute(owner),
+        xml_attribute(event)
+    )
 }
 
 // Byte literals preserve the native GBK text encoding and cannot inject code.
@@ -167,64 +244,138 @@ fn text_expression(text: &str) -> Result<String, String> {
     ))
 }
 
-fn event_source(owner: &str, event: &GuiEvent) -> String {
-    format!(
-        "\r\n.子程序 _{}_{}\r\n{}\r\n",
+fn event_source(owner: &str, event: &GuiEvent, backend: &str) -> String {
+    let mut source = format!(
+        "\r\n.子程序 _{}_{}",
         owner,
-        event.name,
-        event.code.replace("\r\n", "\n").replace('\n', "\r\n")
-    )
+        event_name_for_backend(backend, &event.name)
+    );
+    if backend == "exui" {
+        match event.name.as_str() {
+            "被单击" => source.push_str(", 整数型\r\n.参数 坐标x, 整数型\r\n.参数 坐标y, 整数型\r\n.参数 保留参数1, 整数型\r\n.参数 保留参数2, 整数型"),
+            "内容被改变" => source.push_str(", 整数型\r\n.参数 改变模式, 整数型\r\n.参数 保留参数1, 整数型\r\n.参数 保留参数2, 整数型\r\n.参数 保留参数3, 整数型"),
+            _ => {}
+        }
+    }
+    source.push_str("\r\n");
+    source.push_str(&event.code.replace("\r\n", "\n").replace('\n', "\r\n"));
+    if backend == "exui"
+        && !event
+            .code
+            .lines()
+            .any(|line| line.trim_start().starts_with("返回"))
+    {
+        source.push_str("\r\n返回 (0)");
+    }
+    source.push_str("\r\n");
+    source
 }
 
-/// The caller supplies an isolated copy of the bundled console template.
+/// Generate the editable e-packager bundle directly, including explicit event bindings.
 pub fn write_gui_project(root: &Path, project: &GuiProject) -> Result<String, String> {
     project.validate()?;
-    let write = |path: &Path, text: &str| {
-        fs::write(path, text).map_err(|e| format!("写入 {} 失败：{}", path.display(), e))
-    };
-    fs::create_dir_all(root.join("窗口")).map_err(|e| e.to_string())?;
-    write(&root.join("配置/系统.config.json"), &serde_json::to_string_pretty(&json!({
-        "Lang":1,"ProjectType":0,"ProjectVersion":{"Major":1,"Minor":7},"Type":1,"Version":{"Major":5,"Minor":6}
-    })).unwrap())?;
-    // Console entry points must not survive the switch to a GUI project.
-    let console = root.join("代码/程序集1.static.e.txt");
-    if console.exists() {
-        fs::remove_file(console).map_err(|e| e.to_string())?;
+    crate::epackager::create_project(root, "窗口程序", true)?;
+    if project.backend == "exui" {
+        let path = root.join("project/.module.json");
+        let mut module = crate::epackager::read_json(&path)?;
+        module["dependencies"].as_array_mut().ok_or("dependencies 必须是数组")?.push(json!({"kind":"elib","fileName":crate::eagent_tools::EXUI_LIBRARY_KEY,"name":"EXUI++界面库20240921","guid":"5014D8FA6DCA40b68FA626D8186666EB","versionText":"2024.9","path":"","resolvedPath":"","reExport":false}));
+        crate::epackager::write_json(&path, &module)?;
     }
-    let mut order = String::new();
-    for (index, window) in project.windows.iter().enumerate() {
+    let startup = format!(".版本 2\r\n.程序集 程序集1\r\n.子程序 _启动子程序, 整数型\r\n载入 ({}, , 真)\r\n返回 (0)\r\n", project.windows[0].name);
+    crate::epackager::add_source(root, "程序集1", &startup)?;
+    for window in &project.windows {
         let assembly = format!("窗口程序集_{}", window.name);
-        order.push_str(&format!("{}\r\n", assembly));
-        let mut controls = vec![native_control(
-            "",
-            "窗口",
-            100,
-            100,
-            window.width,
-            window.height,
-        )];
-        controls.extend(
-            window
-                .controls
-                .iter()
-                .map(|c| native_control(&c.name, &c.kind, c.left, c.top, c.width, c.height)),
-        );
-        let form = json!({"Class":assembly,"Comment":"","Controls":controls,
-            "Id":1375797249u32 + index as u32,"Menus":[],"Name":window.name,"UnknownAfterId":0,"UnknownBeforeClass":0});
-        write(
-            &root.join(format!("窗口/{}.form.json", window.name)),
-            &serde_json::to_string_pretty(&form).unwrap(),
-        )?;
-        let mut code = format!(
-            ".版本 2\r\n.程序集 {}\r\n{}\r\n\r\n.子程序 _{}_创建完毕\r\n{}.标题 ＝ {}\r\n",
-            assembly,
-            window.declarations,
-            window.name,
-            window.name,
-            text_expression(&window.title)?
-        );
+        let mut form = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<窗口 名称=\"{}\" 左边=\"100\" 顶边=\"100\" 宽度=\"{}\" 高度=\"{}\" 标题=\"{}\">\r\n", xml_attribute(&window.name), window.width, window.height, xml_attribute(&window.title));
+        form.push_str(&event_binding("窗口", &window.name, "创建完毕", &assembly));
+        for event in window
+            .events
+            .iter()
+            .filter(|event| event.name != "创建完毕")
+        {
+            form.push_str(&event_binding("窗口", &window.name, &event.name, &assembly));
+        }
+        if project.backend == "exui" {
+            form.push_str(&format!(
+                "  <窗口EX 名称=\"{}_EXUI\" 左边=\"0\" 顶边=\"0\" 宽度=\"{}\" 高度=\"{}\" />\r\n",
+                xml_attribute(&window.name),
+                window.width,
+                window.height
+            ));
+        }
         for control in &window.controls {
-            let property = if control.kind == "编辑框" {
+            let kind = if project.backend == "exui" {
+                exui_control_kind(&control.kind).unwrap()
+            } else {
+                &control.kind
+            };
+            form.push_str(&format!(
+                "  <{kind} 名称=\"{}\" 左边=\"{}\" 顶边=\"{}\" 宽度=\"{}\" 高度=\"{}\">\r\n",
+                xml_attribute(&control.name),
+                control.left,
+                control.top,
+                control.width,
+                control.height
+            ));
+            for event in &control.events {
+                form.push_str(&event_binding(
+                    kind,
+                    &control.name,
+                    event_name_for_backend(&project.backend, &event.name),
+                    &assembly,
+                ));
+            }
+            form.push_str(&format!("  </{kind}>\r\n"));
+        }
+        form.push_str("</窗口>\r\n");
+        let relative = format!("src/{}.xml", window.name);
+        crate::epackager::write_text(&root.join(&relative), &form)?;
+        let meta_path = root.join("project/_meta.json");
+        let mut meta = crate::epackager::read_json(&meta_path)?;
+        meta["formFiles"].as_array_mut().ok_or("formFiles 必须是数组")?.push(json!({"key":format!("form:{}", window.name),"logicalName":window.name,"relativePath":relative}));
+        meta["windowBindings"]
+            .as_array_mut()
+            .ok_or("windowBindings 必须是数组")?
+            .push(json!({"className":assembly,"formName":window.name}));
+        meta["rootChildKeys"]
+            .as_array_mut()
+            .ok_or("rootChildKeys 必须是数组")?
+            .push(json!(format!("form:{}", window.name)));
+        crate::epackager::write_json(&meta_path, &meta)?;
+        let mut code = format!(
+            ".版本 2\r\n.程序集 {}\r\n{}\r\n\r\n.子程序 _{}_创建完毕\r\n",
+            assembly, window.declarations, window.name
+        );
+        if !window.title.is_empty() {
+            if project.backend == "exui" {
+                code.push_str(&format!(
+                    "{}.标题 ＝ {}\r\n",
+                    window.name,
+                    text_expression(&window.title)?
+                ));
+            }
+            let (target, property) = if project.backend == "exui" {
+                (
+                    format!("{}_EXUI", window.name),
+                    exui_text_property("窗口EX", true).unwrap(),
+                )
+            } else {
+                (window.name.clone(), "标题")
+            };
+            code.push_str(&format!(
+                "{}.{} ＝ {}\r\n",
+                target,
+                property,
+                text_expression(&window.title)?
+            ));
+        }
+        for control in &window.controls {
+            if control.text.is_empty() {
+                continue;
+            }
+            let property = if project.backend == "exui" {
+                exui_text_property(&control.kind, false)
+                    .ok_or_else(|| format!("EXUI 控件 {} 不支持文字属性，拒绝生成", control.kind))?
+            } else if control.kind == "编辑框" {
                 "内容"
             } else {
                 "标题"
@@ -241,20 +392,19 @@ pub fn write_gui_project(root: &Path, project: &GuiProject) -> Result<String, St
             code.push_str("\r\n");
         }
         for event in window.events.iter().filter(|e| e.name != "创建完毕") {
-            code.push_str(&event_source(&window.name, event));
+            code.push_str(&event_source(&window.name, event, "native"));
         }
         for control in &window.controls {
             for event in &control.events {
-                code.push_str(&event_source(&control.name, event));
+                code.push_str(&event_source(&control.name, event, &project.backend));
             }
         }
         code.push_str("\r\n");
         code.push_str(&window.code);
-        write(&root.join(format!("代码/{}.form.e.txt", assembly)), &code)?;
+        crate::epackager::add_source(root, &assembly, &code)?;
     }
-    write(&root.join("代码/排序.list.txt"), &order)?;
     let layout = root.join("gui-layout.json");
-    write(
+    crate::epackager::write_text(
         &layout,
         &serde_json::to_string_pretty(project).map_err(|e| e.to_string())?,
     )?;
@@ -265,7 +415,7 @@ pub fn write_gui_project(root: &Path, project: &GuiProject) -> Result<String, St
 mod tests {
     use super::*;
     pub fn demo() -> GuiProject {
-        serde_json::from_value(json!({"windows":[{"name":"_启动窗口","title":"EAiCoding GUI Probe","width":500,"height":320,
+        serde_json::from_value(json!({"backend":"native","windows":[{"name":"_启动窗口","title":"EAiCoding GUI Probe","width":500,"height":320,
             "controls":[{"name":"按钮1","type":"按钮","left":30,"top":100,"width":120,"height":32,"text":"Click",
                 "events":[{"name":"被单击","code":"编辑框1.内容 ＝ “Clicked”"}]},
                 {"name":"编辑框1","type":"编辑框","left":30,"top":40,"width":280,"height":28,"text":"Ready"}]}]})).unwrap()
@@ -282,20 +432,107 @@ mod tests {
         assert!(project.validate().is_err());
     }
     #[test]
-    fn emits_native_layout_and_bound_event_source() {
-        let root = std::env::temp_dir().join(format!("eaicoding-gui-{}", std::process::id()));
-        fs::create_dir_all(root.join("代码")).unwrap();
-        fs::create_dir_all(root.join("配置")).unwrap();
+    fn emits_native_xml_with_real_event_bindings() {
+        let root =
+            std::env::temp_dir().join(format!("eaicoding-gui-{:016x}", rand::random::<u64>()));
         write_gui_project(&root, &demo()).unwrap();
-        let code = fs::read_to_string(root.join("代码/窗口程序集__启动窗口.form.e.txt")).unwrap();
+        let code = fs::read_to_string(root.join("src/窗口程序集__启动窗口.txt")).unwrap();
         assert!(code.contains(".子程序 __启动窗口_创建完毕"));
         assert!(code.contains(".子程序 _按钮1_被单击"));
-        assert!(code.contains("编辑框1.内容 ＝ “Clicked”"));
-        let form: Value =
-            serde_json::from_slice(&fs::read(root.join("窗口/_启动窗口.form.json")).unwrap())
-                .unwrap();
-        assert_eq!(form["Controls"][1]["Left"], 30);
+        let xml = fs::read_to_string(root.join("src/_启动窗口.xml")).unwrap();
+        assert!(xml.contains("<按钮 名称=\"按钮1\" 左边=\"30\""));
+        assert!(xml.contains("处理器=\"窗口程序集__启动窗口::_按钮1_被单击\""));
+        let meta = crate::epackager::read_json(&root.join("project/_meta.json")).unwrap();
+        assert_eq!(meta["windowBindings"][0]["formName"], "_启动窗口");
+        assert_eq!(meta["systemInfo"]["compileType"], 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exui_generation_binds_native_host_and_control_events() {
+        let mut project = demo();
+        project.backend = "exui".into();
+        let root =
+            std::env::temp_dir().join(format!("eaicoding-exui-{:016x}", rand::random::<u64>()));
+        write_gui_project(&root, &project).unwrap();
+        let code = fs::read_to_string(root.join("src/窗口程序集__启动窗口.txt")).unwrap();
+        assert!(code.contains(".子程序 _按钮1_鼠标左键单击, 整数型"));
+        assert!(code.contains(".参数 坐标x, 整数型"));
+        let xml = fs::read_to_string(root.join("src/_启动窗口.xml")).unwrap();
+        assert!(xml.contains("<窗口EX 名称=\"_启动窗口_EXUI\""));
+        assert!(xml.contains("<按钮EX.事件 名称=\"鼠标左键单击\""));
+        let module = crate::epackager::read_json(&root.join("project/.module.json")).unwrap();
+        assert_eq!(
+            module["dependencies"][1]["fileName"],
+            crate::eagent_tools::EXUI_LIBRARY_KEY
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "EXUI toolchain smoke fixture; run through scripts/test-exui-native.ps1"]
+    fn exui_gui_fixture() {
+        let root = std::path::PathBuf::from(
+            std::env::var("EAICODING_EXUI_SMOKE_DIR").expect("EXUI smoke directory required"),
+        );
+        assert!(!root.exists(), "smoke output must be a new directory");
+        let mut project = demo();
+        project.backend = "exui".into();
+        project.windows[0].title = "EXUI 2024.9.21".into();
+        project.windows[0].events.push(GuiEvent {
+            name: "创建完毕".into(),
+            code: "_启动窗口.标题 ＝ 到文本 ({69,65,105,67,111,100,105,110,103,32,69,88,85,73,32,80,114,111,98,101})".into(),
+        });
+        if let Ok(marker) = std::env::var("EAICODING_EXUI_SMOKE_MARKER") {
+            let literal = marker
+                .as_bytes()
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            project.windows[0]
+                .events
+                .last_mut()
+                .unwrap()
+                .code
+                .push_str(&format!(
+                "\r\n写到文件 (到文本 ({{{literal}}}), 到字节集 (到文本 ({{79,75}})))\r\n结束 ()"
+            ));
+        }
+        project.windows[0].controls[0].kind = "按钮EX".into();
+        project.windows[0].controls.extend(serde_json::from_value::<Vec<GuiControl>>(json!([
+            {"name":"标签1","type":"标签EX","left":20,"top":120,"width":160,"height":24,"text":"Label"},
+            {"name":"选择框1","type":"选择框EX","left":20,"top":150,"width":120,"height":24,"text":"Check"},
+            {"name":"单选框1","type":"单选框EX","left":160,"top":150,"width":120,"height":24,"text":"Radio"}
+        ])).unwrap());
+        project.windows[0].controls[0].name = "按钮EX1".into();
+        project.windows[0].controls[1].name = "编辑框1".into();
+        project.windows[0].controls[0].events[0].code = "编辑框1.内容 ＝ 到文本 ({67,108,105,99,107,101,100})\r\n_启动窗口.标题 ＝ 到文本 ({69,88,85,73,32,67,108,105,99,107,101,100})".into();
+        write_gui_project(&root, &project).unwrap();
+        let e_root = std::path::PathBuf::from(
+            std::env::var("EAICODING_EXUI_SMOKE_E_ROOT").expect("EXUI runtime required"),
+        );
+        crate::eagent_tools::prepare_exui_runtime(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/eagent-tools/eroot/e.zip"),
+            &e_root,
+        )
+        .unwrap();
+        let binding = tauri::async_runtime::block_on(crate::support_library::prepare_exui_binding(
+            &root, &e_root,
+        ))
+        .unwrap();
+        let bound = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/eagent-tools/e-packager/e-packager.exe");
+        fs::write(
+            root.join("converter-path.txt"),
+            bound.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("exui-binding.json"),
+            serde_json::to_vec_pretty(&binding).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -305,12 +542,6 @@ mod tests {
             std::env::var("EAICODING_GUI_SMOKE_DIR").expect("smoke directory required"),
         );
         assert!(!root.exists(), "smoke output must be a new directory");
-        crate::ecode_parser::copy_dir_all(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("resources/eagent-tools/templates/console.ecode"),
-            &root,
-        )
-        .unwrap();
         let mut project = demo();
         project.windows[0].title = "EAiCoding 窗口测试".into();
         project.windows[0].controls.extend(serde_json::from_value::<Vec<GuiControl>>(json!([

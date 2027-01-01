@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "repository": "https://github.com/aiqinxuancai/e-packager",
+    "tag": "v1.2.30",
+    "commit": "d42f28fd402a1df48236f468b0ad9c3e6c40c0b1"
+  },
+  "vendorVersion": "v1.2.30-eaicoding-native-id.1",
+  "cliVersion": "dev",
+  "license": {
+    "file": "LICENSE",
+    "spdx": "MIT",
+    "sha256LfUtf8": "5e3a256ebafbb7b17dc3b643a1251969144eac0b820966617c0b6c10423c5c3a"
+  },
+  "patch": {
+    "file": "native-control-ids.patch",
+    "revision": 1,
+    "sha256LfUtf8": "7eeaf4d8b085c1c773139ebbaf7d530c5a07a0af28cfab64b5421e1a600df19d"
+  },
+  "sources": [
+    {
+      "path": "src/FormControlPropertyXml.h",
+      "sha256LfUtf8": "893a402be5e46d7147f00a8220e3f2e72191a199d93356d30b856e3957c8f5d0"
+    },
+    {
+      "path": "src/e2txt.cpp",
+      "sha256LfUtf8": "58570e117f6670c04f94c37df079065d704b263e34b6cca34e9ebb9f697cca5d"
+    },
+    {
+      "path": "src/e2txt_restore.cpp",
+      "sha256LfUtf8": "2747ceac1b0aaef5d635c514f324f14d2af1915e6d165e1d9dad937f35a07ffc"
+    }
+  ],
+  "binary": {
+    "file": "e-packager.exe",
+    "platform": "Win32",
+    "architecture": "x86",
+    "sha256": "5540607b9e14a0eab2607b9cf2659c48bda2265a6eba609a7a4ab812ee14f43b",
+    "bytes": 3811840
+  },
+  "build": {
+    "configuration": "Release",
+    "target": "Build",
+    "msbuildVersion": "18.11.0.47511",
+    "builtAtUtc": "2026-12-10T15:50:02.6573969Z",
+    "architectures": [
+      {
+        "platform": "Win32",
+        "sha256": "5540607b9e14a0eab2607b9cf2659c48bda2265a6eba609a7a4ab812ee14f43b"
+      },
+      {
+        "platform": "x64",
+        "sha256": "aebcab4ea537d4e7c6e2ec018da75cf36b036df4f2c872350c74b8ba338f1ec7"
+      }
+    ]
+  }
+}

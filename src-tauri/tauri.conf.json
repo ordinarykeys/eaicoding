@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "EAiCoding",
-  "version": "0.1.10",
+  "version": "0.3.2",
   "identifier": "com.eaicoding.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run prepare:installer && npm run build",
+    "beforeBuildCommand": "npm run build:cli -- --release && npm run prepare:installer && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -25,7 +25,34 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "base-uri": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost",
+        "font-src": "'self' data: asset: http://asset.localhost",
+        "form-action": "'self'",
+        "frame-src": "'none'",
+        "img-src": "'self' https: data: blob: asset: http://asset.localhost",
+        "media-src": "'self' blob: asset: http://asset.localhost",
+        "object-src": "'none'",
+        "script-src": "'self' 'wasm-unsafe-eval'",
+        "style-src": "'self' 'unsafe-inline'",
+        "worker-src": "'self' blob:"
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "base-uri": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:1420 ws://localhost:1421",
+        "font-src": "'self' data: asset: http://asset.localhost",
+        "form-action": "'self'",
+        "frame-src": "'none'",
+        "img-src": "'self' https: data: blob: asset: http://asset.localhost",
+        "media-src": "'self' blob: asset: http://asset.localhost",
+        "object-src": "'none'",
+        "script-src": "'self' 'wasm-unsafe-eval'",
+        "style-src": "'self' 'unsafe-inline'",
+        "worker-src": "'self' blob:"
+      }
     }
   },
   "bundle": {
@@ -36,6 +63,7 @@
     "resources": {
       "resources/eagent-tools": "eagent-tools",
       "target/model-runtime": "model-runtime",
+      "target/bin": "bin",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../third_party/7zip": "licenses/7zip"
     },

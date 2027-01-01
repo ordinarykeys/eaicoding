@@ -12,16 +12,20 @@ import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { build } from "esbuild";
+import { assertNoUnexpectedTooltips, runContextMeterTests } from "./test-context-meter.mjs";
+import { runWorkflowUiTests } from "./test-workflow-ui.mjs";
 
 // Uses an installed Playwright or the desktop app's bundled browser runtime.
 const { chromium } = process.env.EAICODING_PLAYWRIGHT_MODULE
   ? await import(pathToFileURL(process.env.EAICODING_PLAYWRIGHT_MODULE).href)
   : await import("playwright");
 const root = process.cwd();
+const environment = Object.fromEntries(["TMP", "TEMP", "TMPDIR"].map(name => [name, process.env[name]]));
+for (const name of Object.keys(environment)) process.env[name] = path.join(root, ".tmp");
 const sourceRoot = path.join(root, "src").replaceAll("\\", "/");
 await mkdir(path.join(root, ".tmp"), { recursive: true });
 const fixture = await mkdtemp(path.join(root, ".tmp/ui-smoke-"));
-const screenshots = path.join(root, ".tmp/ui-validation");
+const screenshots = path.join(root, ".tmp/ui-validation", path.basename(fixture));
 await mkdir(screenshots, { recursive: true });
 await writeFile(
   path.join(fixture, "index.html"),
@@ -37,6 +41,8 @@ import { emit } from '@tauri-apps/api/event';
 import { set as idbSet } from 'idb-keyval';
 window.fixturePutModuleIndex = (id, value) => idbSet('eaicoding-user-module:' + id, value);
 import { idbStorage } from '${sourceRoot}/lib/idb-storage';
+import * as historyIdb from 'idb-keyval';
+import { createSessionHistoryFixture } from '${sourceRoot}/../scripts/helpers/session-history-fixture.mjs';
 import '${sourceRoot}/i18n';
 import '${sourceRoot}/index.css';
 import '${sourceRoot}/styles/syntax.css';
@@ -47,8 +53,16 @@ import '${sourceRoot}/styles/composer.css';
 window.isTauri = true;
 window.fixtureEmit = emit;
 window.fixtureIpc = [];
+window.fixtureHistory = createSessionHistoryFixture({ storage: historyIdb });
+window.fixtureHistoryRequests = [];
+window.fixtureWorkspaceInstructionRoots = [];
+window.fixtureDeferDefaultWorkspace = new URLSearchParams(window.location.search).has('defer-default-workspace');
 window.fixtureRequests = [];
 window.fixtureStreams = new Map();
+window.fixtureLatestVersion = 'v0.3.3';
+window.fixtureBuildInfo = { sourceRevision: '0123456789abcdef0123456789abcdef01234567', sourceDirty: true, sourceChangesSha256: 'a'.repeat(64), builtAt: '2026-12-14T00:00:00.000Z' };
+window.fixtureEncryptedHeaders = new Map();
+window.fixtureAgentSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['node'], mcpServers: [], idleTimeoutSeconds: 600 };
 window.fixtureAccountView = { signedIn: false, name: null, contact: null, phase: 'signed-out', error: null, attemptId: null };
 window.fixtureAccountNumber = 0;
 const writeSettings = idbStorage.setItem.bind(idbStorage);
@@ -58,16 +72,39 @@ idbStorage.setItem = async (name, value) => {
 };
 mockIPC((cmd, args) => {
   window.fixtureIpc.push(cmd);
+  if (window.fixtureHistory.handles(cmd)) {
+    if (cmd === 'session_history_checkpoint') window.fixtureHistoryRequests.push(structuredClone(args.request));
+    return window.fixtureHistory.invoke(cmd, args);
+  }
   if (cmd === 'show_caption_menu') {
     window.fixtureCaptionRequest = { ...args, active: document.activeElement?.getAttribute('aria-label'), start: document.activeElement?.selectionStart, end: document.activeElement?.selectionEnd };
     return new Promise(resolve => { window.fixtureCloseCaption = resolve; });
   }
-  if (cmd === 'check_application_update') return { version: 'v0.1.8', url: 'https://github.com/ordinarykeys/eaicoding/releases/tag/v0.1.8' };
+  if (cmd === 'check_application_update') return { version: window.fixtureLatestVersion, url: 'https://github.com/wan-hua/eaicoding/releases/tag/' + encodeURIComponent(window.fixtureLatestVersion) };
+  if (cmd === 'application_build_info') return window.fixtureBuildInfo;
   if (cmd === 'deepseek_account_status') {
     if (window.fixtureAccountUnavailable) return { ...window.fixtureAccountView, signedIn: false };
     return { ...window.fixtureAccountView };
   }
   if (cmd === 'model_provider_status') return window.fixtureProviderStatus ?? {};
+  if (cmd === 'model_provider_environment_status') return { 'fixture-api': !!window.fixtureEnvConfigured };
+  if (cmd === 'agent_runtime_settings') return structuredClone(window.fixtureAgentSettings);
+  if (cmd === 'agent_runtime_save_settings') { window.fixtureAgentSettings = structuredClone(args.config); return structuredClone(args.config); }
+  if (cmd === 'agent_extensions_manage') {
+    if (args.input.action === 'mcp.import') {
+      window.fixtureAgentSettings.mcpServers = structuredClone(args.input.servers);
+      return { result: { storageDirectory: 'D:/fixture/appdata/extensions', warnings: [] }, config: structuredClone(window.fixtureAgentSettings) };
+    }
+    return { result: { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/appdata/extensions/skills/fixture-skill/SKILL.md', directory: 'D:/fixture/appdata/extensions/skills/fixture-skill', managed: true, enabled: true }], errors: [], storageDirectory: 'D:/fixture/appdata/extensions' }, config: structuredClone(window.fixtureAgentSettings) };
+  }
+  if (cmd === 'agent_runtime_request') {
+    if (window.fixtureWorkflowRuntime) { const result = window.fixtureWorkflowRuntime(args.input); if (result !== undefined) return result; }
+    if (args.input.operation === 'skills.list') return { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/.agents/skills/fixture/SKILL.md', directory: 'D:/fixture/.agents/skills/fixture' }], errors: [] };
+    if (args.input.operation === 'mcp.tools') return { tools: [{ name: 'echo' }] };
+    if (args.input.operation === 'scope.command.open') return { commandId: 'fixture-context-command' };
+    if (['validate', 'scope.open', 'scope.close', 'scope.check', 'scope.grant'].includes(args.input.operation)) return {};
+    return {};
+  }
   if (cmd === 'model_provider_save') { window.fixtureSavedProvider = args.input; window.fixtureProviderStatus = {...window.fixtureProviderStatus,[args.input.id]: !!args.input.apiKey || !!window.fixtureProviderStatus?.[args.input.id]}; return null; }
   if (cmd === 'model_provider_logout') { window.fixtureProviderStatus[args.id] = false; return null; }
   if (cmd === 'model_runtime_run' && args.input.operation === 'login') return new Promise((resolve, reject) => {
@@ -115,15 +152,47 @@ mockIPC((cmd, args) => {
   if (cmd === 'deepseek_account_browser') { window.fixtureBrowserAction = args; return null; }
   if (cmd === 'deepseek_account_logout') { window.fixtureAccountView = { signedIn: false, name: null, contact: null, phase: 'signed-out', error: null, attemptId: null }; return null; }
   if (cmd === 'scan_easy_language_env') {
-    return new Promise(resolve => { window.fixtureResolveEnv = () => resolve({ root: args.rootPath, exists: true, is_compile_ready: true,
+    return new Promise(resolve => { window.fixtureResolveEnv = () => resolve({ root: 'D:/fixture/eagent-tools/eroot', root_source: 'bundled', exists: true, is_compile_ready: true,
       tools: [], support_libraries: [], modules: [], warnings: [], counts_complete: true,
       counts: { support_library_files: 17, module_files: 12, sample_e_files: 3, help_html_files: 42 } }); });
   }
-  if (cmd === 'default_workspace') return 'D:/fixture/workspace';
+  if (cmd === 'probe_easy_language_env') {
+    return { root: 'D:/fixture/eagent-tools/eroot', root_source: 'bundled', exists: true, is_compile_ready: true,
+      tools: [{ name: 'e.exe', path: 'D:/fixture/eagent-tools/eroot/e.exe', exists: true }], lib_dir: 'D:/fixture/eagent-tools/eroot/lib',
+      ecom_dir: 'D:/fixture/eagent-tools/eroot/ecom', static_lib_dir: 'D:/fixture/eagent-tools/eroot/static_lib',
+      support_library_files: 17, module_files: 12, warnings: [], sync_source: null, sync_finished_at_ms: null, sync_copied_files: null };
+  }
+  if (cmd === 'easy_language_sync_status') return window.fixtureSyncReport ?? null;
+  if (cmd === 'sync_easy_language_env') {
+    window.fixtureSyncCalls = [...(window.fixtureSyncCalls ?? []), args];
+    return window.fixtureSyncReport ?? { state: 'done', source: args.sourcePath ?? null, target: 'D:/fixture/eagent-tools/eroot', copied_files: 0,
+      copied_bytes: 0, kept_files: 0, skipped_files: 0, warnings: [], message: null, finished_at_ms: Date.now() };
+  }
+  if (cmd === 'reset_bundled_eroot') return { state: 'done', source: null, target: 'D:/fixture/eagent-tools/eroot', copied_files: 0, copied_bytes: 0,
+    kept_files: 0, skipped_files: 0, warnings: [], message: null, finished_at_ms: Date.now() };
+  if (cmd === 'prepare_agent_context') {
+    window.fixtureWorkspaceInstructionRoots.push(args.workspaceRoot);
+    return { instructions: { files: [], oversized: [], notes: [] }, probe: null };
+  }
+  if (cmd === 'default_workspace') {
+    if (window.fixtureDeferDefaultWorkspace) return new Promise(resolve => {
+      window.fixtureResolveDefaultWorkspace = () => { window.fixtureDeferDefaultWorkspace = false; resolve('D:/fixture/workspace'); };
+    });
+    return 'D:/fixture/workspace';
+  }
   if (cmd === 'plugin:clipboard-manager|write_text') {
     if (window.fixtureFailNativeClipboard) throw new Error('fixture native clipboard unavailable');
     return navigator.clipboard.writeText(args.text);
   }
+  if (cmd === 'summarize_ecode_project_for_agent') return {
+    ecode_dir: args.ecodeDir, summary: '订单工程', support_libraries: [], skipped_module_file_count: 1,
+    assemblies: Array.from({ length: 80 }, (_, i) => '模块' + i),
+    source_files: [{ path: args.ecodeDir + '/订单.epl', relative_path: '订单.epl', assembly: '订单',
+      support_libraries: [], subprograms: [{ name: '提交', line: 42, calls: [] }] }],
+    windows: [{ path: 'W.xml', relative_path: 'W.xml', content: { format: 'epackager-xml', name: 'W',
+      controls: [{ name: '提交按钮', type: '按钮', events: [{ name: '单击', handler: '订单::提交' }] }],
+    } }],
+  };
   if (cmd === 'list_workspace_directory') {
     window.fixtureLists = [...(window.fixtureLists ?? []), args];
     if (window.fixtureDirectoryFailure) throw new Error('fixture 目录暂时不可读');
@@ -135,15 +204,17 @@ mockIPC((cmd, args) => {
   if (cmd === 'terminal_close') { window.fixtureClosedTerminals = [...(window.fixtureClosedTerminals ?? []), args.id]; return null; }
   if (cmd === 'terminal_write') { window.fixtureTerminalWrites = [...(window.fixtureTerminalWrites ?? []), args]; return null; }
   if (cmd === 'plugin:dialog|save') return 'D:/fixture/export.md';
-  if (cmd === 'write_text_file') { window.fixtureWrites = [...(window.fixtureWrites ?? []), args]; return { path: args.filePath, bytes: args.content.length }; }
+  if (cmd === 'write_text_file') { if (window.fixtureWorkflowWrite) window.fixtureWorkflowWrite(args); window.fixtureWrites = [...(window.fixtureWrites ?? []), args]; return { path: args.filePath, bytes: args.content.length }; }
   if (cmd === 'read_text_file_for_agent') {
     window.fixtureReads = [...(window.fixtureReads ?? []), args];
+    if (args.filePath === 'D:/fixture/export.md') return Promise.reject('not_found: fixture export target');
     if (window.fixtureReadFailure) throw new Error('fixture 文件暂时不可读');
     return { path: args.filePath, encoding: 'utf-8', bytes: 100, ...window.fixtureReadResponse };
   }
   if (cmd === 'llm_proxy_stream') {
     window.fixtureRequests.push(args.request.body);
     if (args.request.headers.Authorization) throw new Error('Renderer must not send account credentials');
+    if (window.fixtureWorkflowReply) return window.fixtureWorkflowReply(args.request);
     if (window.fixtureStreamMode) {
       window.fixturePendingRequest = args.request;
       void emit("llm-proxy-stream-start",{requestId:args.request.requestId,status:200,statusText:"OK",headers:{"content-type":"text/event-stream"}});
@@ -155,8 +226,8 @@ mockIPC((cmd, args) => {
     return { status: 200, statusText: 'OK', text: fixtureSse({type:'content_block_start',index:0,content_block:{type:'text',text:''}})+fixtureSse({type:'content_block_delta',index:0,delta:{type:'text_delta',text:'开发步骤已整理。'}})+fixtureSse({type:'content_block_stop',index:0})+fixtureSse({type:'message_delta',delta:{stop_reason:'end_turn'}})+fixtureSse({type:'message_stop'}) };
   }
   if (cmd === 'plugin:dialog|open') return args.options?.directory ? 'D:/fixture/selected-workspace' : ['D:\\\\fixture\\\\示例.ec'];
-  if (cmd === 'encrypt_secret') { if (window.fixtureFailSave) throw new Error('fixture save failed'); return 'encrypted-fixture'; }
-  if (cmd === 'decrypt_secret') return 'fixture-key';
+  if (cmd === 'encrypt_secret') { if (window.fixtureFailSave) throw new Error('fixture save failed'); const token = 'encrypted-fixture-' + crypto.randomUUID(); window.fixtureEncryptedHeaders.set(token, args.plaintext); return token; }
+  if (cmd === 'decrypt_secret') return window.fixtureEncryptedHeaders.get(args.encrypted) ?? 'fixture-key';
   if (cmd === 'fetch_llm_models') {
     const result = { models: (window.fixtureLegacyCatalog ? ['deepseek-chat', 'deepseek-reasoner'] : ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'unsupported-fixture']).map(id => ({ id, ownedBy: 'DeepSeek' })) };
     if (window.fixtureDeferModels) return new Promise(resolve => { window.fixtureResolveModels = () => { window.fixtureDeferModels = false; resolve(result); }; });
@@ -186,7 +257,7 @@ window.fixtureFinishStream=async(requestId=window.fixturePendingRequest.requestI
  await emit('llm-proxy-stream-chunk',{requestId,text:data});
  window.fixtureStreamMode=keepStreaming;stream.resolve({status:200,statusText:'OK',text:''});window.fixtureStreams.delete(requestId);
 };
-await writeSettings('eaicoding-settings', JSON.stringify({ version: 5, state: {
+if (!sessionStorage.getItem('workflow-ui-preserve-settings')) await writeSettings('eaicoding-settings', JSON.stringify({ version: 5, state: {
   profiles: [{ id: 'default', name: 'DeepSeek', provider: 'deepseek', protocol: 'openai-chat-completions', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }], apiKeyEncrypted: '', maxTokens: 8192, temperature: 0.2 }],
   activeProfileId: 'default', modelCatalogs: { default: [{ id: 'obsolete-fixture' }] }
 } }));
@@ -198,14 +269,20 @@ await useChatStore.persist.rehydrate();
 useSettingsStore.setState({ petEnabled: false, approveSourceEdits: true });
 window.fixtureSettings = useSettingsStore;
 window.fixtureChat = useChatStore;
+window.fixtureExecution = await import('${sourceRoot}/services/agent/execution-store');
 window.fixtureFormatBalance = (await import('${sourceRoot}/lib/account-balance')).formatBalance;
 window.fixtureAccountStore = (await import('${sourceRoot}/stores/deepseek-account')).useDeepSeekAccount;
 window.fixtureFlushChat = (await import('${sourceRoot}/stores/chat-storage')).flushChatStorage;
+window.fixtureWorkflow = await import('${sourceRoot}/services/workflow/session');
+window.fixtureTimeline = await import('${sourceRoot}/services/timeline/api');
+window.fixtureTimelineReports = await import('${sourceRoot}/services/timeline/reports');
+window.fixturePermissions = await import('${sourceRoot}/services/permissions');
 const { default: App } = await import('${sourceRoot}/App');
 createRoot(document.getElementById('root')).render(<App />);
 `,
 );
-const productionWorker = (await readdir(path.join(root, "dist/assets"))).find(
+const productionAssets = path.join(root, process.env.EAICODING_DIST_DIR ?? "dist", "assets");
+const productionWorker = (await readdir(productionAssets)).find(
   (name) => /^module-index\.worker-.*\.js$/.test(name),
 );
 if (!productionWorker)
@@ -263,7 +340,7 @@ await build({
   loader: { ".css": "empty" },
   logLevel: "error",
 });
-const builtCss = (await readdir(path.join(root, "dist/assets"))).find((name) =>
+const builtCss = (await readdir(productionAssets)).find((name) =>
   /^index-.*\.css$/.test(name),
 );
 if (!builtCss) throw new Error("Run npm run build before the browser smoke");
@@ -271,9 +348,9 @@ await writeFile(
   path.join(fixture, "style.css"),
   (
     await Promise.all(
-      (await readdir(path.join(root, "dist/assets")))
+      (await readdir(productionAssets))
         .filter((n) => n.endsWith(".css"))
-        .map((n) => readFile(path.join(root, "dist/assets", n), "utf8")),
+        .map((n) => readFile(path.join(productionAssets, n), "utf8")),
     )
   ).join("\n") +
     "\n" +
@@ -288,7 +365,7 @@ const server = createServer(async (req, res) => {
       new URL(req.url, "http://localhost").pathname,
     );
     if (name.startsWith("/production-assets/")) {
-      const target = path.join(root, "dist/assets", path.basename(name));
+      const target = path.join(productionAssets, path.basename(name));
       res.setHeader(
         "Content-Type",
         name.endsWith(".js") ? "text/javascript" : "application/octet-stream",
@@ -323,7 +400,21 @@ const server = createServer(async (req, res) => {
     res.end();
   }
 });
-let browser;
+let browser, page;
+async function expandProcesses(flow) {
+  const toggles = flow.locator(".dsh-process-title");
+  for (let index = 0; index < await toggles.count(); index++) {
+    const toggle = toggles.nth(index);
+    if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+  }
+}
+async function expandReasoning(flow) {
+  const toggles = flow.locator(".dsh-reasoning-toggle");
+  for (let index = 0; index < await toggles.count(); index++) {
+    const toggle = toggles.nth(index);
+    if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+  }
+}
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -333,6 +424,7 @@ try {
       ? { channel: process.env.EAICODING_BROWSER_CHANNEL }
       : {}),
   });
+  console.log("Smoke fixture: " + JSON.stringify({ url: `http://127.0.0.1:${server.address().port}/`, css: builtCss, worker: productionWorker, browser: browser.version(), screenshots }));
   const context = await browser.newContext({
     viewport: { width: 1366, height: 900 },
     permissions: ["clipboard-read", "clipboard-write"],
@@ -349,10 +441,17 @@ try {
       void window.__TAURI_INTERNALS__.invoke("plugin:opener|open_url", { url: link.href });
     });
   });
-  const page = await context.newPage();
+  page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  if (process.env.EAICODING_WORKFLOW_ONLY === "1") {
+    await runWorkflowUiTests({ context, origin: `http://127.0.0.1:${server.address().port}/`, screenshots, errors });
+    assert.deepEqual(errors, []);
+    console.log(`Workflow screenshots: ${screenshots}`);
+  } else {
+  const startupWorkspaceRaceOnly = process.env.EAICODING_WORKSPACE_RACE_ONLY === "1";
+  const fixtureUrl = `http://127.0.0.1:${server.address().port}/`;
+  await page.goto(fixtureUrl + (startupWorkspaceRaceOnly ? "?defer-default-workspace" : ""));
   await page.getByTestId("deepseek-login").waitFor();
   await page.setViewportSize({ width: 600, height: 700 });
   assert.equal(await page.locator("#deepseek-key").count(), 0);
@@ -427,6 +526,77 @@ try {
   console.log(
     "PASS login-first gate, Harness 600x700 geometry, browser/copy actions, cancellation, failure/retry and account-to-workspace transition",
   );
+  if (startupWorkspaceRaceOnly) {
+    await page.waitForFunction(() => typeof window.fixtureResolveDefaultWorkspace === "function");
+    await page.evaluate(async () => {
+      window.fixtureChat.getState().clearAll();
+      await window.fixtureFlushChat();
+    });
+    await page.getByRole("textbox", { name: "消息输入框", exact: true }).fill("启动时序默认工作区回归");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await page.locator(".chat-run-status").waitFor();
+    await page.evaluate(() => window.fixtureResolveDefaultWorkspace());
+    await page.waitForFunction(() => window.fixtureRequests.length > 0);
+    const startupWorkspace = await page.evaluate(() => {
+      const checkpoint = window.fixtureHistoryRequests.at(-1);
+      const session = window.fixtureChat.getState().sessions.find(item => item.id === checkpoint?.sessionId);
+      return {
+        checkpointRoot: checkpoint?.workspaceRoot,
+        sessionRoot: session?.workspacePath,
+        instructionRoots: window.fixtureWorkspaceInstructionRoots,
+      };
+    });
+    assert.equal(startupWorkspace.checkpointRoot, "D:/fixture/workspace");
+    assert.equal(startupWorkspace.sessionRoot, "D:/fixture/workspace");
+    assert(startupWorkspace.instructionRoots.includes("D:/fixture/workspace"));
+    assert.deepEqual(errors, []);
+    console.log("PASS first send waits for the default workspace before checkpointing and running");
+  } else {
+  await page.getByRole("button", { name: "打开模型设置", exact: true }).click();
+  await page.getByRole("tab", { name: "模型", selected: true }).waitFor();
+  await page.getByRole("tab", { name: "个人中心", exact: true }).click();
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await page.getByRole("dialog", { name: "设置", exact: true }).waitFor({ state: "hidden" });
+  console.log("PASS empty-chat setup guidance opens the model settings");
+  const inspectShortcut = page.getByRole("button", { name: "检查工程 · 只读" });
+  const draft = page.getByRole("textbox", { name: "消息输入框", exact: true });
+  const modelStatus = page.getByRole("region", { name: "开始前设置" });
+  const initialModel = await page.evaluate(() => {
+    const { profiles, activeProfileId } = window.fixtureSettings.getState();
+    const profile = { ...profiles[0], id: "fixture-api", authMode: "api-key", envKey: "", credentialConfigured: false, baseUrl: "https://model.invalid", model: "fixture", models: [{ id: "fixture" }] };
+    window.fixtureSettings.setState({ profiles: [...profiles, profile], activeProfileId: profile.id });
+    return { profiles, activeProfileId };
+  });
+  await modelStatus.getByText("需要配置凭据", { exact: true }).waitFor();
+  const changeFixtureModel = patch => page.evaluate(patch => window.fixtureSettings.setState(({ profiles }) => ({
+    profiles: profiles.map(profile => profile.id === "fixture-api" ? { ...profile, ...patch } : profile),
+  })), patch);
+  await changeFixtureModel({ model: "local", models: [{ id: "fixture" }, { id: "local", baseUrl: "http://127.0.0.1:8080" }] });
+  await modelStatus.getByText("本地免密", { exact: true }).waitFor();
+  await changeFixtureModel({ model: "fixture", envKey: "MISSING_KEY" });
+  await modelStatus.getByText("环境变量未设置", { exact: true }).waitFor();
+  await page.evaluate(() => { window.fixtureEnvConfigured = true; });
+  await changeFixtureModel({ envKey: "CONFIGURED_KEY" });
+  await modelStatus.getByText("环境变量已设置，未验证", { exact: true }).waitFor();
+  await changeFixtureModel({ credentialConfigured: true, envKey: "" });
+  await modelStatus.getByText("凭据已配置，未验证", { exact: true }).waitFor();
+  await page.evaluate(state => window.fixtureSettings.setState(state), initialModel);
+  await inspectShortcut.click();
+  assert.match(await draft.inputValue(), /只读分析/);
+  assert.equal(await page.evaluate(() => window.fixtureRequests.length), 0, "inspection shortcut only fills the draft");
+  const readOnly = page.getByText("本次检查只读", { exact: false });
+  await readOnly.waitFor();
+  await draft.fill("保留自定义检查");
+  await page.getByRole("button", { name: "生成窗口", exact: true }).click();
+  assert.equal(await draft.inputValue(), "保留自定义检查");
+  assert.equal(await page.evaluate(() => window.fixtureRequests.length), 0, "a nonempty draft blocks shortcut replacement");
+  assert(await readOnly.isVisible());
+  await draft.fill("");
+  await readOnly.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "分析编译错误", exact: true }).click();
+  const composerInput = page.getByRole("textbox", { name: "消息输入框", exact: true });
+  assert.match(await composerInput.inputValue(), /最新易语言编译日志/);
+  await composerInput.fill("设置弹窗关闭后保留这份需求");
   assert.deepEqual(
     await page.locator(".harness-composer-send").evaluate((button) => {
       const rect = button.getBoundingClientRect(),
@@ -483,16 +653,28 @@ try {
   await page.evaluate(() => window.fixtureCloseCaption());
   await page.evaluate(() => window.fixtureEmit("caption-menu-action", "about"));
   await page.getByRole("dialog", { name: "关于 EAiCoding" }).waitFor();
+  await page.getByLabel("构建来源").waitFor();
   await page.screenshot({ path: path.join(screenshots, "application-about.png") });
   await page.getByRole("button", { name: "关闭", exact: true }).click();
   await page.evaluate(() => window.fixtureEmit("caption-menu-action", "updates"));
-  await page.getByText("最新发布版本 v0.1.8", { exact: true }).waitFor();
+  await page.getByText("发现新版本 v0.3.3", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => { window.fixtureLatestVersion = 'v0.3.2'; window.fixtureEmit("caption-menu-action", "updates"); });
+  await page.getByText("当前已是最新版本 0.3.2", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => { window.fixtureLatestVersion = 'v0.3.1'; window.fixtureEmit("caption-menu-action", "updates"); });
+  await page.getByText("当前版本 0.3.2 高于最新发布版本 v0.3.1", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "查看发布版本", exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => { window.fixtureLatestVersion = 'invalid-tag'; window.fixtureEmit("caption-menu-action", "updates"); });
+  await page.getByText("更新服务返回无效版本。", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "查看发布版本", exact: true }).count(), 0);
   await page.getByRole("button", { name: "关闭", exact: true }).click();
   await page.evaluate(() => window.fixtureEmit("caption-menu-action", "exit"));
   await page.getByRole("dialog", { name: "退出 EAiCoding？" }).waitFor();
   await page.getByRole("button", { name: "取消", exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixtureIpc.includes('exit_application')), false);
-  assert.equal(await page.locator('[title], [role="tooltip"], .harness-composer-hint, .workbench-hint').count(), 0);
+  await assertNoUnexpectedTooltips(page);
   console.log("PASS caption menu pointer/keyboard focus and selection, about/update/exit actions and no tooltips");
   const openSettings = async () => {
     await page.getByRole("button", { name: "账号菜单", exact: true }).click();
@@ -592,9 +774,38 @@ try {
     "个人中心",
     "通用",
     "模型",
+    "Agent",
+    "扩展",
     "易语言环境",
     "模块库",
   ]);
+  await settingsDialog.getByRole('tab', { name: 'Agent', exact: true }).click();
+  assert.equal(await settingsDialog.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).inputValue(), '600');
+  await settingsDialog.getByLabel('启用命令、交互终端与测试工具', { exact: true }).check();
+  await settingsDialog.getByRole('button', { name: '保存设置', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.fixtureAgentSettings.commandsEnabled), true);
+  await settingsDialog.getByRole('tab', { name: '扩展', exact: true }).click();
+  await settingsDialog.getByRole('tab', { name: 'Skills', exact: true }).click();
+   await settingsDialog.getByText('fixture-skill', { exact: true }).waitFor();
+  await settingsDialog.getByRole('tab', { name: 'MCP', exact: true }).click();
+  await page.screenshot({ path: path.join(screenshots, 'settings-extensions.png'), animations: 'disabled' });
+  await settingsDialog.getByRole('button', { name: '添加 MCP 服务器', exact: true }).click();
+  await settingsDialog.getByLabel('MCP 传输', { exact: true }).selectOption('http');
+  await settingsDialog.getByLabel('MCP 服务地址', { exact: true }).fill('https://mcp.fixture.invalid/mcp');
+  await settingsDialog.getByLabel('新增请求头名称', { exact: true }).fill('Authorization');
+  await settingsDialog.getByRole('button', { name: '添加', exact: true }).click();
+  await settingsDialog.getByLabel('请求头 Authorization', { exact: true }).fill('Bearer fixture-secret');
+  await settingsDialog.getByRole('button', { name: '导入 MCP 配置', exact: true }).click();
+  const importDialog = page.getByRole('dialog', { name: '导入 MCP 配置' });
+  await importDialog.waitFor();
+  await importDialog.getByLabel('MCP 配置 JSON', { exact: true }).fill(JSON.stringify({ mcpServers: { 'fixture-import': { type: 'http', url: 'https://import.fixture.invalid/mcp', headers: { Authorization: 'Bearer imported' } } } }));
+  await importDialog.getByRole('button', { name: '导入并保存', exact: true }).click();
+  await importDialog.waitFor({ state: 'detached' });
+  await settingsDialog.getByText('已导入 1 个、更新 0 个 MCP 服务器，已保存到软件数据目录。').waitFor();
+  assert.deepEqual(await settingsDialog.locator('input[aria-label="MCP 服务器名称"]:visible').evaluateAll(nodes => nodes.map(node => node.value)), ['新 MCP 服务器', 'fixture-import']);
+  await settingsDialog.getByRole('button', { name: '保存设置', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.fixtureAgentSettings.mcpServers[0].headers.Authorization), 'Bearer fixture-secret');
+  assert.deepEqual(await page.evaluate(() => { const { name, transport, url, headers } = window.fixtureAgentSettings.mcpServers[1]; return { name, transport, url, headers }; }), { name: 'fixture-import', transport: 'http', url: 'https://import.fixture.invalid/mcp', headers: { Authorization: 'Bearer imported' } });
   await settingsDialog.evaluate(async (node) => {
     await Promise.all(
       node.getAnimations().map((animation) => animation.finished),
@@ -638,6 +849,7 @@ try {
   assert.equal(layout.rail, 188);
   assert.equal(layout.nav, 40);
   assert.equal(layout.header, 54);
+  await settingsDialog.getByRole('tab', { name: '个人中心', exact: true }).click();
   const center = page.getByRole("region", { name: "个人中心", exact: true });
   await center.getByText("测试账号", { exact: true }).waitFor();
   await center.getByText("¥12.34", { exact: true }).waitFor();
@@ -819,9 +1031,14 @@ try {
   await modelSettings
     .getByRole("textbox", { name: "API 地址", exact: true })
     .fill("https://gateway.invalid/prefix/v1");
-  await modelSettings
-    .getByRole("button", { name: "获取模型列表", exact: true })
-    .click();
+  await modelSettings.getByRole("button", { name: "添加模型", exact: true }).click();
+  await modelSettings.getByLabel("模型 ID 1", { exact: true }).last().fill("manual-default-test");
+  assert.equal(await modelSettings.getByLabel("上下文窗口 1", { exact: true }).last().inputValue(), "1000000");
+  assert.equal(await modelSettings.getByLabel("最大输出 Token 1", { exact: true }).last().inputValue(), "128000");
+  assert.equal(await modelSettings.getByLabel("折叠历史轮次 1", { exact: true }).last().isChecked(), false, "folding is disabled on newly added models");
+  assert.equal(await modelSettings.getByText("按服务商公布的模型额度填写", { exact: false }).count(), 0, "budget hint is removed");
+  await modelSettings.getByRole("button", { name: "移除模型 manual-default-test", exact: true }).last().click();
+  await modelSettings.getByRole("button", { name: "获取模型列表", exact: true }).click();
   const discovered = page.getByRole("dialog", {
     name: "选择要添加的模型",
     exact: true,
@@ -830,14 +1047,38 @@ try {
   await discovered
     .getByRole("button", { name: "添加所选", exact: true })
     .click();
-  await modelSettings
-    .locator("details > summary")
-    .filter({ hasText: "推理强度" })
-    .first()
-    .click();
-  await modelSettings
-    .getByRole("textbox", { name: "推理强度 1", exact: true })
-    .fill("low,high");
+  await modelSettings.getByLabel("折叠历史轮次 1", { exact: true }).last().check();
+  await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).click();
+  const reasoningDialog = page.getByRole('dialog', { name: '选择思考等级 1', exact: true });
+  await reasoningDialog.waitFor();
+  assert.deepEqual(await reasoningDialog.getByRole('checkbox').allTextContents(), ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  await reasoningDialog.getByRole('checkbox', { name: 'low', exact: true }).click();
+  await reasoningDialog.getByRole('searchbox', { name: '搜索思考等级', exact: true }).fill('high');
+  assert.deepEqual(await reasoningDialog.getByRole('checkbox').allTextContents(), ['high', 'xhigh']);
+  await reasoningDialog.getByRole('checkbox', { name: 'high', exact: true }).click();
+  await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).selectOption('high');
+  await reasoningDialog.getByRole('checkbox', { name: 'high', exact: true }).click();
+  assert.equal(await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).inputValue(), '', 'removing the default resets to automatic');
+  await reasoningDialog.getByRole('checkbox', { name: 'high', exact: true }).click();
+  await reasoningDialog.getByRole('searchbox', { name: '搜索思考等级', exact: true }).fill('');
+  await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).selectOption('low');
+  await page.screenshot({ path: path.join(screenshots, 'model-reasoning-options.png'), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await reasoningDialog.waitFor({ state: 'hidden' });
+  assert.equal(await settingsDialog.isVisible(), true, 'closing the level picker keeps settings open');
+  await modelSettings.locator('summary:visible').filter({ hasText: '自定义请求头' }).first().click();
+  await modelSettings.getByRole('button', { name: '添加请求头 1', exact: true }).click();
+  await modelSettings.getByLabel('请求头名称 1-1', { exact: true }).pressSequentially('X-Route-Fixture');
+  await modelSettings.getByLabel('请求头值 1-1', { exact: true }).fill('fixture-header-secret');
+  assert.equal(await modelSettings.getByLabel('请求头名称 1-1', { exact: true }).inputValue(), 'X-Route-Fixture', 'partial header names are retained while typing');
+  assert.equal(await modelSettings.getByLabel('请求头值 1-1', { exact: true }).getAttribute('type'), 'password');
+  await modelSettings.getByRole('button', { name: '添加请求头 1', exact: true }).click();
+  await modelSettings.getByLabel('请求头名称 1-2', { exact: true }).fill('x-route-fixture');
+  await modelSettings.getByLabel('请求头值 1-2', { exact: true }).fill('duplicate');
+  await modelSettings.getByRole('button', { name: '保存', exact: true }).click();
+  await modelSettings.getByRole('alert').filter({ hasText: '重复' }).waitFor();
+  await modelSettings.getByRole('button', { name: '删除请求头 1-2', exact: true }).click();
+  await page.screenshot({ path: path.join(screenshots, 'model-custom-headers.png'), animations: 'disabled' });
   await modelSettings
     .getByRole("button", { name: "保存", exact: true })
     .click();
@@ -854,6 +1095,28 @@ try {
         .getState()
         .profiles.find((p) => p.provider === "fixture-gateway").id,
   );
+  assert.equal(await page.evaluate(async () => JSON.stringify(await window.fixtureSettings.persist.getOptions().storage.getItem('eaicoding-settings')).includes('fixture-header-secret')), false, 'custom headers are encrypted before frontend persistence');
+  assert.equal(await page.evaluate(() => window.fixtureSavedProvider.models[0].headers), undefined, 'only encrypted headers reach the saved native profile');
+  await modelSettings.getByRole('button', { name: '编辑 测试中转', exact: true }).click();
+  assert.equal(await modelSettings.getByLabel('折叠历史轮次 1', { exact: true }).last().isChecked(), true, 'model fold switch survives save and reopen');
+  assert.equal(await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).textContent(), 'low → high');
+  await modelSettings.locator('summary:visible').filter({ hasText: '自定义请求头' }).first().click();
+  await modelSettings.getByLabel('请求头值 1-1', { exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('[aria-label="请求头值 1-1"]')?.value === 'fixture-header-secret');
+  await modelSettings.getByRole('combobox', { name: '思考等级 1', exact: true }).click();
+  assert.equal(await reasoningDialog.getByRole('combobox', { name: '默认思考等级 1', exact: true }).inputValue(), 'low', 'default reasoning level survives reopening the provider');
+  await page.setViewportSize({ width: 960, height: 600 });
+  // Repositioning runs in the resize handler and commits on a later React render.
+  await page.waitForFunction(element => {
+    const box = element.getBoundingClientRect();
+    return box.width > 0 && box.x >= 0 && box.y >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+  }, await reasoningDialog.elementHandle());
+  const pickerBounds = await reasoningDialog.boundingBox();
+  assert(pickerBounds.x >= 0 && pickerBounds.y >= 0 && pickerBounds.x + pickerBounds.width <= 960 && pickerBounds.y + pickerBounds.height <= 600, 'level picker stays within the narrow viewport');
+  await page.screenshot({ path: path.join(screenshots, 'model-reasoning-narrow.png'), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1366, height: 900 });
+  await modelSettings.getByRole('button', { name: '取消', exact: true }).click();
   await page.evaluate(async (id) => {
     await window.fixtureSettings.getState().selectModel(id, "fixture-coder");
     window.fixtureResolvedConfig = await window.fixtureSettings
@@ -864,10 +1127,12 @@ try {
     await page.evaluate(() => window.fixtureResolvedConfig.profileId),
     customId,
   );
+  assert.equal(await page.evaluate(() => window.fixtureResolvedConfig.foldHistoryForTurnLimit), true, 'effective model config resolves the saved fold switch');
   assert.equal(
     await page.evaluate(() => window.fixtureResolvedConfig.baseUrl),
     "https://gateway.invalid/prefix/v1",
   );
+  assert.equal(await page.evaluate(() => window.fixtureResolvedConfig.reasoningEffort), 'low');
   await page.keyboard.press("Escape");
   await settingsDialog.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "选择模型", exact: true }).click();
@@ -877,7 +1142,7 @@ try {
       .getByRole("menu", { name: "推理强度", exact: true })
       .getByRole("menuitemradio")
       .allTextContents(),
-    ["提供商默认", "低", "高"],
+    ["低", "高"],
   );
   await page.getByRole("menuitemradio", { name: "高", exact: true }).click();
   await page.getByRole("button", { name: "选择模型", exact: true }).click();
@@ -1065,7 +1330,7 @@ try {
     "switching tabs during a scan must not launch duplicates",
   );
   await page
-    .getByRole("textbox", { name: "安装目录", exact: true })
+    .getByRole("textbox", { name: "本地易语言目录（同步到随包环境）", exact: true })
     .fill("D:/fixture/new-environment");
   await page.evaluate(() => window.fixtureResolveEnv());
   await scanButton.waitFor();
@@ -1503,7 +1768,22 @@ try {
         bounds.y + bounds.height <= viewport.height,
       "model selector must stay visible",
     );
+    const meter = page.locator("button.harness-context-meter");
+    assert.equal(await meter.count(), 1, "composer shows one context meter");
+    assert.equal(
+      await meter.getAttribute("aria-label"),
+      "暂无上下文用量数据",
+      "a new session does not claim measured zero usage",
+    );
+    const meterBounds = await meter.boundingBox();
+    assert(
+      meterBounds &&
+        bounds &&
+        meterBounds.x + meterBounds.width <= bounds.x,
+      "context meter sits left of the model selector",
+    );
   }
+  await runContextMeterTests(page, screenshots);
   await input.focus();
   for (const target of [input, page.locator("[data-composer-card]")]) {
     const border = await target.evaluate((element) => ({
@@ -1617,6 +1897,8 @@ try {
     .getByRole("button", { name: "添加与快捷操作", exact: true })
     .click();
   await page.getByRole("menuitem").filter({ hasText: "添加文件" }).click();
+  await page.getByRole("button", { name: "生成窗口", exact: true }).click();
+  assert.equal(await page.getByRole("button", { name: "移除附件 示例.ec", exact: true }).count(), 1, "quick tasks must preserve attached files");
   await page
     .getByRole("button", { name: "移除附件 示例.ec", exact: true })
     .click();
@@ -1663,7 +1945,54 @@ try {
     assert(toolNames.includes(name), "automatic coding must provide " + name);
   assert.equal(await input.inputValue(), "");
   console.log(
-    "PASS compact autosizing at 960/1120/1280/1366px, aligned compact model menu, automatic tools, model persistence/keyboard, file actions and IME",
+  );
+  const standardTools = await page.evaluate(() => window.fixtureRequests[0].tools.map(tool => tool.function?.name ?? tool.name));
+  assert(standardTools.includes("save_text_file"), "the initial session mode includes project-writing tools");
+  await page.getByRole("button", { name: "新建任务", exact: true }).click();
+  await modelStatus.getByText("连接已验证", { exact: true }).waitFor();
+  const requestStart = await page.evaluate(() => window.fixtureRequests.length);
+  await inspectShortcut.click();
+  await draft.press("Enter");
+  await page.waitForFunction(start => window.fixtureRequests.length === start + 1, requestStart);
+  const projectCheckTools = await page.evaluate(() => window.fixtureRequests.at(-1).tools.map(tool => tool.function?.name ?? tool.name));
+  assert(!projectCheckTools.includes("save_text_file"), "the sent project check is read-only");
+  await readOnly.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "发送消息", exact: true }).waitFor();
+  await draft.fill("继续普通会话");
+  await draft.press("Enter");
+  await page.waitForFunction(start => window.fixtureRequests.length === start + 2, requestStart);
+  const restoredTools = await page.evaluate(() => window.fixtureRequests.at(-1).tools.map(tool => tool.function?.name ?? tool.name));
+  assert(restoredTools.includes("save_text_file"), "the next send restores the original session mode");
+  await page.getByRole("button", { name: "发送消息", exact: true }).waitFor();
+
+  const beforeRecovery = await page.evaluate(async () => {
+    const state = window.fixtureChat.getState();
+    const sessionId = state.activeSessionId;
+    const { messages } = state.sessions.find(session => session.id === sessionId);
+    const check = messages.find(message => message.agentTrace?.readOnlyCheck);
+    const latest = messages.at(-1).agentTrace;
+    state.setAgentTrace(sessionId, check.id, {
+      ...check.agentTrace, outcome: "aborted",
+      subagents: [{ name: "工程检查", parent: "main", status: "aborted", prompt: "只读核对工程依赖",
+        description: "检查依赖", startedAt: check.agentTrace.startedAt, toolCallCount: 0 }],
+    });
+    await window.fixtureExecution.writeExecutionSnapshot({
+      version: 1, sessionId, runId: "newer-run", goal: latest.goal, conversation: messages,
+      trace: { ...latest, outcome: "aborted" }, state: "interrupted", journal: {},
+    });
+    return window.fixtureRequests.length;
+  });
+  await page.getByRole("button", { name: "从执行检查点恢复", exact: true }).click();
+  await page.getByText("这条消息的执行检查点已被替换，无法恢复。", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.fixtureRequests.length), beforeRecovery, "a stale checkpoint must not start another task");
+  await page.evaluate(() => window.fixtureExecution.clearExecutionSnapshot(window.fixtureChat.getState().activeSessionId));
+  await page.getByRole("button", { name: "按当前状态恢复此子任务", exact: true }).click();
+  await page.waitForFunction(start => window.fixtureRequests.length === start + 1, beforeRecovery);
+  const recoveryTools = await page.evaluate(() => window.fixtureRequests.at(-1).tools.map(tool => tool.function?.name ?? tool.name));
+  assert(recoveryTools.includes("read_file") && !recoveryTools.includes("save_text_file"), "child recovery must inherit the read-only check");
+  await page.getByRole("button", { name: "发送消息", exact: true }).waitFor();
+  console.log(
+    "PASS compact autosizing at 960/1120/1280/1366px, aligned compact model menu, automatic tools, one-shot read-only project check, model persistence/keyboard, file actions and IME",
   );
   await page.evaluate(() => {
     window.fixtureStreamMode = true;
@@ -1682,16 +2011,12 @@ try {
       "用户在打招呼。\n\n用简短的中文回复，并说明可以继续编写易语言窗口。",
     ),
   );
-  const reasoningToggle = reply.locator(".assistant-reasoning-toggle");
+  const reasoningToggle = reply.locator(".dsh-reasoning-toggle");
   await reasoningToggle.waitFor();
-  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "upstream reasoning disclosure stays collapsed by default");
+  assert.equal(await reply.locator(".dsh-reasoning-body > *").count(), 0, "reasoning content mounts lazily inside a stable body container");
   assert.equal(
-    await reply.locator(".assistant-reasoning-body").count(),
-    0,
-    "reasoning stays lazy and collapsed by default",
-  );
-  assert.equal(
-    await reply.locator(".assistant-response").textContent(),
+    (await reply.locator(".assistant-response").allTextContents()).join(""),
     "",
     "reasoning must never paint into the answer",
   );
@@ -1701,17 +2026,18 @@ try {
     "reasoning replaces the generic waiting indicator",
   );
   await reasoningToggle.click();
-  await reply
-    .locator(".assistant-reasoning-body")
-    .getByText("用户在打招呼。", { exact: true })
-    .waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("用户在打招呼。"));
+  await reasoningToggle.click();
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await reply.locator(".dsh-reasoning-body").count(), 1, "folding retains the reasoning DOM");
+  assert.equal(await reply.locator(".dsh-reasoning-body").isVisible(), false);
   await page.evaluate(() =>
     window.fixtureEmitReasoning("\n\n等待用户提供具体需求。"),
   );
-  await reply
-    .locator(".assistant-reasoning-body")
-    .getByText("等待用户提供具体需求。", { exact: true })
-    .waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("等待用户提供具体需求。"));
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "new reasoning tokens preserve a manual fold");
+  await reasoningToggle.click();
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("等待用户提供具体需求。"));
   await page.screenshot({
     path: path.join(screenshots, "reasoning-streaming.png"),
     animations: "disabled",
@@ -1744,7 +2070,7 @@ try {
     1,
     "opening and closing settings must not stop a live model request",
   );
-  assert.equal(await reply.locator(".agent-trace-panel").count(), 0);
+  assert.equal(await reply.locator(".agent-tool-row").count(), 0, "a greeting must not invent tool activity");
   await page.screenshot({
     path: path.join(screenshots, "greeting-streaming.png"),
     fullPage: true,
@@ -1754,16 +2080,14 @@ try {
   await reply.getByRole("button", { name: "复制回复", exact: true }).waitFor();
   assert.equal(
     await reply
-      .locator(".assistant-reasoning-body")
+      .locator(".dsh-reasoning-body")
       .getByText("用户在打招呼。", { exact: true })
       .count(),
     1,
     "settling must preserve reasoning without duplication",
   );
-  assert.equal(
-    await reply.locator('.assistant-reasoning[data-running="true"]').count(),
-    0,
-  );
+  assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "settling folds reasoning automatically");
+  assert.equal(await reply.locator(".dsh-reasoning-body").isVisible(), false);
   const storedReasoning = await page.evaluate(() =>
     window.fixtureChat
       .getState()
@@ -1780,7 +2104,7 @@ try {
     /等待用户提供具体需求/,
   );
   assert.equal(await reply.locator(".assistant-activity").count(), 0);
-  assert.equal(await reply.locator(".agent-trace-panel").count(), 0);
+  assert.equal(await reply.locator(".agent-tool-row").count(), 0, "a greeting must not invent tool activity");
   await reply.getByRole("button", { name: "复制回复", exact: true }).click();
   assert.equal(
     await page.evaluate(() => navigator.clipboard.readText()),
@@ -1864,6 +2188,7 @@ try {
     1,
   );
   await input.press("Control+Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[aria-label="消息输入框"]')?.value === "");
   assert.equal(await input.inputValue(), "");
   await page.evaluate(async () => {
     await window.fixtureEmitToken("已经过时的答案");
@@ -1895,7 +2220,7 @@ try {
     window.fixtureQueueRequest = window.fixturePendingRequest.requestId;
     return window.fixtureEmitReasoning("VeryLongReasoningWithoutSpaces".repeat(400));
   });
-  const longReasoning = page.locator(".assistant-reasoning-toggle").last();
+  const longReasoning = page.locator(".dsh-reasoning-toggle").last();
   await longReasoning.waitFor();
   const assertChatWidth = async () => {
     const widths = await page.evaluate(() => {
@@ -1937,6 +2262,7 @@ try {
   await queueDock.getByRole("button", { name: "保存排队消息", exact: true }).click();
   await queueDock.getByRole("button", { name: "取消排队消息", exact: true }).nth(2).click();
   await queueDock.getByRole("button", { name: "插话发送排队消息", exact: true }).nth(1).click();
+  await page.waitForFunction(() => document.querySelectorAll("[data-queue-dock] .composer-queue-row").length === 1);
   assert.equal(await queueDock.locator(".composer-queue-row").count(), 1, "only the clicked row is steered");
   assert.match(await queueDock.textContent(), /你好呀/);
   await page.evaluate(async () => {
@@ -2159,6 +2485,7 @@ try {
       content: "",
       isStreaming: true,
     });
+    window.fixtureLongCodeMessage = id;
     const viewport = document.querySelector(
       ".chat-message-scroll [data-radix-scroll-area-viewport]",
     );
@@ -2178,26 +2505,22 @@ try {
       { length: 35 },
       (_, i) => "const value" + i + ' = "窗口与事件处理";',
     ).join("\n");
-    let firstPre, firstLine;
     for (let i = 0; i < 12; i++) {
       code += "\nconst appended" + i + " = " + i + ";";
       state.updateMessage(sid, id, {
         content: "代码示例：\n\n```javascript\n" + code + "\n```",
       });
       await new Promise((resolve) => setTimeout(resolve, 240));
-      const response = document.querySelectorAll(".assistant-response");
-      const pre = response[response.length - 1].querySelector("pre");
-      if (i === 0) {
-        firstPre = pre;
-        firstLine = pre.querySelector(".line");
-      } else if (pre !== firstPre || pre.querySelector(".line") !== firstLine)
-        throw new Error("streaming highlighting replaced existing code lines");
+      const message = [...document.querySelectorAll("[data-message-id]")]
+        .find(element => element.getAttribute("data-message-id") === id);
+      if (!message?.textContent.includes("const appended" + i + " = " + i + ";"))
+        throw new Error("streaming text did not update");
+      if (message.querySelector(".assistant-response pre"))
+        throw new Error("streaming Markdown rendered before the message settled");
     }
-    state.updateMessage(sid, id, { isStreaming: false });
-    await new Promise((resolve) => setTimeout(resolve, 300));
     measuring = false;
     cancelAnimationFrame(frame);
-    return {
+    const streaming = {
       backwards: samples.filter(
         (sample, i) => i > 3 && sample.top < samples[i - 1].top - 1,
       ).length,
@@ -2206,6 +2529,15 @@ try {
       ).length,
       maxGap: Math.max(...samples.slice(4).map((sample) => sample.gap)),
     };
+    state.updateMessage(sid, id, { isStreaming: false });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const settledGap = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    return { ...streaming, settledGap };
+  });
+  await page.waitForFunction(() => {
+    const message = [...document.querySelectorAll("[data-message-id]")]
+      .find(element => element.getAttribute("data-message-id") === window.fixtureLongCodeMessage);
+    return message?.querySelectorAll(".assistant-response .source-card pre .line").length === 47;
   });
   assert.equal(
     streamLayout.backwards,
@@ -2222,6 +2554,7 @@ try {
     "the displayed frame must already follow the new line: " +
       JSON.stringify(streamLayout),
   );
+  assert(streamLayout.settledGap <= 1, "settled Markdown conversion must retain bottom follow: " + JSON.stringify(streamLayout));
   await viewport.evaluate((element) => {
     element.dispatchEvent(
       new WheelEvent("wheel", { deltaY: -24, bubbles: true }),
@@ -2260,6 +2593,30 @@ try {
     "PASS streaming code: stable DOM and heights, pre-paint bottom alignment, small upward scroll retains reading position " +
       JSON.stringify(streamLayout),
   );
+  const scrollSession = await page.evaluate(() => window.fixtureChat.getState().activeSessionId);
+  await viewport.evaluate(element => { element.scrollTop = 100; });
+  await page.getByRole("button", { name: "回到最新", exact: true }).waitFor();
+  const switchedSession = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const sid = state.createSession("独立滚动夹具");
+    state.appendMessage(sid, { role: "assistant", content: Array.from({ length: 80 }, (_, i) => "新会话滚动段落 " + i).join("\n\n") });
+    return sid;
+  });
+  await page.waitForFunction(() => { const v = document.querySelector(".chat-message-scroll [data-radix-scroll-area-viewport]"); return v && v.scrollHeight > v.clientHeight && v.scrollHeight - v.clientHeight - v.scrollTop <= 1; });
+  assert.equal(await page.getByRole("button", { name: "回到最新", exact: true }).count(), 0, "a new session resets the previous session reading lock");
+  await page.evaluate(sid => {
+    const state = window.fixtureChat.getState();
+    const message = state.sessions.find(session => session.id === sid).messages.at(-1);
+    state.updateMessage(sid, message.id, { content: message.content + "\n\n后台会话新增内容".repeat(20) });
+  }, scrollSession);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByText("后台会话新增内容", { exact: true }).count(), 0, "background content must not paint into the active session");
+  assert(await viewport.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 1));
+  await page.evaluate(sid => window.fixtureChat.getState().setActiveSession(sid), scrollSession);
+  await page.waitForFunction(() => { const v = document.querySelector(".chat-message-scroll [data-radix-scroll-area-viewport]"); return v && v.scrollHeight - v.clientHeight - v.scrollTop <= 1; });
+  assert.equal(await page.getByText("新会话滚动段落 79", { exact: true }).count(), 0);
+  await page.evaluate(sid => window.fixtureChat.getState().deleteSession(sid), switchedSession);
+  console.log("PASS per-session scroll reset, background output isolation and resumed tail following after session switches");
   const protocolExample =
     '下面是 JSON 协议示例：\n```json\n{"thought":"这是字段示例","tool_calls":[{"name":"save_text_file"}]}\n```';
   await page.evaluate((content) => {
@@ -2275,6 +2632,146 @@ try {
     await page.locator(".source-card").last().textContent(),
     /save_text_file/,
   );
+
+  const largeHistory = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const original = state.activeSessionId;
+    const sessionId = state.createSession("长会话分页夹具");
+    for (let index = 0; index < 281; index++) state.appendMessage(sessionId, { role: "assistant", content: "HISTORY_ROW_" + index });
+    return { original, sessionId };
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".assistant-message-content").length === 140);
+  await page.waitForFunction(() => { const element = document.querySelector(".chat-message-scroll [data-radix-scroll-area-viewport]"); return element && element.scrollHeight - element.clientHeight - element.scrollTop <= 1; });
+  assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 0);
+  assert.equal(await page.getByText("HISTORY_ROW_141", { exact: true }).count(), 1);
+  const earlier = page.getByRole("button", { name: /^加载更早的消息/ });
+  assert.match(await earlier.textContent(), /还有 141 条/);
+  const historyGeometry = [];
+  for (const batch of [{ anchor: 141, count: 280 }, { anchor: 1, count: 281 }]) {
+    await viewport.evaluate(element => { element.scrollTop = 0; });
+    await page.getByRole("button", { name: "回到最新", exact: true }).waitFor();
+    const anchor = page.getByText("HISTORY_ROW_" + batch.anchor, { exact: true });
+    // The 280ms message-enter transform must settle before measuring an anchor.
+    await anchor.evaluate(async node => { const message = node.closest(".message-enter"); if (message) await Promise.all(message.getAnimations().map(animation => animation.finished)); });
+    const before = await anchor.boundingBox();
+    const beforeViewport = await viewport.evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight, client: element.clientHeight }));
+    await earlier.click();
+    await page.waitForFunction(count => document.querySelectorAll(".assistant-message-content").length === count, batch.count);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const after = await anchor.boundingBox();
+    const afterViewport = await viewport.evaluate(element => ({ top: element.scrollTop, height: element.scrollHeight, client: element.clientHeight }));
+    assert(before && after && Math.abs(after.y - before.y) <= 2, "loading earlier messages preserves the existing message viewport position " + JSON.stringify({ batch, before, after, beforeViewport, afterViewport }));
+    historyGeometry.push({ count: batch.count, beforeY: before.y, afterY: after.y, beforeViewport, afterViewport });
+  }
+  assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 1, "the oldest message is reachable");
+  assert.equal(await earlier.count(), 0, "the history control disappears after all messages are loaded");
+  await page.screenshot({ path: path.join(screenshots, "dsh-history-expanded.png"), animations: "disabled" });
+  await page.evaluate(({ original }) => window.fixtureChat.getState().setActiveSession(original), largeHistory);
+  await page.evaluate(({ sessionId }) => window.fixtureChat.getState().setActiveSession(sessionId), largeHistory);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant-message-content").length === 140);
+  assert.equal(await page.getByText("HISTORY_ROW_0", { exact: true }).count(), 0, "returning to the session resets its history window to 140 messages");
+  assert.match(await earlier.textContent(), /还有 141 条/);
+  await page.evaluate(({ original, sessionId }) => { const state = window.fixtureChat.getState(); state.setActiveSession(original); state.deleteSession(sessionId); }, largeHistory);
+  console.log("PASS 281-message history: 140 initial, 280/281 after prepend, stable viewport anchor, oldest content reachable and reset on session switch " + JSON.stringify(historyGeometry));
+
+  // A second browser page must reconstruct exactly the same visible steps from IndexedDB.
+  const dshFixture = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const original = state.activeSessionId;
+    const sessionId = state.createSession("DSH chronological fixture");
+    state.appendMessage(sessionId, { role: "system", content: "INTERNAL_SYSTEM_ONLY" });
+    state.appendMessage(sessionId, { role: "user", contextOrigin: "runtime", content: "用户也可能发送相同的交接正文" });
+    state.appendMessage(sessionId, { role: "tool", content: "INTERNAL_TOOL_ONLY" });
+    state.appendMessage(sessionId, { role: "user", content: "用户也可能发送相同的交接正文" });
+    const step = (index, reasoningContent, assistantText, id) => ({
+      index, reasoningContent, assistantText, startedAt: index, endedAt: index + 1, finishReason: "tool_call",
+      toolCalls: [{ id, name: "read_file", arguments: { file_path: "D:/fixture/" + id + ".txt" } }],
+      toolResults: [{ toolCallId: id, toolName: "read_file", ok: true, durationMs: 1, content: { path: "D:/fixture/" + id + ".txt", content: "fixture " + id } }],
+    });
+    window.fixtureDshStep = step;
+    window.fixtureDshTrace = { goal: "DSH order", startedAt: 1, toolCallCount: 1, outcome: "max_steps", finalAnswer: "", steps: [step(1, "DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE")] };
+    const messageId = state.appendMessage(sessionId, { role: "assistant", content: "DSH_BODY_TWO", reasoningContent: "DSH_REASON_TWO", isStreaming: true, agentTrace: window.fixtureDshTrace });
+    return { original, sessionId, messageId };
+  });
+  const chronological = page.locator(".dsh-assistant-flow").last();
+  await chronological.getByText("DSH_BODY_TWO", { exact: true }).waitFor();
+  assert.equal(await page.getByText("INTERNAL_SYSTEM_ONLY", { exact: true }).count(), 0);
+  assert.equal(await page.getByText("INTERNAL_TOOL_ONLY", { exact: true }).count(), 0);
+  assert.equal(await page.locator(".user-message-content").filter({ hasText: "用户也可能发送相同的交接正文" }).count(), 1, "runtime-origin user handoffs stay hidden while real user text remains visible");
+  async function assertChronology(flow, markers) {
+    const text = await flow.locator(".dsh-reasoning-body, .assistant-response, .agent-tool-line").evaluateAll(nodes => nodes.filter(node => !nodes.some(other => other !== node && other.contains(node))).map(node => node.textContent).join("\n"));
+    let previous = -1;
+    for (const marker of markers) {
+      assert.equal(text.split(marker).length - 1, 1, marker + " must render exactly once");
+      const position = text.indexOf(marker);
+      assert(position > previous, marker + " must follow the preceding step content");
+      previous = position;
+    }
+  }
+  await expandReasoning(chronological);
+  await assertChronology(chronological, ["DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE.txt", "DSH_REASON_TWO", "DSH_BODY_TWO"]);
+  const liveProcess = chronological.locator(".dsh-process-title").last();
+  assert.equal(await liveProcess.getAttribute("aria-expanded"), "true");
+  await liveProcess.click();
+  await page.evaluate(({ sessionId, messageId }) => {
+    window.fixtureChat.getState().updateMessage(sessionId, messageId, { reasoningContent: "DSH_REASON_TWO continued" });
+  }, dshFixture);
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("continued"));
+  assert.equal(await liveProcess.getAttribute("aria-expanded"), "false", "live updates preserve a manually collapsed process");
+  await liveProcess.click();
+  await page.evaluate(({ sessionId, messageId }) => {
+    const trace = structuredClone(window.fixtureDshTrace);
+    trace.steps.push(window.fixtureDshStep(2, "DSH_REASON_TWO continued", "DSH_BODY_TWO", "DSH_TOOL_TWO"));
+    trace.steps[1].toolResults = []; trace.toolCallCount = 2; window.fixtureDshTrace = trace;
+    window.fixtureChat.getState().updateMessage(sessionId, messageId, { content: "", reasoningContent: "", agentTrace: trace, activeToolCallId: "DSH_TOOL_TWO" });
+  }, dshFixture);
+  await chronological.locator('.agent-tool-row[data-state="running"]').waitFor();
+  await expandReasoning(chronological);
+  await assertChronology(chronological, ["DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE.txt", "DSH_REASON_TWO", "DSH_BODY_TWO", "DSH_TOOL_TWO.txt"]);
+  await page.screenshot({ path: path.join(screenshots, "dsh-chronology-live.png"), animations: "disabled" });
+  await page.evaluate(({ sessionId, messageId }) => {
+    const trace = structuredClone(window.fixtureDshTrace);
+    trace.steps[1] = window.fixtureDshStep(2, "DSH_REASON_TWO continued", "DSH_BODY_TWO", "DSH_TOOL_TWO");
+    trace.steps.push({ index: 3, reasoningContent: "DSH_REASON_FINAL", assistantText: "DSH_FINAL_ANSWER", toolCalls: [], toolResults: [], startedAt: 4, endedAt: 5, finishReason: "answer" });
+    trace.finalAnswer = "DSH_FINAL_ANSWER"; trace.outcome = "answer"; trace.endedAt = 5;
+    window.fixtureChat.getState().updateMessage(sessionId, messageId, { content: "DSH_FINAL_ANSWER", reasoningContent: "DSH_REASON_FINAL", agentTrace: trace, activeToolCallId: undefined, isStreaming: false });
+  }, dshFixture);
+  const chronologyMarkers = ["DSH_REASON_ONE", "DSH_BODY_ONE", "DSH_TOOL_ONE.txt", "DSH_REASON_TWO", "DSH_BODY_TWO", "DSH_TOOL_TWO.txt", "DSH_REASON_FINAL", "DSH_FINAL_ANSWER"];
+  await chronological.getByText("DSH_FINAL_ANSWER", { exact: true }).waitFor();
+  assert((await chronological.locator(".dsh-process-title").evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-expanded")))).every(value => value === "false"), "all completed process groups collapse");
+  await expandProcesses(chronological);
+  await expandReasoning(chronological);
+  await assertChronology(chronological, chronologyMarkers);
+  const processCount = await chronological.locator(".dsh-process-title").count();
+  assert(processCount >= 2, "body boundaries create independent process groups");
+  await chronological.locator(".dsh-process-title").first().click();
+  assert.equal(await chronological.locator('.dsh-process-title[aria-expanded="true"]').count(), processCount - 1, "collapsing one group does not fold the others");
+  assert.equal(await chronological.locator("[data-step-process-content]").getByText("DSH_FINAL_ANSWER", { exact: true }).count(), 0);
+  assert.equal(await chronological.locator(".assistant-response").getByText("DSH_FINAL_ANSWER", { exact: true }).count(), 1);
+  await page.evaluate(() => window.fixtureFlushChat());
+  const historyPage = await context.newPage();
+  historyPage.on("pageerror", error => errors.push("history: " + error.message));
+  try {
+    await historyPage.goto(`http://127.0.0.1:${server.address().port}/`);
+    await historyPage.waitForFunction(() => Boolean(window.fixtureChat && window.fixtureAccountStore));
+    await historyPage.evaluate(sessionId => {
+      window.fixtureAccountView = { ...window.fixtureAccountView, signedIn: true, phase: "signed-in", name: "History fixture" };
+      window.fixtureAccountStore.setState({ view: window.fixtureAccountView });
+      window.fixtureChat.getState().setActiveSession(sessionId);
+    }, dshFixture.sessionId);
+    const restored = historyPage.locator(".dsh-assistant-flow").last();
+    await restored.getByText("DSH_FINAL_ANSWER", { exact: true }).waitFor();
+    await expandProcesses(restored);
+    await expandReasoning(restored);
+    await assertChronology(restored, chronologyMarkers);
+    assert.equal(await restored.locator(".agent-tool-row").count(), 2);
+    assert.equal(await historyPage.locator(".user-message-content").filter({ hasText: "用户也可能发送相同的交接正文" }).count(), 1);
+    assert.equal(await historyPage.getByText("INTERNAL_SYSTEM_ONLY", { exact: true }).count(), 0);
+    assert.equal(await historyPage.getByText("INTERNAL_TOOL_ONLY", { exact: true }).count(), 0);
+    await historyPage.screenshot({ path: path.join(screenshots, "dsh-history-reloaded.png"), animations: "disabled" });
+  } finally { await historyPage.close(); }
+  await page.evaluate(({ original }) => window.fixtureChat.getState().setActiveSession(original), dshFixture);
+  console.log("PASS DSH step reasoning/body/tool order, live-to-trace deduplication, independent folds, actual page reload and internal-handoff projection");
 
   await page.getByRole("button", { name: "新建任务", exact: true }).click();
   await page.getByRole("button", { name: "选择模型", exact: true }).click();
@@ -2338,13 +2835,11 @@ try {
       },
     });
   }, source);
-  const tracePanel = page.locator(".agent-trace-panel").last();
-  assert.equal(
-    await tracePanel.locator(".agent-step").count(),
-    0,
-    "tools stay compact until expanded",
-  );
-  await tracePanel.getByRole("button").first().click();
+  const tracePanel = page.locator(".dsh-assistant-flow").filter({ has: page.locator(".agent-tool-row") }).last();
+  assert.equal(await tracePanel.locator(".dsh-process-title").getAttribute("aria-expanded"), "false");
+  assert.equal(await tracePanel.locator(".agent-tool-row:visible").count(), 0, "tools stay compact until expanded");
+  assert.equal(await tracePanel.locator(".agent-tool-row").count(), 1, "folding retains tool DOM");
+  await tracePanel.locator(".dsh-process-title").click();
   assert.match(
     await tracePanel.locator(".agent-tool-line").textContent(),
     /查询精易模块.*窗口 按钮 事件/,
@@ -2352,7 +2847,10 @@ try {
   assert.equal(await tracePanel.locator(".agent-tool-details").count(), 0);
   await tracePanel.locator(".agent-tool-toggle").click();
   assert.equal(await tracePanel.locator(".agent-tool-details").count(), 1);
-  await tracePanel.getByRole("button").first().click();
+  const retainedTool = await tracePanel.locator(".agent-tool-row").elementHandle();
+  await tracePanel.locator(".dsh-process-title").click();
+  assert.equal(await tracePanel.locator(".agent-tool-row").evaluate((node, original) => node === original, retainedTool), true, "folding preserves expanded tool state and DOM");
+  assert.equal(await tracePanel.locator(".agent-tool-details").isVisible(), false);
   console.log(
     "PASS native JSON examples stay intact and compact tool activity expands to readable arguments and details",
   );
@@ -2475,10 +2973,10 @@ try {
       .sessions.find((s) => s.id === state.activeSessionId)
       .messages.at(-1).id;
   });
-  const executionPanel = page.locator(".agent-trace-panel").last();
+  const executionPanel = page.locator(".dsh-assistant-flow").filter({ has: page.locator(".agent-tool-row") }).last();
   assert.equal(
     await executionPanel
-      .locator(".agent-process-toggle")
+      .locator(".dsh-process-title")
       .getAttribute("aria-expanded"),
     "true",
   );
@@ -2542,13 +3040,13 @@ try {
       trace = structuredClone(window.fixtureComplexTrace),
       now = Date.now();
     window.fixtureLayoutPath =
-      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/窗口/_启动窗口.form.json";
+      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/src/_启动窗口.xml";
     window.fixtureCodePath =
-      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/代码/窗口程序集_启动窗口.form.e.txt";
-    window.fixtureJsonFirst = '{\n  "title": "登录窗口",\n  "controls": [\n';
+      "C:/Users/Administrator/AppData/Local/com.eaicoding.desktop/generated-ecode/gui-example/src/窗口程序集_启动窗口.txt";
+    window.fixtureXmlFirst = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<窗口 名称=\"_启动窗口\" 左边=\"100\" 顶边=\"100\" 宽度=\"480\" 高度=\"320\" 标题=\"登录窗口\">\n  <!-- 登录控件 -->\n";
     window.fixtureReadResponse = {
-      content: '    { "type": "按钮", "text": "登录" }\n  ]\n}',
-      start_char: window.fixtureJsonFirst.length,
+      content: "  <按钮 名称=\"按钮1\" 左边=\"20\" 顶边=\"40\" 宽度=\"100\" 高度=\"30\" 标题=\"登录\" />\n</窗口>",
+      start_char: window.fixtureXmlFirst.length,
       start_line: 4,
       truncated: false,
       next_start_char: null,
@@ -2562,7 +3060,9 @@ try {
       content: {
         success: true,
         output_path: "D:/fixture/登录窗口.e",
-        layout_path: window.fixtureLayoutPath,
+        layout_path: window.fixtureLayoutPath.replace('/src/_启动窗口.xml', '/gui-layout.json'),
+        ecode_dir: window.fixtureLayoutPath.split('/src/')[0],
+        files: [window.fixtureLayoutPath, window.fixtureCodePath],
       },
     });
     trace.steps.push({
@@ -2612,12 +3112,12 @@ try {
           durationMs: 19,
           content: {
             path: window.fixtureLayoutPath,
-            content: window.fixtureJsonFirst,
+            content: window.fixtureXmlFirst,
             encoding: "utf-8",
             truncated: true,
             start_line: 1,
             start_char: 0,
-            next_start_char: window.fixtureJsonFirst.length,
+            next_start_char: window.fixtureXmlFirst.length,
             code_hash: "fixture-layout-v1",
           },
         },
@@ -2638,11 +3138,11 @@ try {
   assert.equal(await executionPanel.locator(".agent-tool-row").count(), 5);
   await executionPanel
     .locator(".agent-tool-file")
-    .filter({ hasText: "_启动窗口.form.json" })
+    .filter({ hasText: "_启动窗口.xml" })
     .click();
   const pane = page.getByRole("complementary", { name: "文件预览" });
   await pane.waitFor();
-  assert.match(await pane.locator(".source-language").textContent(), /json/);
+  assert.match(await pane.locator(".source-language").textContent(), /xml/);
   await page.evaluate(() => {
     window.fixtureReadResponse.code_hash = "fixture-layout-v2";
   });
@@ -2652,7 +3152,7 @@ try {
     !(await pane
       .locator(".source-body")
       .textContent()
-      .then((text) => text.includes('"按钮"'))),
+      .then((text) => text.includes("<按钮"))),
     "pages from different file revisions must never be concatenated",
   );
   await page.evaluate(() => {
@@ -2668,7 +3168,7 @@ try {
   );
   assert.equal(
     await page.evaluate(() => window.fixtureReads.at(-1).startChar),
-    await page.evaluate(() => window.fixtureJsonFirst.length),
+    await page.evaluate(() => window.fixtureXmlFirst.length),
   );
   await page.evaluate(() => {
     window.fixtureReadFailure = true;
@@ -2684,16 +3184,17 @@ try {
     window.fixtureReadFailure = false;
     window.fixtureReadResponse = {
       ...window.fixtureReadResponse,
-      content: window.fixtureJsonFirst + window.fixtureReadResponse.content,
+      content: window.fixtureXmlFirst + window.fixtureReadResponse.content,
       start_char: 0,
       start_line: 1,
     };
   });
+  assert.equal(await page.locator(".workspace-pane").count(), 1, "switching sessions retains exactly one workspace panel");
   await pane.getByRole("button", { name: "重试", exact: true }).click();
   await pane.getByRole("alert").waitFor({ state: "detached" });
   await executionPanel
     .locator(".agent-tool-file")
-    .filter({ hasText: "窗口程序集_启动窗口.form.e.txt" })
+    .filter({ hasText: "窗口程序集_启动窗口.txt" })
     .click();
   assert.equal(await pane.getByRole("tab").count(), 2);
   const documentBody = pane.locator(".document-body");
@@ -2708,7 +3209,7 @@ try {
   await settingsDialog.waitFor({ state: "hidden" });
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "窗口程序集_启动窗口.form.e.txt",
+    "窗口程序集_启动窗口.txt",
     "settings must preserve the active document",
   );
   assert(
@@ -2719,14 +3220,14 @@ try {
     "settings must preserve the document reading position",
   );
   await pane
-    .getByRole("tab", { name: "_启动窗口.form.json", exact: true })
+    .getByRole("tab", { name: "_启动窗口.xml", exact: true })
     .click();
   await pane
-    .getByRole("tab", { name: "_启动窗口.form.json", exact: true })
+    .getByRole("tab", { name: "_启动窗口.xml", exact: true })
     .press("ArrowRight");
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "窗口程序集_启动窗口.form.e.txt",
+    "窗口程序集_启动窗口.txt",
   );
   assert.equal(
     await pane
@@ -2737,10 +3238,10 @@ try {
   await pane.getByRole("tab", { selected: true }).press("Home");
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "_启动窗口.form.json",
+    "_启动窗口.xml",
   );
   await pane
-    .getByRole("tab", { name: "窗口程序集_启动窗口.form.e.txt", exact: true })
+    .getByRole("tab", { name: "窗口程序集_启动窗口.txt", exact: true })
     .click();
   assert(
     Math.abs(
@@ -2750,7 +3251,7 @@ try {
     "each tab must restore its reading position",
   );
   await pane
-    .getByRole("tab", { name: "_启动窗口.form.json", exact: true })
+    .getByRole("tab", { name: "_启动窗口.xml", exact: true })
     .click();
   await page.evaluate(() => {
     const state = window.fixtureChat.getState(),
@@ -2760,7 +3261,14 @@ try {
       toolName: "compile_efile",
       ok: true,
       durationMs: 400,
-      content: { success: true, output_path: "D:/fixture/登录窗口.exe" },
+      content: {
+        success: true,
+        source_path: "D:/fixture/登录窗口.e",
+        input_sha256: "1".repeat(64),
+        output_path: "D:/fixture/登录窗口.exe",
+        output_sha256: "2".repeat(64),
+        module_paths_used: ["D:/fixture/精易模块.ec"],
+      },
     });
     trace.steps.push({
       index: 3,
@@ -2782,31 +3290,54 @@ try {
       activeToolCallId: undefined,
     });
   });
-  assert.equal(
-    await executionPanel
-      .locator(".agent-process-toggle")
-      .getAttribute("aria-expanded"),
-    "false",
-    "settled process collapses",
-  );
+  assert.deepEqual(await executionPanel.locator(".dsh-process-title").evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-expanded"))), ["false", "false"], "each settled process collapses");
   assert.equal(
     await page.locator(".agent-artifacts button").count(),
     2,
     ".e and .exe stay directly accessible",
   );
+  assert.match(await page.locator(".agent-verification-receipt").textContent(), /最近一次构建成功/);
+  const verificationReceipt = page.locator(".agent-verification-receipt");
+  assert.match(await verificationReceipt.textContent(), /源哈希 111111111111/);
+  assert.match(await verificationReceipt.textContent(), /产物哈希 222222222222/);
+  assert.match(await verificationReceipt.textContent(), /模块 精易模块\.ec/);
+  assert.equal(await verificationReceipt.getByText("源哈希 111111111111", { exact: true }).getAttribute("title"),
+    `实际送交 ECL 编译的 .e 文件 SHA-256：${"1".repeat(64)}`);
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
-    "_启动窗口.form.json",
+    "_启动窗口.xml",
     "finishing must not switch the selected file",
   );
-  await executionPanel.locator(".agent-process-toggle").click();
+  await expandProcesses(executionPanel);
   assert.equal(
-    await executionPanel
+    await executionPanel.locator("[data-step-process-content]")
       .getByText("窗口和事件代码已完成，编译通过。", { exact: true })
       .count(),
     0,
     "final answer must not be duplicated inside the process",
   );
+  // An unrelated project stopped at preflight. Its original input was not sent to ECL.
+  await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const trace = structuredClone(window.fixtureComplexTrace);
+    const name = "finish_project_closed_loop";
+    trace.steps.push({
+      index: 4, assistantText: "", startedAt: Date.now(), endedAt: Date.now(), finishReason: "tool_call",
+      toolCalls: [{ id: "preflight", name, arguments: { ecode_dir: "D:/fixture/订单.ecode" } }],
+      toolResults: [{
+        toolCallId: "preflight", toolName: name, ok: true, durationMs: 1,
+        content: { stage: "preflight", success: false, build: null, source_path: "D:/fixture/未送编.e" },
+      }],
+    });
+    state.updateMessage(state.activeSessionId, window.fixtureComplexId, { agentTrace: trace });
+  });
+  const preflightRow = verificationReceipt.getByRole("group", { name: "D:/fixture/订单.ecode" });
+  await preflightRow.waitFor();
+  assert.match(await preflightRow.textContent(), /预检失败，未回包、未编译/);
+  assert.doesNotMatch(await preflightRow.textContent(), /编译源|最近一次构建成功/);
+  const compiledRow = verificationReceipt.getByRole("group", { name: "D:/fixture/登录窗口.e" });
+  assert.match(await compiledRow.textContent(), /最近一次构建成功/);
+  assert.match(await compiledRow.textContent(), /源哈希 111111111111/);
   // A second edit of a previously read path must invalidate its disk cache.
   for (const edit of [1, 2]) {
     await page.evaluate((edit) => {
@@ -2838,10 +3369,7 @@ try {
       });
       trace.toolCallCount++;
       window.fixtureReadResponse = {
-        content: JSON.stringify({
-          title: "最新窗口版本 " + edit,
-          controls: [],
-        }),
+        content: "<?xml version=\"1.0\" encoding=\"utf-8\"?><窗口 名称=\"_启动窗口\" 标题=\"最新窗口版本 " + edit + "\" />",
         start_char: 0,
         start_line: 1,
         truncated: false,
@@ -2861,14 +3389,15 @@ try {
       0,
     );
   }
-  assert.match(
-    await executionPanel.locator(".agent-process-summary").textContent(),
-    /7 次工具调用/,
-  );
+  assert.equal(await executionPanel.locator(".agent-tool-row").count(), 7, "all seven tool calls remain present across the independent process groups");
+  assert.equal(await executionPanel.locator(".assistant-response").getByText("窗口和事件代码已完成，编译通过。", { exact: true }).count(), 1, "later tool-only steps must not duplicate the persisted final-answer projection");
+  const editProcessTitle = await executionPanel.locator(".dsh-process-title").last().textContent();
+  assert.match(editProcessTitle, /已修改文件/, "apply_search_replace belongs to the edit process category");
+  assert.doesNotMatch(editProcessTitle, /已检索/, "editing must not be classified as a search operation");
   assert.equal(
     await executionPanel
       .locator(".agent-tool-file")
-      .filter({ hasText: "_启动窗口.form.json" })
+      .filter({ hasText: "_启动窗口.xml" })
       .count(),
     3,
     "each edit must expose its file alongside reads",
@@ -3113,16 +3642,8 @@ try {
         ?.isStreaming === false
     );
   });
-  await executionPanel
-    .locator(".agent-process-toggle")
-    .filter({ hasText: "已停止" })
-    .waitFor();
-  if (
-    (await executionPanel
-      .locator(".agent-process-toggle")
-      .getAttribute("aria-expanded")) === "false"
-  )
-    await executionPanel.locator(".agent-process-toggle").click();
+  await executionPanel.locator('.agent-tool-row[data-state="stopped"]').waitFor({ state: "attached" });
+  await expandProcesses(executionPanel);
   assert.equal(
     await executionPanel.locator('[data-state="running"]').count(),
     0,
@@ -3342,6 +3863,17 @@ try {
   console.log(
     "PASS conversation rename/export/copy fallback, workspace persistence/files/errors, terminal lifecycle and native browser visibility contracts",
   );
+  await workbench.getByRole("button", { name: "工程概览", exact: true }).click();
+  const overview = workbench.getByRole("region", { name: "工程概览" });
+  await overview.getByRole("button", { name: "刷新工程概览" }).click();
+  await overview.getByText(/影响关系范围受限.*模块源码已跳过/).waitFor();
+  const list = overview.locator(".overview-content");
+  assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === "auto"), "long project maps scroll inside the workspace");
+  await overview.getByRole("button", { name: "提交 → 订单.epl:42" }).click();
+  await workbench.getByRole("tab", { name: "代码", selected: true }).waitFor();
+  await page.waitForFunction(() => window.fixtureReads.some(r => r.filePath.endsWith("/订单.epl") && r.startLine === 42 && r.startChar === null));
+  await workbench.getByRole("tab", { name: "开始", exact: true }).click();
+  console.log("PASS project overview coverage, scrolling and handler line navigation");
   await page.evaluate(() => {
     window.fixtureStreamMode = true;
     window.fixturePendingRequest = null;
@@ -3487,13 +4019,56 @@ try {
   console.log(
     "PASS provider-only welcome, automatic model activation and truthful signed-out personal center",
   );
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await settingsDialog.waitFor({ state: "hidden" });
+  const workspaceGroups = await page.evaluate(() =>
+    [
+      ...new Set(
+        window.fixtureChat
+          .getState()
+          .sessions.map((session) => session.workspacePath)
+          .filter(Boolean),
+      ),
+    ].map((path) => ({ path, name: path.split(/[\\/]/).pop() })),
+  );
+  assert(workspaceGroups.length > 0, "fixture keeps a workspace group");
+  const targetGroup = workspaceGroups[0];
+  const addSession = page.getByRole("button", {
+    name: `在 ${targetGroup.name} 中新建任务`,
+    exact: true,
+  });
+  assert.equal(await addSession.count(), 1, "workspace header exposes an add-session action");
+  await addSession.click();
+  const createdSession = await page.evaluate(() => {
+    const state = window.fixtureChat.getState();
+    const active = state.sessions.find((session) => session.id === state.activeSessionId);
+    return { title: active?.title, workspace: active?.workspacePath };
+  });
+  assert.equal(createdSession.title, "新编程任务");
+  assert.equal(createdSession.workspace, targetGroup.path, "new task joins the workspace folder");
+  console.log("PASS workspace header creates a new task inside that folder");
+  await runWorkflowUiTests({ context, origin: `http://127.0.0.1:${server.address().port}/`, screenshots, errors });
   assert.deepEqual(errors, []);
   console.log(
     "PASS Chinese fence, source copy, wrap toggle, IDE toggle, light/dark rendering and no page errors",
   );
   console.log(`Screenshots: ${screenshots}`);
+  }
+  }
+} catch (error) {
+  if (page && !page.isClosed()) {
+    await page.screenshot({ path: path.join(screenshots, "failure.png"), animations: "disabled" }).catch(() => {});
+    const layout = await page.evaluate(() => [...document.querySelectorAll(".chat-message-scroll [data-radix-scroll-area-viewport], .assistant-message-content, .dsh-assistant-flow, [data-step-process], .dsh-reasoning, .dsh-reasoning-body")].slice(-24).map(node => { const style = getComputedStyle(node); const bounds = node.getBoundingClientRect(); return { tag: node.tagName, className: node.className, hidden: node.hidden, width: bounds.width, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, scrollTop: node.scrollTop, scrollHeight: node.scrollHeight, whiteSpace: style.whiteSpace, wordBreak: style.wordBreak, overflowWrap: style.overflowWrap, minWidth: style.minWidth, maxWidth: style.maxWidth }; })).catch(() => []);
+    await writeFile(path.join(screenshots, "failure.json"), JSON.stringify({ error: String(error.stack ?? error), layout }, null, 2));
+  }
+  console.error(`Failure screenshots: ${screenshots}`);
+  throw error;
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));
   await rm(fixture, { recursive: true, force: true });
+  for (const [name, value] of Object.entries(environment)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 }

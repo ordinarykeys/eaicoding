@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import { collectBuildInfo } from "./create-build-info.mjs";
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -87,10 +88,18 @@ if (!args.includes("--skip-build")) {
 if (!(await exists(exePath))) {
   throw new Error(`缺少桌面程序：${exePath}`);
 }
+const cliPath = join(srcTauri, "target", "bin", "eaicoding.exe");
+if (!(await exists(cliPath))) throw new Error(`缺少 CLI：${cliPath}；请先执行 npm run build:cli`);
 if (!(await exists(toolsPath))) {
   throw new Error(`缺少内置工具目录：${toolsPath}`);
 }
 if (!(await exists(join(toolsPath, "eroot", "e.zip")))) throw new Error("完整版缺少易语言环境包 eroot/e.zip");
+const buildInfoPath = join(srcTauri, "target", "build-info.json");
+const buildInfo = JSON.parse(await readFile(buildInfoPath, "utf8"));
+const currentSource = await collectBuildInfo(appRoot);
+if (buildInfo.applicationVersion !== version || buildInfo.sourceRevision !== currentSource.sourceRevision || buildInfo.sourceChangesSha256 !== currentSource.sourceChangesSha256) {
+  throw new Error("源码已不同于生产构建记录，请移除 --skip-build 并重新构建");
+}
 
 const productVersion = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Item -LiteralPath $env:EAICODING_PACKAGE_EXE).VersionInfo.ProductVersion"], {
   encoding: "utf8", env: { ...process.env, EAICODING_PACKAGE_EXE: exePath }, windowsHide: true,
@@ -103,6 +112,9 @@ if (!outputRelative || outputRelative.startsWith("..") || outputRelative.include
 await rm(portableRoot, { recursive: true, force: true });
 await mkdir(portableRoot, { recursive: true });
 await copyFile(exePath, join(portableRoot, "EAiCoding.exe"));
+await mkdir(join(portableRoot, "bin"), { recursive: true });
+await copyFile(cliPath, join(portableRoot, "bin", "eaicoding.exe"));
+await copyFile(join(srcTauri, "target", "build-info.json"), join(portableRoot, "build-info.json"));
 await copyFile(join(appRoot, "THIRD_PARTY_NOTICES.md"), join(portableRoot, "THIRD_PARTY_NOTICES.md"));
 await cp(join(appRoot, "third_party/7zip"), join(portableRoot, "licenses/7zip"), { recursive: true });
 await cp(toolsPath, join(portableRoot, "eagent-tools"), { recursive: true });

@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 export function providerFetch(
   profileId?: string,
   protocol?: string,
+  modelId?: string,
 ): typeof fetch {
   return async (input, init) => {
     const request = new Request(input, init);
@@ -96,6 +97,7 @@ export function providerFetch(
           request: {
             profileId,
             protocol,
+            modelId,
             requestId,
             url: request.url,
             method: request.method,

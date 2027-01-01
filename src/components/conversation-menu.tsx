@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CaretDown, CopySimple, DotsThree, DownloadSimple, FolderOpen, PencilSimple } from "@phosphor-icons/react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
+import { saveDialogText } from "@/services/save-dialog-text";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import { copyText } from "@/lib/clipboard";
@@ -67,7 +67,7 @@ export function ConversationMenu({ session, title, workspace, busy, onChooseWork
           <button type="button" role="menuitem" disabled={!session?.messages.length} onClick={() => void run(async () => { await copyText(conversationMarkdown(session!)); toast.success("会话已复制"); })}><CopySimple size={15} />复制整个会话</button>
           <button type="button" role="menuitem" disabled={!session?.messages.length} onClick={() => void run(async () => {
             const path = await save({ defaultPath: `${title.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 80)}.md`, filters: [{ name: "Markdown", extensions: ["md"] }] });
-            if (path) { await invoke("write_text_file", { filePath: path, content: conversationMarkdown(session!), encoding: "utf-8" }); toast.success("会话已导出"); }
+            if (path) { await saveDialogText(path, conversationMarkdown(session!), "utf-8"); toast.success("会话已导出"); }
           })}><DownloadSimple size={15} />导出为 Markdown</button>
         </>}
       </div>}

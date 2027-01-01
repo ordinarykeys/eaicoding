@@ -1,11 +1,6 @@
-import { memo, isValidElement } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { lazy, memo, isValidElement, Suspense } from "react";
+import type { Components } from "react-markdown";
 import { CodeBlock } from "@/components/code-block";
-
-// Module-level constants: a fresh `components`/plugins object per render would
-// defeat react-markdown's own memoization and re-render every node.
-const REMARK_PLUGINS = [remarkGfm];
 
 const MARKDOWN_COMPONENTS: Components = {
   pre({ children }) {
@@ -87,10 +82,24 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
-  return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
-      {content}
-    </ReactMarkdown>
-  );
+const RichMarkdown = lazy(async () => {
+  const [{ default: ReactMarkdown }, { default: remarkGfm }] = await Promise.all([
+    import("react-markdown"),
+    import("remark-gfm"),
+  ]);
+  const plugins = [remarkGfm];
+  return {
+    default: ({ content }: { content: string }) => (
+      <ReactMarkdown remarkPlugins={plugins} components={MARKDOWN_COMPONENTS}>{content}</ReactMarkdown>
+    ),
+  };
+});
+
+export const MarkdownView = memo(function MarkdownView({ content, streaming = false }: { content: string; streaming?: boolean }) {
+  // Parsing the complete growing answer on every animation frame turns long
+  // streams into renderer long tasks. Show the live text cheaply, then render
+  // Markdown once the message settles.
+  const plain = <div className="whitespace-pre-wrap break-words">{content}</div>;
+  if (streaming) return plain;
+  return <Suspense fallback={plain}><RichMarkdown content={content} /></Suspense>;
 });

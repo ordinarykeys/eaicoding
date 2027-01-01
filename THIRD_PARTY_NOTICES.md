@@ -1,11 +1,26 @@
 # Third-party notices
 
+## e-packager
+
+Source: https://github.com/aiqinxuancai/e-packager, v1.2.30 (`d42f28fd402a1df48236f468b0ad9c3e6c40c0b1`), MIT license.
+EAiCoding ships a patched Win32 executable that preserves native window/control IDs during editable roundtrips. The upstream license, source patch and build provenance are included in `eagent-tools/e-packager/`; repository copies are in [src-tauri/resources/eagent-tools/e-packager/](src-tauri/resources/eagent-tools/e-packager/). See the [e-packager guide](docs/e-packager.md) for rebuilding.
+
 ## DeepSeek Harness
 
 Source: https://github.com/deepseek-ai/deepseek-harness
-Reference checkout: `687f282e8625c6b8d11ff58211a90524be2e4317`.
+Reference checkout for the earlier account and installer adaptations: `687f282e8625c6b8d11ff58211a90524be2e4317`. Conversation flow and scroll-follow adaptations use `da0d9842537f4ce472691d53ad9467eaa5a0b0a8` (DSH 0.2.3-alpha.4).
 
 EAiCoding adapts the Platform PKCE account protocol, welcome-page geometry, account-menu / personal-center / sign-out interactions, decimal balance formatting, and native Windows installer presentation from DeepSeek Harness. Account references: `packages/client/ui-settings-account/src/client/{AccountMenu,AccountSection,AccountAvatar,SignOutDialog,formatBalance}` (TSX/TS and CSS modules), and `packages/credentials/deepseek-account-platform/src/{details,protocol}.ts`. Original installer source paths: `apps/desktop/installer/{pages,drawing,theme,path}.nsh`, `progress.h`, `extract.h`, `extract-progress.h`, and the presentation portion of `window-frame.cpp`. The extraction helper supervises a separate 7-Zip process and projects its progress to the UI. The Tauri adapter uses its own payload installation, progress source, registry, and launch routines. DeepSeek names and brand artwork are replaced with EAiCoding's own identity. These adaptations do not imply official certification or endorsement.
+
+Conversation sources at `da0d984`: `ui-chat/src/client/conversation-nodes/{process-groups,process-activity}.ts`, `chat/{ChatGroupSeat,ReasoningRow,AssistantMarkdown}` components and CSS, `chat/{use-disclosure,use-scroll-follow,use-chat-viewport,use-chat-reading,step-process}.ts`, and `reasoning-text.ts`. EAiCoding directly reuses the ordered grouping, disclosure state, reasoning preview and signature filtering, process styles, and scroll-follow controller, adapting their data and rendering slots to the existing React/Tauri conversation. The precise renderer mapping is recorded in `src/components/conversation/UPSTREAM.md`. These adaptations use the MIT license below.
+
+The composer context control also adapts `ui-conversation/src/client/skeleton/ContextMeter.tsx` and `ContextMeter.module.css`, `context-occupancy.ts`, and `ui-primitives/src/client/Tooltip.tsx` / `Tooltip.module.css` at `da0d984`. The 200 ms hover, focus reading, click disclosure, segmented legend, and menu presentation use the same MIT license. EAiCoding supplies its own request-budget breakdown and uses the existing ModelPicker viewport positioning in place of DSH document portals and CSS anchors.
+
+The session workflow also ports goal state and continuation fences from `packages/goal/{goal,goal-round-driver}`, planning and approval presentation from `packages/client/ui-plan` and the plan-mode packages, and permission presets from `packages/interaction/permission-presets/src/index.ts` and `packages/client/ui-permission-presets/src/client/{PermissionSelect,PermissionRow,presentation,locales}` plus their CSS. These adaptations are pinned to `da0d984` and keep UI approval separate from environment authority.
+
+Subagent coordination in `src/services/agent/subagents.ts` and its runner integration reference `packages/subagent/{subagent,tool-subagent,tool-subagent-control,subagent-fork-in-process}`: tree-wide activation limits, asynchronous child completion, stable-prefix forks and inbox delivery. EAiCoding uses its existing React/Tauri runner and session permissions, retains children only within the current parent run, and supplies its own task-state panel and tests. The referenced DeepSeek sources use the MIT license below.
+
+Timeline is adapted from `packages/experimental/timeline` (`@deepseek-ai/dsh-timeline` 0.2.3-alpha.4). The task validation, weighted progress, history, checkpoint, control, interval and report algorithms and client components are reused with EAiCoding session storage, native tool guards and model-provider adapters. Exact file mappings and the original license are retained under `src/services/{workflow,timeline}/UPSTREAM.md` and `src/components/{workflow,timeline}/UPSTREAM.md`. Manual compaction follows `packages/compaction/compaction-basic/src/{index,region}.ts` with EAiCoding request preparation and transactional history storage.
 
 Additional UI references: `InputBar`, `EnterBehaviorRow`, `DeveloperToolsRow`, `PlatformOverlay`, desktop `platform-view.ts` / `preload-platform-account.ts`, `TrajectoryTable`, `ReviewTab`, `FileDiff`, `QueueDock.tsx` / `QueueDock.module.css`, and `ReasoningRow.module.css`. The queue, edit, trash and send SVG artwork in `src/components/queue-icons.tsx` is adapted from `ui-primitives/src/icons/index.tsx` / `shared-artwork.tsx`. EAiCoding adapts these interaction and layout patterns to React/Tauri and its own agent trace / text mutation records.
 

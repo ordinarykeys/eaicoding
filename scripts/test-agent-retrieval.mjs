@@ -123,7 +123,7 @@ const cases = [
 ];
 
 const server = await createServer({
-  server: { middlewareMode: true },
+  server: { middlewareMode: true, watch: null },
   appType: "custom",
   logLevel: "silent",
 });
@@ -131,13 +131,36 @@ const server = await createServer({
 try {
   const mod = await server.ssrLoadModule("/src/services/agent/tools.ts");
   const choiceMod = await server.ssrLoadModule("/src/services/agent/implementation-choice.ts");
+  let firstLexical;
   for (const item of cases) {
     const result = await mod.searchJingyiKnowledge(item.query, 12);
+    firstLexical ??= result.lexical_search;
     item.check(result);
     console.log(`OK ${item.query}`);
   }
 
-  const postResult = await mod.searchJingyiKnowledge("帮我写一个POST请求案例", 12);
+  const postResult = await mod.searchJingyiKnowledge(cases[0].query, 12);
+  assert(
+    JSON.stringify(postResult.lexical_search) === JSON.stringify(firstLexical),
+    "索引复用后，相同查询的词法分数和排序应与首次查询一致。",
+  );
+  assert(
+    ["post", "请求", "求案", "请求案例"].every((term) => postResult.expanded_terms.includes(term)) &&
+      new Set(postResult.expanded_terms).size === postResult.expanded_terms.length,
+    "混合查询应保留英文词和连续中文片段，且每个词只出现一次。",
+  );
+  const partial = await mod.searchJingyiKnowledge("网页_访", 1);
+  assert(
+    partial.matches[0]?.name === "网页_访问" && partial.implementation_options[0]?.family === "网页_访问",
+    "命令名前缀即使不是完整分词，也必须保留对应的实现族。",
+  );
+  const classQuery = await mod.searchJingyiKnowledge("XMLHTTP", 12);
+  assert(
+    classQuery.implementation_options[0]?.family === "类_XMLHTTP" &&
+      classQuery.implementation_options[0].primary_options.some((item) => item.class_name === "类_XMLHTTP"),
+    "类名命中后应从同一对象的完整方法集合构造调用路线。",
+  );
+
   const postChoice = choiceMod.createJingyiImplementationChoiceRequest(
     postResult,
     "帮我写一个POST请求案例",

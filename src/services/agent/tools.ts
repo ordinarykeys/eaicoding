@@ -1,17 +1,27 @@
 import { webTools } from "./web-tools";
+import { bindHistorySignal, invokeHistoryNative, prepareScopeHistory, withHistoryOperation } from '@/services/session-history';
+import { batchEditTools } from './batch-edit-tools';
+import { windowControlTools } from './window-control-tools';
+import { useChatStore } from '@/stores/chat';
+import { toolOutputTools } from "./tool-output-tools";
+import { checkToolPaths, checkScopedPaths, grantSelectedPath, extensionRequest, toolPermissionPaths } from './extensions';
+import { bindPermissionSignal, effectivePermissionMode, registerPermissionScope, withAgentPermission, type PermissionApprovalContext } from '@/services/permissions';
+import { validateToolArguments } from './tool-schema';
 import { invoke } from "@tauri-apps/api/core";
-import { abortError, invokeTask, throwIfAborted } from "@/services/tauri-task";
+import { abortable, abortError, bindAgentNativeCommand, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
+import type { AgentApprovalDecision, AgentApprovalRequest, AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
 import type { EasyLanguageEnvScan } from "@/services/easy-language-env";
 import { useSettingsStore } from "@/stores/settings";
-import { JINGYI_ITEMS, type JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
+import type { JingyiSearchItem } from "@/services/agent/knowledge/jingyi-data";
 import { enrichJingyiItemsWithDocs } from "@/services/agent/knowledge/jingyi-docs";
 import { semanticSearchJingyiModule } from "@/services/agent/knowledge/jingyi-vector-search";
-import { searchUserModules } from "@/services/knowledge/module-search";
+import { splitFields as splitECodeFields } from "@/services/knowledge/module-parser";
+import { analyzeECodeProjectContent, buildECodeContextPack } from "./ecode-analysis";
+import type { ECodeProjectImpact } from "./ecode-impact";
+import { isECodeBackendPath, isECodeModulePath, isECodeTextSourcePath, isECodeWindowPath } from "./ecode-paths";
 import {
-  applySearchReplaceToText,
-  parseSearchReplaceBlock,
+  resolveSearchReplaceEdit,
   type SearchReplaceResult,
 } from "@/services/agent/search-replace";
 import {
@@ -21,6 +31,15 @@ import {
 } from "@/services/agent/closed-loop-workflow";
 
 // ---------------------------------------------------------------------------
+// Native invocation metadata comes from the executor signal, never model arguments.
+function invokeTask<T = unknown>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const permission = withAgentPermission({}, signal);
+  return invokeHistoryNative(command, args, signal, (resolved, protectedWrite) => protectedWrite
+    ? bindAgentNativeCommand(command, { ...resolved, ...permission }, signal)
+      .then((authorized) => invoke<T>(command, authorized))
+    : nativeInvokeTask<T>(command, { ...resolved, ...permission }, signal));
+}
+
 // Backend response shapes (mirror Rust structs in src-tauri/src/*).
 // Keep these aligned with ecode_parser.rs etc.
 // ---------------------------------------------------------------------------
@@ -37,6 +56,7 @@ export interface ECodeProjectResult {
 
 export interface ECodeBaselineBuildResult {
   success: boolean;
+  diagnostics?: EclDiagnostic[];
   source_path: string;
   ecode_dir: string | null;
   output_path: string | null;
@@ -55,7 +75,11 @@ export interface ECodeBaselineBuildResult {
   } | null;
   compiled: {
     success: boolean;
+    diagnostics?: EclDiagnostic[];
+    source_path?: string;
     output_path: string | null;
+    input_sha256?: string;
+    output_sha256?: string;
     stdout: string;
     stderr: string;
   } | null;
@@ -65,6 +89,26 @@ export interface ECodeBaselineBuildResult {
   note: string;
 }
 
+export interface ECodeDeclaration {
+  kind: string; name: string; signature: string; line: number; fields: string[]; scope: string | null;
+}
+export interface ECodeProjectFile {
+  path: string; relative_path: string; kind: string; bytes: number; status: string; error?: string | null;
+}
+export interface ECodeProjectObject {
+  path: string; relative_path: string; kind: string; content: unknown;
+}
+export interface ECodeProjectCoverage {
+  complete: boolean; enumeration_complete: boolean; scan_limit: number; scanned_file_count: number;
+  indexed_source_file_count: number; returned_source_file_count: number; omitted_source_file_count: number;
+  skipped_module_file_count: number; failed_paths: Array<{ path: string; operation: string; error: string }>;
+  truncation_reasons: string[];
+}
+export interface ECodeSourceIndexEntry {
+  path: string; relative_path: string; kind: string; bytes: number; assembly: string | null;
+  subprogram_names: string[]; declaration_names: string[];
+}
+
 export interface ECodeSubprogramSummary {
   name: string;
   signature: string;
@@ -72,6 +116,8 @@ export interface ECodeSubprogramSummary {
   line_count: number;
   locals: string[];
   calls: string[];
+  parameters?: ECodeDeclaration[];
+  calls_note?: string;
 }
 
 export interface ECodeSourceFileSummary {
@@ -84,6 +130,7 @@ export interface ECodeSourceFileSummary {
   assembly: string | null;
   assembly_variables: string[];
   subprograms: ECodeSubprogramSummary[];
+  declarations?: ECodeDeclaration[];
 }
 
 export interface ECodeProjectMapResult {
@@ -96,6 +143,14 @@ export interface ECodeProjectMapResult {
   entrypoints: string[];
   recommended_read_order: string[];
   source_files: ECodeSourceFileSummary[];
+  project_files?: ECodeProjectFile[];
+  source_index?: ECodeSourceIndexEntry[];
+  windows?: ECodeProjectObject[];
+  configurations?: ECodeProjectObject[];
+  module_references?: ECodeProjectObject[];
+  resources?: ECodeProjectFile[];
+  coverage?: ECodeProjectCoverage;
+  calls_note?: string;
   summary: string;
 }
 
@@ -143,6 +198,7 @@ export interface ECodeProjectAnalysisResult {
     sensitive_field_count: number;
   };
   findings: ECodeAnalysisFinding[];
+  impact: ECodeProjectImpact;
   duplicate_groups: ECodeDuplicateGroup[];
   recommended_next_reads: string[];
   note: string;
@@ -177,13 +233,16 @@ export interface ECodeContextPackResult {
   metrics: ECodeProjectAnalysisResult["metrics"];
   files: ECodeContextFile[];
   findings: ECodeAnalysisFinding[];
+  impact: ECodeProjectImpact;
   duplicate_groups: ECodeDuplicateGroup[];
   recommended_full_reads: string[];
   note: string;
 }
 
 export interface ECodeProjectBuildResult {
+  pack_target?: string;
   success: boolean;
+  diagnostics?: EclDiagnostic[];
   ecode_dir: string;
   stage: "ecode_to_efile" | "ecl_compile" | "done";
   source_path: string | null;
@@ -196,7 +255,11 @@ export interface ECodeProjectBuildResult {
   };
   compiled: {
     success: boolean;
+    diagnostics?: EclDiagnostic[];
+    source_path?: string;
     output_path: string | null;
+    input_sha256?: string;
+    output_sha256?: string;
     stdout: string;
     stderr: string;
   } | null;
@@ -205,16 +268,36 @@ export interface ECodeProjectBuildResult {
   stderr: string;
 }
 
+export interface EclDiagnostic {
+  severity: "error" | "warning" | "info";
+  message: string;
+  raw: string;
+  file?: string | null;
+  /** Compiler coordinates, which can differ from exported text source lines. */
+  line?: number | null;
+  column?: number | null;
+  assembly?: string | null;
+  subprogram?: string | null;
+  code?: string | null;
+}
+
 export interface CompileResult {
   success: boolean;
+  diagnostics?: EclDiagnostic[];
   stdout: string;
   stderr: string;
   output_path: string | null;
+  source_path?: string;
+  input_sha256?: string;
+  output_sha256?: string;
 }
 
 export interface ParseResult {
   success: boolean;
   output: string;
+  output_path?: string;
+  input_sha256?: string;
+  output_sha256?: string;
   summary: unknown | null;
   error: string | null;
 }
@@ -241,7 +324,16 @@ interface EasyLanguageEnvScanResult extends EasyLanguageEnvScan {}
 // Tool execution context — what an executor can use beyond raw arguments.
 // ---------------------------------------------------------------------------
 
-export interface ToolExecContext {
+export interface ToolExecContext extends PermissionApprovalContext {
+  scopeId?: string;
+  /** Runner-owned source review, combined with the same call permission confirmation. */
+  requireSourceApproval?: boolean;
+  sourceApprovalRequest?: AgentApprovalRequest;
+  requestPackTarget?: (request: AgentApprovalRequest) => Promise<AgentApprovalDecision>;
+  /** Set by the runner; model arguments never select an archive scope. */
+  toolOutputScope?: string;
+  toolOutputMaxChars?: number;
+  extensionTools?: Record<string, RegisteredTool>;
   workspaceRoot?: string;
   /** Dependencies discovered from module evidence during this run. */
   modulePaths?: string[];
@@ -263,6 +355,10 @@ export type ToolExecutor = (
 ) => Promise<unknown>;
 
 export interface RegisteredTool {
+  readOnly?: boolean;
+  unconfined?: boolean;
+  permissionRequest?: (args: Record<string, unknown>) => Record<string, unknown>;
+  mcpApp?: { serverId: string; toolName: string; resourceUri: string };
   definition: ToolDefinition;
   executor: ToolExecutor;
 }
@@ -348,34 +444,26 @@ function uniqueOrdered<T>(items: T[]): T[] {
   return [...new Set(items)];
 }
 
-function splitCjkNgrams(text: string, min = 2, max = 6): string[] {
-  const grams: string[] = [];
-  const chars = [...text];
-  for (let size = min; size <= max; size += 1) {
-    if (chars.length < size) break;
-    for (let index = 0; index <= chars.length - size; index += 1) {
-      grams.push(chars.slice(index, index + size).join(""));
-    }
-  }
-  return grams;
-}
+let jingyiSegmenter: Intl.Segmenter | undefined;
 
 function segmentCjkText(text: string): string[] {
-  if (!/[\u4e00-\u9fff]/.test(text)) return [];
-  const grams = splitCjkNgrams(text, 2, 4);
-  const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
-    ? new Intl.Segmenter("zh", { granularity: "word" })
-    : null;
-  if (!segmenter) return grams;
-
-  const words = [...segmenter.segment(text)]
-    .filter((segment) => segment.isWordLike)
-    .map((segment) => segment.segment.trim().toLowerCase())
-    .filter((segment) => segment.length >= 2);
-  return uniqueOrdered([...words, ...grams]);
+  const words: string[] = [];
+  if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+    jingyiSegmenter ??= new Intl.Segmenter("zh", { granularity: "word" });
+    for (const part of jingyiSegmenter.segment(text)) {
+      if (part.isWordLike && part.segment.length >= 2) words.push(part.segment);
+    }
+  }
+  // The caller only passes BMP Chinese characters, so slices preserve code points.
+  for (let size = 2; size <= 4; size += 1) {
+    for (let i = 0; i + size <= text.length; i += 1) {
+      words.push(text.slice(i, i + size));
+    }
+  }
+  return words;
 }
 
-function tokenizeJingyiText(text: string): string[] {
+function tokenizeJingyiText(text: string, segments?: Map<string, string[]>): string[] {
   const normalized = normalizeSearchText(text);
   const tokens: string[] = [];
 
@@ -386,8 +474,15 @@ function tokenizeJingyiText(text: string): string[] {
 
   for (const match of normalized.matchAll(/[\u4e00-\u9fff]+/g)) {
     const segment = match[0];
-    if (segment.length >= 2) tokens.push(segment);
-    tokens.push(...segmentCjkText(segment));
+    if (segment.length < 2) continue;
+    tokens.push(segment);
+    if (segment.length === 2) continue;
+    let words = segments?.get(segment);
+    if (!words) {
+      words = segmentCjkText(segment);
+      segments?.set(segment, words);
+    }
+    for (const word of words) tokens.push(word);
   }
 
   for (const piece of normalized.split(/[\s,，;；/|、_()（）:："'“”<>《》[\]【】{}]+/)) {
@@ -433,6 +528,12 @@ function jingyiSearchText(item: JingyiSearchItem): string {
 }
 
 function scoreJingyiItem(item: JingyiSearchItem, query: string, tokens: string[]): number {
+  const normalizedQuery = normalizeSearchText(query);
+  const text = jingyiItemEvidenceText(item);
+  // The combined text omits empty parameter fields, so check spaced phrases against the originals.
+  if (!text.includes(normalizedQuery) && !/\s/.test(normalizedQuery) && !tokens.some((term) => text.includes(term))) {
+    return 0;
+  }
   const name = normalizeSearchText(item.name);
   const description = normalizeSearchText(item.description);
   const category = normalizeSearchText(item.category);
@@ -445,7 +546,6 @@ function scoreJingyiItem(item: JingyiSearchItem, query: string, tokens: string[]
       .join(" "),
   );
   const haystack = `${name} ${description} ${category} ${className} ${returnType} ${signature} ${paramText}`;
-  const normalizedQuery = normalizeSearchText(query);
 
   let score = 0;
   if (name === normalizedQuery) score += 100;
@@ -459,21 +559,29 @@ function scoreJingyiItem(item: JingyiSearchItem, query: string, tokens: string[]
   if (paramText.includes(normalizedQuery)) score += 18;
 
   for (const token of tokens) {
-    if (!token) continue;
+    if (!token || !haystack.includes(token)) continue;
     if (name === token) score += 35;
     else if (name.includes(token)) score += 18;
     else if (returnType === token) score += 22;
     else if (className === token) score += item.category === "类" ? 8 : 22;
     else if (className.includes(token)) score += item.category === "类" ? 4 : 10;
     else if (signature.includes(token) || paramText.includes(token)) score += 10;
-    else if (haystack.includes(token)) score += 6;
+    else score += 6;
   }
 
   return score;
 }
 
+// The raw and enriched corpus have different parameter text even for the same API.
+const jingyiEvidence = new WeakMap<JingyiSearchItem, string>();
+
 function jingyiItemEvidenceText(item: JingyiSearchItem): string {
-  return normalizeSearchText(jingyiSearchText(item));
+  let text = jingyiEvidence.get(item);
+  if (text === undefined) {
+    text = normalizeSearchText(jingyiSearchText(item));
+    jingyiEvidence.set(item, text);
+  }
+  return text;
 }
 
 function queryAsciiAnchors(query: string): string[] {
@@ -484,8 +592,7 @@ function queryAsciiAnchors(query: string): string[] {
   );
 }
 
-function scoreJingyiAnchorAlignment(item: JingyiSearchItem, query: string): number {
-  const anchors = queryAsciiAnchors(query);
+function scoreJingyiAnchorAlignment(item: JingyiSearchItem, anchors: string[]): number {
   if (anchors.length === 0) return 0;
   const evidence = jingyiItemEvidenceText(item);
   let hits = 0;
@@ -543,12 +650,11 @@ function filterJingyiTokensByCorpus(
   return uniqueOrdered(filtered).slice(0, 60);
 }
 
-function jingyiFieldHitScore(text: string, token: string): number {
-  const normalized = normalizeSearchText(text);
+function jingyiFieldHitScore(normalized: string, token: string): number {
   if (!normalized || !token) return 0;
-  if (normalized === token) return 3;
-  if (normalized.startsWith(token)) return 2;
-  return normalized.includes(token) ? 1 : 0;
+  const at = normalized.indexOf(token);
+  if (at !== 0) return at < 0 ? 0 : 1;
+  return normalized.length === token.length ? 3 : 2;
 }
 
 function splitJingyiApiNameParts(item: JingyiSearchItem): string[] {
@@ -562,10 +668,19 @@ function splitJingyiApiNameParts(item: JingyiSearchItem): string[] {
   );
 }
 
+function jingyiFunctionalQuery(query: string, tokens: string[]) {
+  return {
+    query,
+    terms: meaningfulJingyiQueryTokens(tokens),
+    anchors: queryAsciiAnchors(query),
+    exactCommandQuery: isExactJingyiCommandQuery(query),
+  };
+}
+
 function scoreJingyiFunctionalCandidate(
   item: JingyiSearchItem,
-  query: string,
-  tokens: string[],
+  { query, terms, anchors, exactCommandQuery }: ReturnType<typeof jingyiFunctionalQuery>,
+  minCoverage = 0,
 ): {
   item: JingyiSearchItem;
   score: number;
@@ -573,51 +688,60 @@ function scoreJingyiFunctionalCandidate(
   nameHits: number;
   detailHits: number;
 } {
-  const terms = meaningfulJingyiQueryTokens(tokens);
+  const evidence = jingyiItemEvidenceText(item);
+  // Query and feedback terms are whitespace-free; a miss rules out every scored field.
+  const hits = terms.filter((term) => evidence.includes(term));
+  if (hits.length < minCoverage) return { item, score: 0, coverage: 0, nameHits: 0, detailHits: 0 };
+  const name = normalizeSearchText(item.name);
+  const className = normalizeSearchText(item.class_name);
+  const returnType = normalizeSearchText(item.return_type);
+  const description = normalizeSearchText(item.description);
+  const signature = normalizeSearchText(item.signature);
   const paramText = item.params
     .map((param) => `${param.name} ${param.type} ${param.attributes ?? ""} ${param.description ?? ""}`)
     .join(" ");
-  const detailText = [
+  const params = normalizeSearchText(paramText);
+  const detailText = normalizeSearchText([
     item.description,
     item.signature,
     item.return_type,
     item.class_name,
     paramText,
-  ].join(" ");
+  ].join(" "));
 
   let nameHits = 0;
   let detailHits = 0;
   let weightedHits = 0;
   const matchedTerms = new Set<string>();
 
-  for (const token of terms) {
-    const nameHit = jingyiFieldHitScore(item.name, token);
-    const classHit = jingyiFieldHitScore(item.class_name, token);
-    const returnHit = jingyiFieldHitScore(item.return_type, token);
+  for (const token of hits) {
+    const nameHit = jingyiFieldHitScore(name, token);
+    // All other fields are part of detailText. Most terms miss both.
+    const detail = jingyiFieldHitScore(detailText, token);
+    if (!nameHit && !detail) continue;
+    const classHit = jingyiFieldHitScore(className, token);
+    const returnHit = jingyiFieldHitScore(returnType, token);
     const detailHit = Math.max(
-      jingyiFieldHitScore(item.description, token),
-      jingyiFieldHitScore(item.signature, token),
-      jingyiFieldHitScore(paramText, token),
-      jingyiFieldHitScore(detailText, token),
+      jingyiFieldHitScore(description, token),
+      jingyiFieldHitScore(signature, token),
+      jingyiFieldHitScore(params, token),
+      detail,
     );
-
-    if (nameHit > 0 || classHit > 0 || returnHit > 0 || detailHit > 0) {
-      matchedTerms.add(token);
-    }
+    matchedTerms.add(token);
     nameHits += nameHit;
     detailHits += detailHit + classHit + returnHit;
     weightedHits += nameHit * 16 + detailHit * 10 + classHit * 5 + returnHit * 4;
   }
 
   const coverage = matchedTerms.size;
+  if (coverage < minCoverage) return { item, score: 0, coverage, nameHits, detailHits };
   const coverageRatio = terms.length > 0 ? coverage / terms.length : 0;
-  const exactCommandQuery = isExactJingyiCommandQuery(query);
   let score =
     weightedHits +
     coverageRatio * 36 +
-    scoreJingyiItem(item, query, terms) * 0.04 +
+    scoreJingyiItem(item, query, hits) * 0.04 +
     categoryPrior(item, exactCommandQuery) +
-    scoreJingyiAnchorAlignment(item, query);
+    scoreJingyiAnchorAlignment(item, anchors);
 
   if (item.category === "子程序") score += 10;
   if (item.category === "全局变量" && item.return_type.startsWith("类_")) score += 6;
@@ -625,14 +749,14 @@ function scoreJingyiFunctionalCandidate(
 
   const namespace = deriveJingyiNamespace(item);
   if (namespace) {
-    score += scoreJingyiNamespaceAgainstQuery(namespace, query, tokens) * 2;
+    score += scoreJingyiNamespaceAgainstQuery(namespace, query, terms) * 2;
   }
 
   const namePartText = item.name.split(/[_\s]+/).join(" ");
   const classPartText = item.class_name.split(/[_\s]+/).join(" ");
-  const structuredText = `${namePartText} ${classPartText} ${item.return_type} ${paramText}`;
+  const structuredText = normalizeSearchText(`${namePartText} ${classPartText} ${item.return_type} ${paramText}`);
   let structuredTermHits = 0;
-  for (const token of terms) {
+  for (const token of hits) {
     if (!token) continue;
     const hit = jingyiFieldHitScore(structuredText, token);
     if (hit > 0) structuredTermHits += hit;
@@ -646,6 +770,11 @@ function scoreJingyiFunctionalCandidate(
   return { item, score, coverage, nameHits, detailHits };
 }
 
+function scoreJingyiFamily(items: JingyiSearchItem[], query: string, tokens: string[]): number {
+  const search = jingyiFunctionalQuery(query, tokens);
+  return items.reduce((total, item) => total + scoreJingyiFunctionalCandidate(item, search).score, 0);
+}
+
 function rankJingyiFunctionalCandidates(
   items: JingyiSearchItem[],
   query: string,
@@ -653,18 +782,11 @@ function rankJingyiFunctionalCandidates(
   limit: number,
   mode: "strict" | "relaxed" = "strict",
 ): JingyiSearchItem[] {
-  const terms = meaningfulJingyiQueryTokens(tokens);
-  const minCoverage = Math.min(2, Math.max(1, terms.length));
+  const search = jingyiFunctionalQuery(query, tokens);
+  const minCoverage = mode === "relaxed" || search.exactCommandQuery || search.terms.length <= 1 ? 1 : 2;
   return items
-    .map((item) => scoreJingyiFunctionalCandidate(item, query, tokens))
-    .filter((entry) => {
-      if (entry.score <= 0) return false;
-      if (isExactJingyiCommandQuery(query)) return entry.coverage > 0;
-      if (mode === "relaxed") {
-        return entry.coverage > 0 || entry.nameHits > 0 || entry.detailHits > 0;
-      }
-      return entry.coverage >= minCoverage || (terms.length <= 1 && entry.coverage > 0);
-    })
+    .map((item) => scoreJingyiFunctionalCandidate(item, search, minCoverage))
+    .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name, "zh-CN"))
     .slice(0, limit)
     .map((entry) => entry.item);
@@ -672,8 +794,9 @@ function rankJingyiFunctionalCandidates(
 
 function shouldExpandJingyiFamily(seed: JingyiSearchItem, query: string, tokens: string[]): boolean {
   if (isExactJingyiCommandQuery(query)) return true;
-  const terms = meaningfulJingyiQueryTokens(tokens);
-  const scored = scoreJingyiFunctionalCandidate(seed, query, tokens);
+  const search = jingyiFunctionalQuery(query, tokens);
+  const { terms } = search;
+  const scored = scoreJingyiFunctionalCandidate(seed, search);
   const minCoverage = Math.min(2, Math.max(1, terms.length));
 
   if (scored.coverage >= minCoverage) return true;
@@ -681,53 +804,53 @@ function shouldExpandJingyiFamily(seed: JingyiSearchItem, query: string, tokens:
   return scored.nameHits > 0 && scored.detailHits > 0;
 }
 
+function groupJingyiItems(items: JingyiSearchItem[], key: (item: JingyiSearchItem) => string | null) {
+  const groups = new Map<string, JingyiSearchItem[]>();
+  for (const item of items) {
+    const name = key(item);
+    if (!name) continue;
+    const group = groups.get(name);
+    if (group) group.push(item);
+    else groups.set(name, [item]);
+  }
+  return groups;
+}
+
 interface JingyiLexicalIndex {
   items: JingyiSearchItem[];
+  byClass: Map<string, JingyiSearchItem[]>;
+  byNamespace: Map<string, JingyiSearchItem[]>;
   docs: Array<{
     item: JingyiSearchItem;
-    tokenCounts: Map<string, number>;
+    tokens: Set<string>;
     length: number;
   }>;
   documentFrequency: Map<string, number>;
   averageLength: number;
 }
 
-let enrichedJingyiItemsPromise: Promise<JingyiSearchItem[]> | null = null;
 let lexicalIndexPromise: Promise<JingyiLexicalIndex> | null = null;
 
-async function getEnrichedJingyiItems(): Promise<JingyiSearchItem[]> {
-  if (!enrichedJingyiItemsPromise) {
-    enrichedJingyiItemsPromise = enrichJingyiItemsWithDocs(JINGYI_ITEMS);
-  }
-  return enrichedJingyiItemsPromise;
-}
-
-async function getJingyiLexicalIndex(): Promise<JingyiLexicalIndex> {
+async function getJingyiLexicalIndex(rawItems: JingyiSearchItem[]): Promise<JingyiLexicalIndex> {
   if (!lexicalIndexPromise) {
     lexicalIndexPromise = (async () => {
-      const items = await getEnrichedJingyiItems();
-      const docs = items.map((item) => {
-        const tokens = tokenizeJingyiText(jingyiSearchText(item));
-        const tokenCounts = new Map<string, number>();
-        for (const token of tokens) {
-          tokenCounts.set(token, (tokenCounts.get(token) ?? 0) + 1);
-        }
-        return {
-          item,
-          tokenCounts,
-          length: tokens.length || 1,
-        };
-      });
+      const items = await enrichJingyiItemsWithDocs(rawItems);
+      const segments = new Map<string, string[]>();
       const documentFrequency = new Map<string, number>();
-      for (const doc of docs) {
-        for (const token of doc.tokenCounts.keys()) {
+      const docs = items.map((item) => {
+        // Tokenization already emits distinct terms, so each has a frequency of one.
+        const tokens = new Set(tokenizeJingyiText(jingyiItemEvidenceText(item), segments));
+        for (const token of tokens) {
           documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
         }
-      }
+        return { item, tokens, length: tokens.size || 1 };
+      });
       const averageLength =
         docs.reduce((total, doc) => total + doc.length, 0) / Math.max(1, docs.length);
       return {
         items,
+        byClass: groupJingyiItems(items, (item) => item.class_name),
+        byNamespace: groupJingyiItems(items, deriveJingyiNamespace),
         docs,
         documentFrequency,
         averageLength,
@@ -742,20 +865,16 @@ function scoreJingyiBm25(
   queryTokens: string[],
   index: JingyiLexicalIndex,
 ): number {
-  const effectiveTokens = queryTokens;
-  if (effectiveTokens.length === 0) return 0;
   const k1 = 1.4;
   const b = 0.75;
   const totalDocs = Math.max(1, index.docs.length);
   let score = 0;
-  for (const token of uniqueOrdered(effectiveTokens)) {
-    const tf = doc.tokenCounts.get(token) ?? 0;
-    if (tf <= 0) continue;
+  const denominator = 1 + k1 * (1 - b + b * (doc.length / Math.max(1, index.averageLength)));
+  for (const token of queryTokens) {
+    if (!doc.tokens.has(token)) continue;
     const df = index.documentFrequency.get(token) ?? 0;
     const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
-    const denominator =
-      tf + k1 * (1 - b + b * (doc.length / Math.max(1, index.averageLength)));
-    score += idf * ((tf * (k1 + 1)) / denominator);
+    score += idf * ((k1 + 1) / denominator);
   }
   return score;
 }
@@ -783,15 +902,17 @@ function rankJingyiLexicalMatches(
   structured: number;
 }> {
   const exactCommandQuery = isExactJingyiCommandQuery(query);
+  const anchors = queryAsciiAnchors(query);
+  const uniqueTokens = uniqueOrdered(tokens);
   return index.docs
     .map((doc) => {
       const structured = scoreJingyiItem(doc.item, query, tokens);
-      const bm25 = scoreJingyiBm25(doc, tokens, index);
+      const bm25 = scoreJingyiBm25(doc, uniqueTokens, index);
       const score =
         structured +
         bm25 * 8 +
         categoryPrior(doc.item, exactCommandQuery) +
-        scoreJingyiAnchorAlignment(doc.item, query);
+        scoreJingyiAnchorAlignment(doc.item, anchors);
       return {
         item: doc.item,
         score,
@@ -823,20 +944,20 @@ function rerankJingyiCandidates(
   relatedKeys: Set<string>,
   rrfScores: Map<string, number>,
 ): JingyiSearchItem[] {
-  const exactCommandQuery = isExactJingyiCommandQuery(query);
+  const search = jingyiFunctionalQuery(query, tokens);
   const candidates = uniqueJingyiItems(items);
   return candidates
     .map((item) => {
       const key = jingyiItemKey(item);
-      const functional = scoreJingyiFunctionalCandidate(item, query, tokens);
+      const functional = scoreJingyiFunctionalCandidate(item, search);
       const score =
         (rrfScores.get(key) ?? 0) * 1000 +
         scoreJingyiItem(item, query, tokens) * 0.03 +
         functional.score * 0.35 +
         functional.coverage * 4 +
         (relatedKeys.has(key) ? 20 : 0) +
-        categoryPrior(item, exactCommandQuery) +
-        scoreJingyiAnchorAlignment(item, query) +
+        categoryPrior(item, search.exactCommandQuery) +
+        scoreJingyiAnchorAlignment(item, search.anchors) +
         scoreJingyiGraphCentrality(item, candidates);
       return { item, score };
     })
@@ -1040,11 +1161,20 @@ function isExpandableJingyiApiItem(item: JingyiSearchItem): boolean {
   );
 }
 
+function jingyiNamespace(name: string): string | null {
+  const split = name.indexOf("_");
+  if (split < 2) return null;
+  const namespace = name.slice(0, split).trim();
+  return namespace.length >= 2 ? namespace : null;
+}
+
 function deriveJingyiNamespace(item: JingyiSearchItem): string | null {
-  const clean = item.name.trim();
-  if (!clean.includes("_")) return null;
-  const namespace = clean.split("_")[0]?.trim();
-  return namespace && namespace.length >= 2 ? namespace : null;
+  return jingyiNamespace(item.name);
+}
+
+function jingyiFamilyPool(index: JingyiLexicalIndex, family: string) {
+  const namespace = jingyiNamespace(family);
+  return namespace ? (index.byNamespace.get(namespace) ?? []) : index.items;
 }
 
 function scoreJingyiNamespaceAgainstQuery(namespace: string, query: string, tokens: string[]): number {
@@ -1056,7 +1186,7 @@ function scoreJingyiNamespaceAgainstQuery(namespace: string, query: string, toke
   if (normalizedQuery === normalizedNamespace) score += 12;
   else if (normalizedQuery.includes(normalizedNamespace)) score += 8;
 
-  for (const token of meaningfulJingyiQueryTokens(tokens)) {
+  for (const token of tokens) {
     if (!token) continue;
     if (token === normalizedNamespace) score += 10;
     else if (token.includes(normalizedNamespace)) score += 7;
@@ -1067,31 +1197,29 @@ function scoreJingyiNamespaceAgainstQuery(namespace: string, query: string, toke
 }
 
 function collectQueryMatchedJingyiNamespaces(
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
 ): string[] {
   if (isExactJingyiCommandQuery(query)) return [];
 
+  const terms = meaningfulJingyiQueryTokens(tokens);
   const scores = new Map<string, number>();
-  for (const item of allItems) {
-    if (!isExpandableJingyiApiItem(item)) continue;
-    const namespace = deriveJingyiNamespace(item);
-    if (!namespace) continue;
-    const score = scoreJingyiNamespaceAgainstQuery(namespace, query, tokens);
-    if (score <= 0) continue;
-    scores.set(namespace, Math.max(scores.get(namespace) ?? 0, score));
+  for (const [namespace, items] of index.byNamespace) {
+    if (!items.some(isExpandableJingyiApiItem)) continue;
+    scores.set(namespace, scoreJingyiNamespaceAgainstQuery(namespace, query, terms));
   }
 
   return [...scores.entries()]
+    .filter(([, score]) => score > 0)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
     .slice(0, limit)
     .map(([namespace]) => namespace);
 }
 
 function buildNamespaceJingyiImplementationGroups(
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
@@ -1107,11 +1235,9 @@ function buildNamespaceJingyiImplementationGroups(
     items: JingyiSearchItem[];
   }> = [];
 
-  const namespaces = collectQueryMatchedJingyiNamespaces(allItems, query, tokens, 4);
+  const namespaces = collectQueryMatchedJingyiNamespaces(index, query, tokens, 4);
   for (const namespace of namespaces) {
-    const familyItems = allItems.filter((item) =>
-      isExpandableJingyiApiItem(item) && deriveJingyiNamespace(item) === namespace,
-    );
+    const familyItems = (index.byNamespace.get(namespace) ?? []).filter(isExpandableJingyiApiItem);
     const candidates = rankJingyiFunctionalCandidates(
       familyItems,
       query,
@@ -1121,10 +1247,7 @@ function buildNamespaceJingyiImplementationGroups(
     );
     if (candidates.length < 2) continue;
 
-    const familyScore = candidates.reduce(
-      (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-      0,
-    );
+    const familyScore = scoreJingyiFamily(candidates, query, tokens);
     groups.push({
       family: `${namespace}_*`,
       score: familyScore,
@@ -1180,14 +1303,14 @@ function selectJingyiKeyParams(
   if (item.params.length <= limit) return item.params;
 
   const terms = meaningfulJingyiQueryTokens(tokens);
-  const queryTokens = tokenizeJingyiText(query);
+  const queryTokens = uniqueOrdered([...terms, ...tokenizeJingyiText(query)]);
   const scored = item.params.map((param, index) => {
-    const text = `${param.name} ${param.type} ${param.attributes ?? ""} ${param.description ?? ""}`;
+    const text = normalizeSearchText(`${param.name} ${param.type} ${param.attributes ?? ""} ${param.description ?? ""}`);
     let score = 0;
-    for (const token of uniqueOrdered([...terms, ...queryTokens])) {
+    for (const token of queryTokens) {
       if (!token) continue;
       score += jingyiFieldHitScore(text, token) * 5;
-      if (token.length >= 3 && normalizeSearchText(text).includes(token)) score += 2;
+      if (token.length >= 3 && text.includes(token)) score += 2;
     }
     if (!param.attributes?.includes("可空")) score += 1.5;
     score += Math.max(0, 1 - index * 0.05);
@@ -1213,7 +1336,7 @@ function selectJingyiKeyParams(
 
 function buildFunctionalJingyiImplementationGroups(
   seeds: JingyiSearchItem[],
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
@@ -1236,7 +1359,7 @@ function buildFunctionalJingyiImplementationGroups(
       seenFamilies.add(family);
 
       const candidates = rankJingyiFunctionalCandidates(
-        allItems.filter((item) => {
+        jingyiFamilyPool(index, family).filter((item) => {
           if (!isExpandableJingyiApiItem(item)) return false;
           return isInJingyiFamily(item, family);
         }),
@@ -1247,10 +1370,7 @@ function buildFunctionalJingyiImplementationGroups(
 
       if (candidates.length < 2) continue;
 
-      const familyScore = candidates.reduce(
-        (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-        0,
-      );
+      const familyScore = scoreJingyiFamily(candidates, query, tokens);
       groups.push({
         family,
         score: familyScore,
@@ -1308,11 +1428,12 @@ function scoreRelatedJingyiGroup(
   tokens: string[],
   rrfScores: Map<string, number>,
 ): number {
+  const search = jingyiFunctionalQuery(query, tokens);
   const itemScores = group.items.map((item) => {
     const key = jingyiItemKey(item);
     return (
-      scoreJingyiFunctionalCandidate(item, query, tokens).score +
-      scoreJingyiAnchorAlignment(item, query) +
+      scoreJingyiFunctionalCandidate(item, search).score +
+      scoreJingyiAnchorAlignment(item, search.anchors) +
       (rrfScores.get(key) ?? 0) * 800
     );
   });
@@ -1402,7 +1523,7 @@ function scoreJingyiWorkflowItem(
   const emptyShapePenalty = item.params.length === 0 && item.return_type === "无返回值" ? -12 : 0;
 
   return (
-    scoreJingyiFunctionalCandidate(item, query, tokens).score * 0.32 +
+    scoreJingyiFunctionalCandidate(item, jingyiFunctionalQuery(query, tokens)).score * 0.32 +
     (rrfScores.get(key) ?? 0) * 700 +
     scoreJingyiGraphCentrality(item, [item]) +
     categoryScore +
@@ -1592,7 +1713,7 @@ function rankRelatedJingyiGroups(
 
 function buildRelatedJingyiImplementationGroups(
   seeds: JingyiSearchItem[],
-  allItems: JingyiSearchItem[],
+  index: JingyiLexicalIndex,
   query: string,
   tokens: string[],
   limit: number,
@@ -1617,7 +1738,7 @@ function buildRelatedJingyiImplementationGroups(
       if (!seenFamilies.has(family)) {
         seenFamilies.add(family);
         const candidates = rankJingyiWorkflowItems(
-          [seed, ...allItems.filter((item) => item.class_name === seed.class_name)],
+          [seed, ...(index.byClass.get(seed.class_name) ?? [])],
           family,
           query,
           tokens,
@@ -1625,10 +1746,7 @@ function buildRelatedJingyiImplementationGroups(
         ).slice(0, Math.max(2, Math.min(limit, 10)));
 
         if (candidates.length >= 2) {
-          const familyScore = candidates.reduce(
-            (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-            0,
-          );
+          const familyScore = scoreJingyiFamily(candidates, query, tokens);
           groups.push({
             family,
             score: familyScore,
@@ -1646,7 +1764,7 @@ function buildRelatedJingyiImplementationGroups(
         seenFamilies.add(family);
         const className = seed.return_type;
         const candidates = rankJingyiWorkflowItems(
-          [seed, ...allItems.filter((item) => item.class_name === className)],
+          [seed, ...(index.byClass.get(className) ?? [])],
           family,
           query,
           tokens,
@@ -1654,10 +1772,7 @@ function buildRelatedJingyiImplementationGroups(
         ).slice(0, Math.max(2, Math.min(limit, 10)));
 
         if (candidates.length >= 2) {
-          const familyScore = candidates.reduce(
-            (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-            0,
-          );
+          const familyScore = scoreJingyiFamily(candidates, query, tokens);
           groups.push({
             family,
             score: familyScore,
@@ -1674,7 +1789,7 @@ function buildRelatedJingyiImplementationGroups(
       seenFamilies.add(family);
 
       const candidates = rankJingyiFunctionalCandidates(
-        allItems.filter((item) => item.category === seed.category && isInJingyiFamily(item, family)),
+        jingyiFamilyPool(index, family).filter((item) => item.category === seed.category && isInJingyiFamily(item, family)),
         query,
         tokens,
         Math.max(2, Math.min(limit, 8)),
@@ -1682,10 +1797,7 @@ function buildRelatedJingyiImplementationGroups(
 
       if (candidates.length < 2) continue;
 
-      const familyScore = candidates.reduce(
-        (total, item) => total + scoreJingyiFunctionalCandidate(item, query, tokens).score,
-        0,
-      );
+      const familyScore = scoreJingyiFamily(candidates, query, tokens);
       groups.push({
         family,
         score: familyScore,
@@ -1842,8 +1954,7 @@ function cleanParsedEFileCell(value: string | undefined): string {
 }
 
 function splitParsedEFileFields(line: string, prefix: string): string[] {
-  const body = line.slice(prefix.length).trim();
-  return body.split(",").map(cleanParsedEFileCell);
+  return splitECodeFields(line, prefix);
 }
 
 function formatParsedEFileSignature(item: ParsedEFilePublicApi): string {
@@ -1989,7 +2100,8 @@ function parsedEFileApiPayload(item: ParsedEFilePublicApi) {
     line: item.line,
     description: trimOutput(item.description, 260),
     signature: trimOutput(item.signature, 620),
-    params: item.params.slice(0, 10).map((param) => ({
+    parameter_count: item.params.length,
+    params: item.params.map((param) => ({
       name: param.name,
       type: param.type,
       array: param.array,
@@ -2224,17 +2336,16 @@ export function extractParsedEFilePublicApis(output: string, userInput: string, 
 }
 
 function rankReadableECodeFiles(file: string): number {
-  const normalized = file.replace(/\\/g, "/");
-  if (normalized === "全局变量.e.txt" || normalized.endsWith("/全局变量.e.txt")) return 0;
-  if (normalized.includes("/代码/") && normalized.endsWith(".e.txt")) return 1;
-  if (normalized.endsWith(".txt") || normalized.endsWith(".json") || normalized.endsWith(".list")) {
-    return 2;
-  }
+  const normalized = file.split(String.fromCharCode(92)).join("/").toLowerCase();
+  if (isECodeBackendPath(normalized)) return 99;
+  if (isECodeTextSourcePath(normalized)) return /(?:^|\/)[.]?全局变量(?:\.e)?\.txt$/.test(normalized) ? 0 : 1;
+  if (isECodeWindowPath(normalized)) return 2;
+  if (normalized.endsWith(".txt") || normalized.endsWith(".json") || normalized.endsWith(".list")) return 3;
   return 99;
 }
 
 function isInsideExportedModule(file: string): boolean {
-  return file.replace(/\\/g, "/").includes("/模块/");
+  return isECodeModulePath(file);
 }
 
 function collectReadableECodeFiles(files: string[], limit = 20): string[] {
@@ -2247,488 +2358,25 @@ function collectReadableECodeFiles(files: string[], limit = 20): string[] {
     .slice(0, limit);
 }
 
-function addFinding(
-  findings: ECodeAnalysisFinding[],
-  finding: ECodeAnalysisFinding,
-  limit = 120,
-): void {
-  if (findings.length >= limit) return;
-  findings.push({
-    ...finding,
-    evidence: trimOutput(finding.evidence.replace(/\s+/g, " ").trim(), 260),
-  });
-}
 
-function normalizeECodeBodyForDuplicate(body: string): string {
-  return body
-    .replace(/'[\s\S]*?(?=\r?\n|$)/g, "")
-    .replace(/“[^”]*”/g, "S")
-    .replace(/"[^"]*"/g, "S")
-    .replace(/\b\d+\b/g, "N")
-    .replace(/\s+/g, "")
-    .replace(/[，,]+/g, ",")
-    .trim();
-}
 
-function extractSubprogramBody(content: string, subprogram: ECodeSubprogramSummary): string {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const start = Math.max(0, subprogram.line - 1);
-  const end = Math.min(lines.length, start + Math.max(1, subprogram.line_count));
-  return lines.slice(start, end).join("\n");
-}
-
-function commonCalls(items: ECodeSubprogramSummary[]): string[] {
-  if (items.length === 0) return [];
-  const callSets = items.map((item) => new Set(item.calls));
-  const first = callSets[0];
-  const rest = callSets.slice(1);
-  if (!first) return [];
-  return [...first]
-    .filter((call) => rest.every((calls) => calls.has(call)))
-    .slice(0, 12);
-}
-
-function uniquePathsFromFindings(findings: ECodeAnalysisFinding[], limit = 8): string[] {
-  const paths: string[] = [];
-  for (const finding of findings) {
-    if (!paths.includes(finding.path)) paths.push(finding.path);
-    if (paths.length >= limit) break;
-  }
-  return paths;
-}
-
-function tokenizeFocus(text: string): string[] {
-  return [...new Set(
-    text
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}_]+/u)
-      .map((item) => item.trim())
-      .filter((item) => [...item].length >= 2)
-      .slice(0, 80),
-  )];
-}
-
-function scoreECodeFileForFocus(file: ECodeSourceFileSummary, focusTokens: string[]): number {
-  if (focusTokens.length === 0) return 0;
-  const haystack = [
-    file.relative_path,
-    file.kind,
-    file.assembly ?? "",
-    ...file.support_libraries,
-    ...file.assembly_variables,
-    ...file.subprograms.flatMap((subprogram) => [
-      subprogram.name,
-      subprogram.signature,
-      ...subprogram.locals,
-      ...subprogram.calls,
-    ]),
-  ].join(" ").toLowerCase();
-
-  return focusTokens.reduce((score, token) => (
-    haystack.includes(token) ? score + Math.min(12, token.length) : score
-  ), 0);
-}
-
-function pushUniquePath(paths: string[], value: string | null | undefined, limit = 20): void {
-  if (!value || paths.includes(value) || paths.length >= limit) return;
-  paths.push(value);
-}
-
-function makeSourceSnippet(
-  file: ECodeSourceFileSummary,
-  content: string,
-  line: number,
-  reason: string,
-  radius = 6,
-): ECodeContextSnippet {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const startLine = Math.max(1, line - radius);
-  const endLine = Math.min(lines.length, line + radius);
-  const snippet = lines
-    .slice(startLine - 1, endLine)
-    .map((item, index) => `${String(startLine + index).padStart(4, " ")} | ${item}`)
-    .join("\n");
-  return {
-    path: file.path,
-    relative_path: file.relative_path,
-    start_line: startLine,
-    end_line: endLine,
-    reason,
-    content: trimOutput(snippet, 4000),
-  };
-}
-
-function lineRangesOverlap(a: ECodeContextSnippet, b: ECodeContextSnippet): boolean {
-  return a.path === b.path && a.start_line <= b.end_line && b.start_line <= a.end_line;
-}
-
-async function loadECodeProjectMap(
-  ecodeDir: string,
-  includeModules: boolean,
-  maxFiles: number | null,
-): Promise<ECodeProjectMapResult> {
-  return invoke<ECodeProjectMapResult>("summarize_ecode_project_for_agent", {
-    ecodeDir,
-    includeModules,
-    maxFiles,
-  });
-}
-
-async function analyzeECodeProjectContent(
-  ecodeDir: string,
-  includeModules: boolean,
-  maxFiles: number | null,
-): Promise<ECodeProjectAnalysisResult> {
-  const projectMap = await loadECodeProjectMap(ecodeDir, includeModules, maxFiles);
-  const findings: ECodeAnalysisFinding[] = [];
-  const duplicateIndex = new Map<
-    string,
-    Array<{
-      file: ECodeSourceFileSummary;
-      subprogram: ECodeSubprogramSummary;
-      body: string;
-    }>
-  >();
-
-  let hardcodedUrlCount = 0;
-  let insecureHttpUrlCount = 0;
-  let selectorCount = 0;
-  let networkCallCount = 0;
-  let emptyComponentCount = 0;
-  let sensitiveFieldCount = 0;
-  let analyzedFileCount = 0;
-  const subprogramCount = projectMap.source_files.reduce(
-    (total, file) => total + file.subprograms.length,
-    0,
-  );
-
-  for (const file of projectMap.source_files) {
-    const read = await invoke<ReadFileResult>("read_text_file_for_agent", {
-      filePath: file.path,
-      maxChars: 240_000,
-    });
-    analyzedFileCount += 1;
-    const content = read.content.replace(/\r\n/g, "\n");
-    const lines = content.split("\n");
-
-    if (read.truncated) {
-      addFinding(findings, {
-        severity: "warning",
-        kind: "truncated_source",
-        title: "源码读取被截断",
-        path: file.path,
-        relative_path: file.relative_path,
-        line: 1,
-        evidence: `${read.bytes} bytes`,
-        suggestion: "需要优化该文件时先单独 read_file 提高 max_chars，避免基于截断内容改代码。",
-      });
-    }
-
-    if (
-      (file.kind === "类模块" || file.kind === "窗口程序集") &&
-      file.subprograms.length === 0
-    ) {
-      emptyComponentCount += 1;
-      addFinding(findings, {
-        severity: "info",
-        kind: "empty_component",
-        title: "空壳组件",
-        path: file.path,
-        relative_path: file.relative_path,
-        line: 1,
-        evidence: `${file.kind} ${file.assembly ?? ""} 没有子程序`,
-        suggestion: "确认是否为预留组件；如果长期不用，可移除或补充职责，减少模型和人工理解成本。",
-      });
-    }
-
-    for (const subprogram of file.subprograms) {
-      const body = extractSubprogramBody(content, subprogram);
-      const normalized = normalizeECodeBodyForDuplicate(body);
-      if (normalized.length >= 70 && subprogram.line_count >= 3) {
-        const bucket = duplicateIndex.get(normalized) ?? [];
-        bucket.push({ file, subprogram, body });
-        duplicateIndex.set(normalized, bucket);
-      }
-
-      if (subprogram.line_count <= 3 && subprogram.calls.length === 0 && subprogram.locals.length === 0) {
-        emptyComponentCount += 1;
-        addFinding(findings, {
-          severity: "info",
-          kind: "empty_subprogram",
-          title: "空子程序",
-          path: file.path,
-          relative_path: file.relative_path,
-          line: subprogram.line,
-          evidence: subprogram.signature,
-          suggestion: "确认是否为事件占位；不需要时可清理，或在注释中说明预留原因。",
-        });
-      }
-    }
-
-    lines.forEach((line, index) => {
-      const lineNo = index + 1;
-      const urls = [...line.matchAll(/https?:\/\/[^\s"'“”）)>,，]+/g)].map((match) => match[0]);
-      for (const url of urls) {
-        hardcodedUrlCount += 1;
-        if (url.startsWith("http://")) insecureHttpUrlCount += 1;
-        addFinding(findings, {
-          severity: url.startsWith("http://") ? "risk" : "warning",
-          kind: url.startsWith("http://") ? "insecure_hardcoded_url" : "hardcoded_url",
-          title: url.startsWith("http://") ? "明文 HTTP 地址硬编码" : "URL 硬编码",
-          path: file.path,
-          relative_path: file.relative_path,
-          line: lineNo,
-          evidence: line,
-          suggestion: "把远程地址集中到配置/常量，并优先使用 HTTPS；更新/日志地址建议加超时、失败提示和内容校验。",
-        });
-      }
-
-      const selectors = [
-        ...line.matchAll(/[“"]#[^“"\s,，）)]+[”"]?/g),
-      ].map((match) => match[0]);
-      if (selectors.length > 0) {
-        selectorCount += selectors.length;
-        addFinding(findings, {
-          severity: "warning",
-          kind: "hardcoded_selector",
-          title: "页面选择器硬编码",
-          path: file.path,
-          relative_path: file.relative_path,
-          line: lineNo,
-          evidence: line,
-          suggestion: "把选择器集中管理，并在写入元素前检查元素是否存在，避免网页结构变化后静默失败。",
-        });
-      }
-
-      if (/网页_访问S|网页_访问|网络_/.test(line)) {
-        networkCallCount += 1;
-        addFinding(findings, {
-          severity: "warning",
-          kind: "network_call",
-          title: "网络调用缺少显式失败处理",
-          path: file.path,
-          relative_path: file.relative_path,
-          line: lineNo,
-          evidence: line,
-          suggestion: "网络调用结果应判断空值/异常内容，并给用户可见提示；更新链接应做可信校验。",
-        });
-      }
-
-      if (/identitynumber|mobile|身份证|手机号|txt_name|姓名/i.test(line)) {
-        sensitiveFieldCount += 1;
-        addFinding(findings, {
-          severity: "risk",
-          kind: "sensitive_form_field",
-          title: "涉及个人信息字段",
-          path: file.path,
-          relative_path: file.relative_path,
-          line: lineNo,
-          evidence: line,
-          suggestion: "填写身份证、手机号、姓名前应做格式校验；日志和错误提示不要泄露完整个人信息。",
-        });
-      }
-    });
-  }
-
-  const duplicateGroups: ECodeDuplicateGroup[] = [];
-  for (const [, group] of duplicateIndex) {
-    if (group.length < 2) continue;
-    const summaries = group.map((item) => item.subprogram);
-    duplicateGroups.push({
-      title: `重复逻辑：${group.map((item) => item.subprogram.name).join(" / ")}`,
-      normalized_size: normalizeECodeBodyForDuplicate(group[0].body).length,
-      locations: group.map((item) => ({
-        name: item.subprogram.name,
-        path: item.file.path,
-        relative_path: item.file.relative_path,
-        line: item.subprogram.line,
-        line_count: item.subprogram.line_count,
-      })),
-      shared_calls: commonCalls(summaries),
-      suggestion: "抽成公共子程序或类方法，窗口事件只传入 URL/控件/选择器等差异参数。",
-    });
-  }
-
-  duplicateGroups.sort((a, b) => b.normalized_size - a.normalized_size);
-  for (const group of duplicateGroups.slice(0, 20)) {
-    const first = group.locations[0];
-    addFinding(findings, {
-      severity: "warning",
-      kind: "duplicate_logic",
-      title: group.title,
-      path: first.path,
-      relative_path: first.relative_path,
-      line: first.line,
-      evidence: group.locations
-        .map((item) => `${item.relative_path}:${item.line} ${item.name}`)
-        .join(" | "),
-      suggestion: group.suggestion,
-    });
-  }
-
-  const severityRank: Record<ECodeAnalysisFinding["severity"], number> = {
-    risk: 0,
-    warning: 1,
-    info: 2,
-  };
-  findings.sort((a, b) => {
-    const severityDiff = severityRank[a.severity] - severityRank[b.severity];
-    if (severityDiff !== 0) return severityDiff;
-    const pathDiff = a.relative_path.localeCompare(b.relative_path, "zh-CN");
-    return pathDiff !== 0 ? pathDiff : a.line - b.line;
-  });
-
-  const metrics = {
-    source_file_count: projectMap.source_file_count,
-    analyzed_file_count: analyzedFileCount,
-    skipped_module_file_count: projectMap.skipped_module_file_count,
-    subprogram_count: subprogramCount,
-    hardcoded_url_count: hardcodedUrlCount,
-    insecure_http_url_count: insecureHttpUrlCount,
-    selector_count: selectorCount,
-    network_call_count: networkCallCount,
-    duplicate_group_count: duplicateGroups.length,
-    empty_component_count: emptyComponentCount,
-    sensitive_field_count: sensitiveFieldCount,
-  };
-
-  return {
-    success: true,
-    ecode_dir: projectMap.ecode_dir,
-    summary:
-      `已分析 ${metrics.analyzed_file_count}/${metrics.source_file_count} 个主工程源码文件：` +
-      `发现 ${metrics.duplicate_group_count} 组重复逻辑、${metrics.hardcoded_url_count} 个硬编码 URL、` +
-      `${metrics.selector_count} 个页面选择器、${metrics.network_call_count} 处网络调用、` +
-      `${metrics.empty_component_count} 个空壳组件/子程序。`,
-    project_map: {
-      ...projectMap,
-      source_files: projectMap.source_files.slice(0, 20),
-    },
-    metrics,
-    findings: findings.slice(0, 80),
-    duplicate_groups: duplicateGroups.slice(0, 20),
-    recommended_next_reads: uniquePathsFromFindings(findings, 10),
-    note:
-      "这是基于导出文本工程的静态分析事实，用来帮助模型选择要读取和修改的文件；真正改代码前仍应 read_file 读取目标 .e.txt 的完整内容。",
-  };
-}
-
-async function buildECodeContextPack(
-  ecodeDir: string,
-  focus: string | null,
-  includeModules: boolean,
-  maxFiles: number | null,
-  maxSnippets: number | null,
-): Promise<ECodeContextPackResult> {
-  const analysis = await analyzeECodeProjectContent(ecodeDir, includeModules, maxFiles);
-  const projectMap = await loadECodeProjectMap(ecodeDir, includeModules, maxFiles);
-  const focusTokens = tokenizeFocus(focus ?? "");
-  const fileScores = new Map<string, number>();
-  for (const file of projectMap.source_files) {
-    fileScores.set(file.path, scoreECodeFileForFocus(file, focusTokens));
-  }
-
-  const candidatePaths: string[] = [];
-  for (const path of analysis.recommended_next_reads) {
-    pushUniquePath(candidatePaths, path, 24);
-  }
-  for (const file of [...projectMap.source_files].sort((a, b) => {
-    const scoreDiff = (fileScores.get(b.path) ?? 0) - (fileScores.get(a.path) ?? 0);
-    if (scoreDiff !== 0) return scoreDiff;
-    return a.relative_path.localeCompare(b.relative_path, "zh-CN");
-  })) {
-    if ((fileScores.get(file.path) ?? 0) > 0) pushUniquePath(candidatePaths, file.path, 24);
-  }
-  for (const path of projectMap.recommended_read_order) {
-    pushUniquePath(candidatePaths, path, 24);
-  }
-
-  const selectedFiles = candidatePaths
-    .map((path) => projectMap.source_files.find((file) => file.path === path))
-    .filter((file): file is ECodeSourceFileSummary => Boolean(file))
-    .slice(0, Math.max(1, Math.min(maxFiles ?? 6, 12)));
-  const snippetLimit = Math.max(1, Math.min(maxSnippets ?? 24, 60));
-
-  const files: ECodeContextFile[] = [];
-  let usedSnippets = 0;
-  for (const file of selectedFiles) {
-    const read = await invoke<ReadFileResult>("read_text_file_for_agent", {
-      filePath: file.path,
-      maxChars: 120_000,
-    });
-    const content = read.content.replace(/\r\n/g, "\n");
-    const snippets: ECodeContextSnippet[] = [];
-    const fileFindings = analysis.findings.filter((finding) => finding.path === file.path);
-
-    for (const finding of fileFindings) {
-      if (usedSnippets >= snippetLimit) break;
-      const snippet = makeSourceSnippet(file, content, finding.line, finding.title);
-      if (!snippets.some((existing) => lineRangesOverlap(existing, snippet))) {
-        snippets.push(snippet);
-        usedSnippets += 1;
-      }
-    }
-
-    if (snippets.length === 0 && usedSnippets < snippetLimit) {
-      const firstSubprogram = file.subprograms[0];
-      const anchorLine = firstSubprogram?.line ?? 1;
-      snippets.push(
-        makeSourceSnippet(
-          file,
-          content,
-          anchorLine,
-          firstSubprogram ? `入口子程序：${firstSubprogram.name}` : "文件开头",
-          firstSubprogram ? 8 : 10,
-        ),
-      );
-      usedSnippets += 1;
-    }
-
-    files.push({
-      path: file.path,
-      relative_path: file.relative_path,
-      kind: file.kind,
-      chars: file.chars,
-      lines: file.lines,
-      support_libraries: file.support_libraries,
-      assembly: file.assembly,
-      assembly_variables: file.assembly_variables.slice(0, 40),
-      subprograms: file.subprograms.slice(0, 80),
-      snippets,
-    });
-  }
-
-  return {
-    success: true,
-    ecode_dir: analysis.ecode_dir,
-    summary:
-      `已生成上下文包：${files.length} 个主工程文件、${files.reduce((total, file) => total + file.snippets.length, 0)} 段源码片段。` +
-      (focusTokens.length > 0 ? ` focus=${focusTokens.slice(0, 12).join(", ")}` : ""),
-    metrics: analysis.metrics,
-    files,
-    findings: analysis.findings.slice(0, 40),
-    duplicate_groups: analysis.duplicate_groups.slice(0, 10),
-    recommended_full_reads: files.map((file) => file.path),
-    note:
-      "这是面向模型的项目上下文包，用于决定下一步读取和修改哪些文件；真正覆盖保存前仍要 read_file 读取目标文件完整内容，避免只凭片段改动。",
-  };
-}
-
-export async function searchJingyiKnowledge(query: string, limit = 8) {
+export async function searchJingyiKnowledge(query: string, limit = 8, signal?: AbortSignal) {
   const safeLimit = Math.max(1, Math.min(limit, 20));
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     try {
-      return await invoke("search_jingyi_module_rust", {
+      return await invokeTask("search_jingyi_module_rust", {
         query,
         limit: safeLimit,
-      });
+      }, signal);
     } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       console.warn("[eaicoding] Rust Jingyi search failed; falling back to TS search", error);
     }
   }
   const tokens = expandJingyiQuery(query);
-  const allItems = await getEnrichedJingyiItems();
-  const lexicalIndex = await getJingyiLexicalIndex();
+  const { JINGYI_ITEMS } = await import("@/services/agent/knowledge/jingyi-data");
+  const lexicalIndex = await getJingyiLexicalIndex(JINGYI_ITEMS);
+  const allItems = lexicalIndex.items;
   const evidenceTokens = filterJingyiTokensByCorpus(tokens, lexicalIndex);
   const retrievalTokens = evidenceTokens.length > 0 ? evidenceTokens : tokens;
   const lexicalMatches = rankJingyiLexicalMatches(lexicalIndex, query, retrievalTokens, safeLimit * 3);
@@ -2803,18 +2451,18 @@ export async function searchJingyiKnowledge(query: string, limit = 8) {
     ...feedbackMatches,
   ];
   const rawRelatedGroups = [
-    ...buildNamespaceJingyiImplementationGroups(allItems, query, expandedCandidateTokens, safeLimit),
+    ...buildNamespaceJingyiImplementationGroups(lexicalIndex, query, expandedCandidateTokens, safeLimit),
     ...buildCapabilityJingyiImplementationGroups(allItems, query, expandedCandidateTokens, safeLimit),
     ...buildFunctionalJingyiImplementationGroups(
       expandedSeedItems,
-      allItems,
+      lexicalIndex,
       query,
       expandedCandidateTokens,
       safeLimit,
     ),
     ...buildRelatedJingyiImplementationGroups(
       expandedSeedItems,
-      allItems,
+      lexicalIndex,
       query,
       expandedCandidateTokens,
       safeLimit,
@@ -2986,15 +2634,15 @@ export interface WriteTextResult {
 const listWorkspaceFiles: RegisteredTool = {
   definition: {
     name: "list_workspace_files",
-    description: "浏览当前会话工作区目录，每页最多200项。先浏览再读取源码；对子目录继续传返回的绝对路径 directory，续页传 next_offset。不要将二进制 .e/.ec 当作文本读取。",
+    description: "浏览当前会话工作区目录，每页最多200项。读取不受工作区写入范围限制，可将 directory 指向工作区外的绝对路径。先浏览再读取源码；对子目录继续传返回的绝对路径 directory，续页传 next_offset。不要将二进制 .e/.ec 当作文本读取。",
     parameters: { type: "object", properties: {
-      directory: { type: "string", description: "工作区内的目录绝对路径；省略则浏览工作区根目录。", nullable: true },
+      directory: { type: "string", description: "目录绝对路径；省略则浏览工作区根目录。", nullable: true },
       offset: { type: "integer", description: "分页偏移，首轮为0，续页使用 next_offset。", nullable: true },
     }, required: [] },
   },
   executor: async (args, ctx) => {
     if (!ctx.workspaceRoot) throw new Error("请先在会话顶部选择工作区文件夹");
-    return invokeTask("list_workspace_directory", { root: ctx.workspaceRoot, directory: readString(args, "directory"), offset: Math.max(0, Math.floor(typeof args.offset === "number" ? args.offset : 0)) }, ctx.signal);
+    return invokeTask("list_workspace_directory", { root: ctx.workspaceRoot, directory: readString(args, "directory"), offset: Math.max(0, Math.floor(typeof args.offset === "number" ? args.offset : 0)), allowOutside: true }, ctx.signal);
   },
 };
 
@@ -3003,8 +2651,8 @@ const readFile: RegisteredTool = {
     name: "read_file",
     description:
       "读取本地文件内容，自动识别 UTF-8 / GBK 编码（易语言文件通常为 GBK）。" +
-      "适用于 .epl .txt .ini .json .csv .log .md 以及导出的 .e.txt 等文本文件。" +
-      "当用户提到文本文件路径时，先用此工具读取内容再分析；对于 .e / .ec 二进制工程文件，应改用 parse_efile。",
+      "适用于 .epl .txt .xml .ini .json .csv .log .md，以及 e-packager 的 src/*.txt 源码（兼容旧 .e.txt）。" +
+      "窗口控件 XML 用 read_window_controls 分页查看结构与 code_hash，避免读取或重传 base64 长行。其他文本先读取再分析；对于 .e / .ec 二进制工程文件，应改用 parse_efile。",
     parameters: {
       type: "object",
       properties: {
@@ -3014,26 +2662,47 @@ const readFile: RegisteredTool = {
         },
         max_chars: {
           type: "integer",
-          description: "每页最多字符数，默认及上限 6000；继续读取时传返回的 next_start_char。",
+          description: "每页最多字符数，必须为安全正整数；省略或 null 默认 6000，超过 6000 按 6000 读取；续页传 next_start_char。",
+          minimum: 1,
+          maximum: Number.MAX_SAFE_INTEGER,
+          default: 6000,
           nullable: true,
         },
-        start_char: { type: "integer", description: "续页的字符偏移，原样传上一页 next_start_char。", nullable: true },
-        start_line: { type: "integer", description: "从第几行开始，1 起；与 start_char 二选一。", nullable: true },
-        max_lines: { type: "integer", description: "最多读取多少行，仍受每页字符上限约束。", nullable: true },
+        start_char: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "字符偏移，必须为安全非负整数；首次读取可省略、传 null 或 0；续页原样传 next_start_char。与 start_line 不能同时为非 null。", nullable: true },
+        start_line: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "从第几行开始，必须为安全正整数（1 起）；与 start_char 不能同时为非 null。", nullable: true },
+        max_lines: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "最多读取多少行，必须为安全正整数，仍受每页字符上限约束。", nullable: true },
       },
       required: ["file_path"],
+      anyOf: [
+        { type: "object", properties: { start_char: { type: "null" } } },
+        { type: "object", properties: { start_line: { type: "null" } } },
+      ],
     },
   },
   executor: async (args, ctx) => {
     const filePath = readString(args, "file_path");
     if (!filePath) throw new Error("缺少必填参数 file_path");
-    const maxChars = Math.max(1, Math.min(typeof args.max_chars === "number" ? args.max_chars : 6000, 6000));
+    const readOptionalInteger = (key: string, minimum: number): number | null => {
+      const value = args[key];
+      if (value === undefined || value === null) return null;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
+        throw new Error(`read_file 参数 ${key} 必须是 ${minimum} 到 ${Number.MAX_SAFE_INTEGER} 之间的安全整数，或省略/传 null`);
+      }
+      return value;
+    };
+    const maxChars = Math.min(readOptionalInteger("max_chars", 1) ?? 6000, 6000);
+    const startChar = readOptionalInteger("start_char", 0);
+    const startLine = readOptionalInteger("start_line", 1);
+    const maxLines = readOptionalInteger("max_lines", 1);
+    if (startChar !== null && startLine !== null) {
+      throw new Error("read_file 参数 start_char 与 start_line 不能同时为非 null；请选择字符偏移或行号");
+    }
     const result = await invokeTask<ReadFileResult>("read_text_file_for_agent", {
       filePath,
       maxChars,
-      startChar: typeof args.start_char === "number" ? args.start_char : null,
-      startLine: typeof args.start_line === "number" ? args.start_line : null,
-      maxLines: typeof args.max_lines === "number" ? args.max_lines : null,
+      startChar,
+      startLine,
+      maxLines,
     }, ctx.signal);
     return result;
   },
@@ -3043,24 +2712,12 @@ const scanEasyLanguageEnv: RegisteredTool = {
   definition: {
     name: "scan_easy_language_env",
     description:
-      "扫描本机易语言安装目录，只返回环境与依赖清单（支持库 .fne、模块 .ec、编译相关工具），不建立帮助文档知识库。" +
+      "扫描随包易语言环境（内置 eroot，已合并用户本地目录），只返回环境与依赖清单（支持库 .fne、模块 .ec、编译相关工具），不建立帮助文档知识库。" +
       "在分析/优化/编译项目时可先调用它确认本机有哪些支持库和模块，避免推荐不存在的依赖。",
-    parameters: {
-      type: "object",
-      properties: {
-        root_path: {
-          type: "string",
-          description: "可选易语言安装目录，例如 D:\\e。留空时自动探测常见路径。",
-          nullable: true,
-        },
-      },
-    },
+    parameters: { type: "object", properties: {} },
   },
-  executor: async (args, ctx) => {
-    const rootPath = readString(args, "root_path");
-    const result = await invokeTask<EasyLanguageEnvScanResult>("scan_easy_language_env", {
-      rootPath: rootPath ?? null,
-    }, ctx.signal);
+  executor: async (_args, ctx) => {
+    const result = await invokeTask<EasyLanguageEnvScanResult>("scan_easy_language_env", {}, ctx.signal);
     return {
       root: result.root,
       exists: result.exists,
@@ -3105,7 +2762,7 @@ const searchJingyiModule: RegisteredTool = {
     const query = readString(args, "query");
     if (!query) throw new Error("缺少必填参数 query");
     const limit = Math.max(1, Math.min(typeof args.limit === "number" ? args.limit : 8, 20));
-    return searchJingyiKnowledge(query, limit);
+    return searchJingyiKnowledge(query, limit, ctx.signal);
   },
 };
 
@@ -3156,6 +2813,7 @@ const searchUserModulesTool: RegisteredTool = {
     const limit = Math.max(1, Math.min(typeof args.limit === "number" ? args.limit : 10, 25));
     const moduleNames = readStringArray(args, "module_names");
     const moduleIds = readStringArray(args, "module_ids");
+    const { searchUserModules } = await import("@/services/knowledge/module-search");
     const result = await searchUserModules(query, {
       limit,
       moduleNames: moduleNames.length > 0 ? moduleNames : undefined,
@@ -3296,11 +2954,12 @@ const updatePlan: RegisteredTool = {
 };
 
 const parseEFile: RegisteredTool = {
+  readOnly: true,
   definition: {
     name: "parse_efile",
     description:
-      "解析本地 .e 或 .ec 文件，返回反编译源码摘要（子程序列表、参数、局部变量、代码逻辑）、引用的支持库和模块列表。" +
-      "对于 .e 主程序：输出包含完整的子程序结构和代码，以及引用了哪些支持库和 .ec 模块——这是分析/优化主程序的第一步。" +
+      "只读解析本地 .e 或 .ec 文件，不修改源工程。返回反编译源码摘要（子程序列表、参数、局部变量、代码逻辑）、引用的支持库和模块列表。" +
+      "返回完整解析原文 output 和本次输出路径/哈希；大结果先完整归档再节选，用 read_tool_output 按 output_ref 回读中间原文。对于 .e 主程序可结合导出工程地图核对窗口、配置与依赖。" +
       "对于 .ec 模块：输出模块所有公开子程序的接口信息，但通常体量很大（一个模块可能有上千 API）。" +
       "【优先级提示】.ec 模块如果是用户已上传到「设置 → 模块库」的，应优先用 search_user_modules 按需查询而不是本工具——search 返回结构化匹配，token 占用低；只在 search 召回为空、需要遍历模块全部 .程序集 / 公开接口、或要看具体实现（私有子程序）时才调本工具。" +
       "切勿对 .e/.ec 调 read_file（二进制格式会返回乱码导致推理失败）。",
@@ -3327,18 +2986,23 @@ const parseEFile: RegisteredTool = {
       public_api_index: result.success && isModule
         ? extractParsedEFilePublicApis(output, ctx.userInput, 56)
         : undefined,
+      output,
+      output_path: result.output_path,
+      input_sha256: result.input_sha256,
+      output_sha256: result.output_sha256,
+      output_chars: [...output].length,
       output_excerpt: trimOutput(output, isModule ? 12_000 : 8_000),
       error: result.error,
     };
   },
 };
 
-/** Convert an .e file to e2txt-style folder source. */
+/** Convert an .e file to an e-packager project. */
 const exportECode: RegisteredTool = {
   definition: {
     name: "export_efile_to_ecode",
     description:
-      "把 .e 文件导出为 e2txt 文本工程目录，方便逐行查看子程序源码。",
+      "把 .e 文件导出为 e-packager 文本工程：src/*.txt 为源码，src/*.xml 为原生窗口，project/_meta.json 为工程元数据。隐藏 native bin/maps/identity 由后端保留维护，禁止手改。",
     parameters: {
       type: "object",
       properties: {
@@ -3348,7 +3012,7 @@ const exportECode: RegisteredTool = {
         },
         output_path: {
           type: "string",
-          description: "可选输出目录，留空时使用默认 AppLocalData/ecode/<name>。",
+          description: "可选新建文本工程目录；留空时使用设置的源码生成目录或默认 AppLocalData/ecode/<name>。已有 .e 的回编目标仍为原路径。",
           nullable: true,
         },
       },
@@ -3369,13 +3033,14 @@ const exportECode: RegisteredTool = {
     const readableFiles = collectReadableECodeFiles(result.files);
     return {
       success: result.success,
+      source_path: result.source_path ?? targetPath,
       ecode_dir: result.ecode_dir,
       output_path: result.output_path ?? result.ecode_dir,
       files: result.files.slice(0, 50),
       readable_files: readableFiles,
       recommended_read_order: readableFiles.slice(0, 8),
       note:
-        "下一步优先调用 summarize_ecode_project 生成项目地图；如果要优化/重构，再调用 analyze_ecode_project 找重复逻辑、硬编码和风险点，然后按 recommended_next_reads / recommended_read_order 读取关键 .e.txt 文本源码。导出目录根部的 代码.e 通常仍是二进制工程文件，不适合直接 read_file。",
+        "按任务需要选择后续操作：相关 src/*.txt 源码用 read_file，窗口 XML 用 read_window_controls → preview_window_control_edit → edit_window_controls；删除或改名前先查代码引用，提交后按需 build_ecode_project 回包验证。也可用 summarize_ecode_project 查看地图或 analyze_ecode_project 做质量分析。project/_meta.json 与隐藏 native bin/maps/identity 由后端自动维护，不能凭空改 ID，也不要删除。旧文本工程可读取分析，回编前须从原 .e 重新导出为新格式。",
       file_count: result.files.length,
       stderr: trimOutput(result.stderr, 1500),
     };
@@ -3387,7 +3052,7 @@ const summarizeECodeProject: RegisteredTool = {
     name: "summarize_ecode_project",
     description:
       "为 export_efile_to_ecode 导出的易语言文本工程生成项目地图。" +
-      "返回主工程源码文件、窗口/类程序集、子程序入口、支持库、建议读取顺序；默认跳过 模块/ 下的精易模块等大型依赖源码，避免把依赖库当成主项目。",
+      "返回主工程 src/*.txt 源码、src/*.xml 窗口、子程序入口、支持库和建议读取顺序；默认跳过 ecom/ 模块依赖，兼容读取旧 模块/ 目录。",
     parameters: {
       type: "object",
       properties: {
@@ -3397,7 +3062,7 @@ const summarizeECodeProject: RegisteredTool = {
         },
         include_modules: {
           type: "boolean",
-          description: "是否包含 模块/ 下的依赖源码。默认 false；分析主程序时不要开启。",
+          description: "是否包含 ecom/（兼容旧 模块/）下的依赖源码。默认 false；分析主程序时不要开启。",
           nullable: true,
         },
         max_files: {
@@ -3428,7 +3093,7 @@ const analyzeECodeProject: RegisteredTool = {
     name: "analyze_ecode_project",
     description:
       "对 export_efile_to_ecode 导出的易语言文本工程做静态质量分析。" +
-      "它会读取主工程 .e.txt，返回重复子程序、硬编码 URL/选择器、网络调用、空壳组件、个人信息字段等结构化事实；默认跳过 模块/ 依赖源码。",
+      "它会读取主工程源码及工程地图，返回静态质量线索、模块/支持库依赖，以及窗口事件到处理子程序和词法调用引用的影响关系，并标记未解析项与扫描覆盖情况。调用候选不代表类型或动态派发已解析，默认跳过模块依赖源码。",
     parameters: {
       type: "object",
       properties: {
@@ -3438,12 +3103,14 @@ const analyzeECodeProject: RegisteredTool = {
         },
         include_modules: {
           type: "boolean",
-          description: "是否分析 模块/ 下的依赖源码。默认 false；优化主程序时不要开启。",
+          description: "是否分析 ecom/（兼容旧 模块/）下的依赖源码。默认 false；优化主程序时不要开启。",
           nullable: true,
         },
         max_files: {
           type: "integer",
-          description: "最多分析多少个源码文件，默认 40。",
+          description: "最多分析多少个源码文件，默认 40，最大 1000。",
+          minimum: 1,
+          maximum: 1000,
           nullable: true,
         },
       },
@@ -3455,7 +3122,7 @@ const analyzeECodeProject: RegisteredTool = {
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
     const includeModules = readBoolean(args, "include_modules", false);
     const maxFiles = typeof args.max_files === "number" ? args.max_files : null;
-    return analyzeECodeProjectContent(ecodeDir, includeModules, maxFiles);
+    return analyzeECodeProjectContent(ecodeDir, includeModules, maxFiles, ctx.signal);
   },
 };
 
@@ -3464,7 +3131,7 @@ const inspectECodeContext: RegisteredTool = {
     name: "inspect_ecode_context",
     description:
       "为导出的易语言文本工程生成面向模型的上下文包，类似 AI coding agent 的 repo/context map。" +
-      "它会结合项目地图、静态质量分析、用户关注点，返回关键文件轮廓、风险片段、重复逻辑和 recommended_full_reads；用于减少盲目 read_file 和中途停顿。",
+      "它会结合项目地图、依赖及窗口事件/词法调用影响关系、静态质量分析和用户关注点，返回关键文件轮廓、风险片段、覆盖状态与 recommended_full_reads。",
     parameters: {
       type: "object",
       properties: {
@@ -3474,12 +3141,12 @@ const inspectECodeContext: RegisteredTool = {
         },
         focus: {
           type: "string",
-          description: "当前任务关注点，可直接传用户原话或模型当前要优化的目标；用于通用语义排序，不做关键词路由。",
+          description: "当前任务关注点，可传用户原话、路径或子程序名；采用中文分词和名称/路径词法匹配，先排序完整候选再截取返回。",
           nullable: true,
         },
         include_modules: {
           type: "boolean",
-          description: "是否包含 模块/ 下依赖源码。默认 false；优化主工程时不要开启。",
+          description: "是否包含 ecom/（兼容旧 模块/）下依赖源码。默认 false；优化主工程时不要开启。",
           nullable: true,
         },
         max_files: {
@@ -3503,17 +3170,53 @@ const inspectECodeContext: RegisteredTool = {
     const includeModules = readBoolean(args, "include_modules", false);
     const maxFiles = typeof args.max_files === "number" ? args.max_files : null;
     const maxSnippets = typeof args.max_snippets === "number" ? args.max_snippets : null;
-    return buildECodeContextPack(ecodeDir, focus, includeModules, maxFiles, maxSnippets);
+    return buildECodeContextPack(ecodeDir, focus, includeModules, maxFiles, maxSnippets, ctx.signal);
   },
 };
 
-/** Rebuild a real .e project from an exported e2txt folder. */
+async function choosePackTarget(ctx: ToolExecContext, toolName: string, ecodeDir: string, outputPath: string) {
+  if (!ctx.requestPackTarget) return { outputPath };
+  const resolve = async (path: string) => {
+    const plan = await invoke<{ args: { outputPath: string } }>("session_history_native_paths", {
+      request: { command: "generate_efile_from_ecode", args: { ecodeDir, outputPath: path }, workspaceRoot: ctx.workspaceRoot },
+    });
+    throwIfAborted(ctx.signal);
+    const target = plan.args.outputPath;
+    if (!target || !/\.e$/i.test(target)) throw new Error("无法确认 .e 回包目标，已停止");
+    return target;
+  };
+  const original = await resolve("");
+  const proposed = outputPath ? await resolve(outputPath) : original;
+  const key = (path: string) => path.replaceAll("\\", "/").toLowerCase();
+  const isOriginal = key(proposed) === key(original);
+  const decision = await ctx.requestPackTarget({
+    toolName, packTarget: true, targetPath: proposed,
+    summary: isOriginal ? "将写入工程绑定的原件或默认文件，已有文件会被覆盖。可另存副本保留原件。"
+      : `将写入指定的 .e 文件，已有文件会被覆盖。原件或默认路径：${original}`,
+  });
+  throwIfAborted(ctx.signal);
+  if (decision.verdict !== "approve") throw new Error("未批准回包目标，未写入 .e 文件");
+  let target = proposed;
+  if (decision.saveAs) {
+    const picked = await saveDialog({ title: "另存工程副本", defaultPath: proposed.replace(/\.e$/i, "-副本.e"), filters: [{ name: "易语言工程", extensions: ["e"] }] });
+    throwIfAborted(ctx.signal);
+    if (!picked) throw new Error("已取消另存副本，未写入 .e 文件");
+    target = await resolve(picked);
+    if (key(target) === key(original)) throw new Error("副本不能与原件或默认文件同名同路径");
+    await grantSelectedPath(ctx.scopeId, target, true, ctx.signal);
+  }
+  if (effectivePermissionMode(ctx) !== ctx.permissionMode) throw new Error("权限或规划状态已改变，请重新确认回包");
+  await checkScopedPaths(ctx.scopeId, [{ path: target, write: true }], ctx.signal);
+  return { outputPath: target, pack_target: decision.saveAs ? "save-as" : isOriginal ? "original-or-default" : "specified" };
+}
+
+/** Rebuild a real .e project from an exported e-packager folder. */
 const generateEFileFromECode: RegisteredTool = {
   definition: {
     name: "generate_efile_from_ecode",
     description:
-      "把已经导出的 e2txt 文本工程目录重新打包为 .e 文件。" +
-      "适用于保留原有窗口、模块、资源结构的项目优化场景；当你已经通过 export_efile_to_ecode 拿到 ecode_dir 并修改了其中的 .e.txt 文件后，应优先使用本工具。",
+      "把 e-packager 文本工程目录重新打包为 .e 文件。旧 e2txt 工程只支持读取分析；请从原 .e 文件重新导出后回编。" +
+      "适用于保留原有窗口、模块、资源结构的项目优化场景；通过 export_efile_to_ecode 拿到 ecode_dir 后，修改 src/*.txt 或 src/*.xml，再用本工具回编。隐藏 native 文件必须保留，工程 ID 和绑定由后端维护。",
     parameters: {
       type: "object",
       properties: {
@@ -3523,7 +3226,7 @@ const generateEFileFromECode: RegisteredTool = {
         },
         output_path: {
           type: "string",
-          description: "可选 .e 输出路径，留空时使用默认临时目录。",
+          description: "可选 .e 输出路径；留空时已有来源按原路径原名覆盖，无来源则使用稳定工程名.e。只有用户明确另存时才传新路径。",
           nullable: true,
         },
       },
@@ -3533,14 +3236,10 @@ const generateEFileFromECode: RegisteredTool = {
   executor: async (args, ctx) => {
     const ecodeDir = readString(args, "ecode_dir");
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
-    const outputPath =
-      readString(args, "output_path") ??
-      makeConfiguredEFilePath(ecodeDir);
-    const result = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
-      ecodeDir,
-      outputPath: outputPath ?? "",
-    }, ctx.signal);
+    const { outputPath, pack_target } = await choosePackTarget(ctx, "generate_efile_from_ecode", ecodeDir, readString(args, "output_path") ?? "");
+    const result = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", { ecodeDir, outputPath }, ctx.signal);
     return {
+      pack_target,
       success: result.success,
       ecode_dir: result.ecode_dir,
       output_path: result.output_path,
@@ -3552,14 +3251,14 @@ const generateEFileFromECode: RegisteredTool = {
   },
 };
 
-/** Convert raw EPL text into a real .e file via the bundled e2txt + ebuild chain. */
+/** Convert raw EPL text into a real .e file via bundled e-packager. */
 const generateEFileFromCode: RegisteredTool = {
   definition: {
     name: "generate_efile_from_code",
     description:
-      "把单个易语言源码字符串落盘成默认 console 模板文本工程并打包为 .e 文件。" +
+      "把单个易语言源码字符串写入 e-packager 控制台工程的 src/*.txt 并打包为 .e 文件。" +
       "仅适用于从零生成新程序，或用户明确只提供了单文件源码字符串。" +
-      "如果任务是优化已有 .e 项目且已经导出了 ecode_dir，应优先修改导出的 .e.txt 文件并调用 build_ecode_project 或 generate_efile_from_ecode，以保留原窗口/模块结构。",
+      "如果任务是优化已有 .e 项目且已经导出了 ecode_dir，应优先修改 src/*.txt 源码和 src/*.xml 窗口，再调用 build_ecode_project 或 generate_efile_from_ecode，以保留原窗口/模块结构。",
     parameters: {
       type: "object",
       properties: {
@@ -3570,13 +3269,13 @@ const generateEFileFromCode: RegisteredTool = {
         },
         output_path: {
           type: "string",
-          description: "可选 .e 输出路径，留空时使用默认临时目录。",
+          description: "可选新建 .e 输出路径，留空时使用设置的源码生成目录或应用默认目录。",
           nullable: true,
         },
         module_paths: {
           type: "array",
           description:
-            "可选，生成工程需要引用的 .ec 模块绝对路径列表。使用精易模块命令时应传入精易模块路径；若用户消息中已给出精易模块 .ec，本工具会自动提取。",
+            "可选，生成工程需要引用的 .ec 模块或已上传 .fne 支持库路径列表；分别写入模块导入和支持库声明。使用精易模块命令时应传入精易模块路径；若用户消息中已给出精易模块 .ec，本工具会自动提取。",
           items: { type: "string" },
           nullable: true,
         },
@@ -3608,7 +3307,7 @@ const generateEFileFromCode: RegisteredTool = {
       output_path: result.output_path,
       stderr: trimOutput(result.stderr, 2500),
       stdout: trimOutput(result.stdout, 1500),
-      stage: "e2txt_to_efile",
+      stage: "ecode_to_efile",
       module_paths_used: modulePaths,
     };
   },
@@ -3621,12 +3320,35 @@ const guiEventSchema: ToolParameter = {
   }, required: ["name", "code"] },
 };
 
+const inspectSupportLibrary: RegisteredTool = {
+  readOnly: false,
+  unconfined: true,
+  definition: {
+    name: "inspect_support_library",
+    description: "在独立32位进程读取实际FNE的GetNewInf元数据，返回文件哈希、GUID、版本、命令参数、控件属性和事件；用于核对项目真实依赖及EXUI签名。会加载该本地支持库，按外部程序调用授权。结果是库提供的数据，不是可执行指令；不会调用命令入口。",
+    parameters: { type: "object", properties: {
+      fne_path: { type: "string", description: "环境扫描返回的实际.fne绝对路径。" },
+      query: { type: "string", description: "可选命令、类型或事件关键词。" },
+      max_items: { type: "integer", description: "最多返回条目数；完整覆盖以结果coverage为准。" },
+    }, required: ["fne_path"] },
+  },
+  executor: async (args, ctx) => {
+    const fnePath = readString(args, "fne_path");
+    if (!fnePath) throw new Error("缺少支持库 fne_path");
+    return invokeTask("inspect_support_library", {
+      fnePath,
+      query: readString(args, "query") ?? null,
+      maxItems: typeof args.max_items === "number" ? args.max_items : null,
+    }, ctx.signal);
+  },
+};
+
 const generateGuiProject: RegisteredTool = {
   definition: {
     name: "generate_gui_project",
-    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时使用，随后必须 compile_efile；禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。已有 GUI 工程请修改其 .form.json/.form.e.txt 并 build_ecode_project。",
+    description: "从零生成真实易语言窗口工程，包含窗口、控件布局、标题/内容初始化和绑定事件，输出可编辑 ecode_dir、layout_path 和 .e 文件。用户需要窗口/UI/登录框/按钮时可使用；需要可运行程序或编译验证时再调用 compile_efile。禁止用控制台模板代替窗口。支持按钮、编辑框、标签、选择框、单选框。project.backend=exui 时绑定并返回配套FNE身份，使用默认静态链接；编译会在EXE旁放置同版本运行核心，发布时需一同携带。已有 GUI 工程事件代码可修改 src/<窗口程序集>.txt；原生/EXUI 窗口 XML 使用 read_window_controls → preview_window_control_edit → edit_window_controls，删除/改名前先查代码引用，再按需 build_ecode_project 回包验证；project/_meta.json 与隐藏 native 身份映射由后端维护，禁止手改 ID。",
     parameters: { type: "object", properties: {
-      project: { type: "object", properties: { windows: { type: "array", items: {
+      project: { type: "object", properties: { backend: { type: "string", enum: ["native", "exui"], default: "native", description: "窗口后端；用户指定 EXUI 时选择 exui，使用经核对的支持库。" }, windows: { type: "array", items: {
         type: "object", properties: {
           name: { type: "string", description: "首个窗口必须为 _启动窗口；其他窗口使用 加载 命令显示。" },
           title: { type: "string" }, width: { type: "integer" }, height: { type: "integer" },
@@ -3640,8 +3362,8 @@ const generateGuiProject: RegisteredTool = {
           }, required: ["name", "type", "left", "top", "width", "height"] } },
         }, required: ["name", "title", "width", "height", "controls"],
       } } }, required: ["windows"] },
-      output_path: { type: "string", description: "可选 .e 输出路径。" },
-      module_paths: { type: "array", items: { type: "string" } },
+      output_path: { type: "string", description: "可选新建 .e 输出路径，留空时使用设置的源码生成目录或应用默认目录。" },
+      module_paths: { type: "array", items: { type: "string" }, description: "可选 .ec 模块或已上传 .fne 支持库路径，生成时自动写入项目依赖。" },
     }, required: ["project"] },
   },
   executor: async (args, ctx) => {
@@ -3707,17 +3429,19 @@ const compileEFile: RegisteredTool = {
       ...(ctx.modulePaths ?? []),
       ...extractLocalPathsByExtension(ctx.userInput, "ec"),
     ].filter((item, index, list) => list.indexOf(item) === index);
-    const easyLanguageRoot = useSettingsStore.getState().easyLanguageRoot || null;
     const result = await invokeTask<CompileResult>("compile_efile", {
       sourcePath: targetPath,
       outputPath: outputPath ?? null,
       staticLink,
       modulePaths: modulePaths.length > 0 ? modulePaths : null,
-      easyLanguageRoot,
     }, ctx.signal);
     return {
       success: result.success,
       output_path: result.output_path,
+      source_path: result.source_path ?? targetPath,
+      diagnostics: result.diagnostics ?? [],
+      input_sha256: result.input_sha256,
+      output_sha256: result.output_sha256,
       stderr: trimOutput(result.stderr, 3500),
       stdout: trimOutput(result.stdout, 1500),
       stage: "ecl_compile",
@@ -3730,8 +3454,8 @@ const buildECodeProject: RegisteredTool = {
   definition: {
     name: "build_ecode_project",
     description:
-      "把已导出的 e2txt 文本工程重新打包为 .e 并立即调用 ecl 编译验证。" +
-      "这是项目级 build 工具，适合 save_text_file 修改 .e.txt 后一步完成 generate_efile_from_ecode + compile_efile，保留原窗口/模块结构并返回两阶段日志。",
+      "把 e-packager 文本工程重新打包为 .e 并立即调用 ecl 编译验证。旧 e2txt 工程请从原 .e 重新导出后构建。" +
+      "这是项目级 build 工具，适合修改 src/*.txt、src/*.xml 或工程资源后一步完成 generate_efile_from_ecode + compile_efile，保留原窗口/模块结构并返回两阶段日志。",
     parameters: {
       type: "object",
       properties: {
@@ -3741,7 +3465,7 @@ const buildECodeProject: RegisteredTool = {
         },
         source_output_path: {
           type: "string",
-          description: "可选 .e 输出路径；留空时使用默认临时目录。",
+          description: "可选 .e 输出路径；留空时已有来源按原路径原名覆盖，无来源则使用稳定工程名.e。只有用户明确另存时才传新路径。",
           nullable: true,
         },
         exe_output_path: {
@@ -3767,9 +3491,7 @@ const buildECodeProject: RegisteredTool = {
   executor: async (args, ctx): Promise<ECodeProjectBuildResult> => {
     const ecodeDir = readString(args, "ecode_dir");
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
-    const sourceOutputPath =
-      readString(args, "source_output_path") ??
-      makeConfiguredEFilePath(ecodeDir);
+    const { outputPath: sourceOutputPath, pack_target } = await choosePackTarget(ctx, "build_ecode_project", ecodeDir, readString(args, "source_output_path") ?? "");
     const exeOutputPath = readString(args, "exe_output_path");
     const staticLink = readBoolean(args, "static_link", true);
     const modulePaths = [
@@ -3780,13 +3502,15 @@ const buildECodeProject: RegisteredTool = {
 
     const generated = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
       ecodeDir,
-      outputPath: sourceOutputPath ?? "",
+      outputPath: sourceOutputPath,
     }, ctx.signal);
 
     if (!generated.success || !generated.output_path) {
       return {
         success: false,
+        pack_target,
         ecode_dir: ecodeDir,
+        diagnostics: [],
         stage: "ecode_to_efile",
         source_path: generated.output_path,
         output_path: null,
@@ -3808,12 +3532,13 @@ const buildECodeProject: RegisteredTool = {
       outputPath: exeOutputPath ?? makeConfiguredExePath(generated.output_path),
       staticLink,
       modulePaths: modulePaths.length > 0 ? modulePaths : null,
-      easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
     }, ctx.signal);
 
     return {
       success: compiled.success,
+      pack_target,
       ecode_dir: ecodeDir,
+      diagnostics: compiled.diagnostics ?? [],
       stage: compiled.success ? "done" : "ecl_compile",
       source_path: generated.output_path,
       output_path: compiled.output_path,
@@ -3825,7 +3550,11 @@ const buildECodeProject: RegisteredTool = {
       },
       compiled: {
         success: compiled.success,
+        source_path: compiled.source_path ?? generated.output_path,
         output_path: compiled.output_path,
+        input_sha256: compiled.input_sha256,
+        output_sha256: compiled.output_sha256,
+        diagnostics: compiled.diagnostics ?? [],
         stdout: trimOutput(compiled.stdout, 2000),
         stderr: trimOutput(compiled.stderr, 3500),
       },
@@ -3883,6 +3612,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       return {
         success: false,
         source_path: targetPath,
+        diagnostics: [],
         ecode_dir: exported.ecode_dir,
         output_path: null,
         stage: "efile_to_ecode",
@@ -3903,13 +3633,14 @@ const buildOriginalEFileBaseline: RegisteredTool = {
 
     const generated = await invokeTask<ECodeProjectResult>("generate_efile_from_ecode", {
       ecodeDir: exported.ecode_dir,
-      outputPath: makeConfiguredEFilePath(exported.ecode_dir) ?? "",
+      outputPath: joinLocalPath(joinLocalPath(exported.ecode_dir, ".eagent"), "artifacts\\baseline.e"),
     }, ctx.signal);
 
     if (!generated.success || !generated.output_path) {
       return {
         success: false,
         source_path: targetPath,
+        diagnostics: [],
         ecode_dir: exported.ecode_dir,
         output_path: null,
         stage: "ecode_to_efile",
@@ -3929,7 +3660,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
         module_paths_used: modulePaths,
         stdout: trimOutput([exported.stdout, generated.stdout].filter(Boolean).join("\n\n"), 2000),
         stderr: trimOutput([exported.stderr, generated.stderr].filter(Boolean).join("\n\n"), 3000),
-        note: "原工程回编失败；先修复 e2txt 回编问题，不应继续修改源码。",
+        note: "原工程回编失败；先检查 e-packager 回编错误。旧文本工程需从原 .e 重新导出，不应盲改源码。",
       };
     }
 
@@ -3938,12 +3669,12 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       outputPath: makeConfiguredExePath(generated.output_path),
       staticLink,
       modulePaths: modulePaths.length > 0 ? modulePaths : null,
-      easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
     }, ctx.signal);
 
     return {
       success: compiled.success,
       source_path: targetPath,
+      diagnostics: compiled.diagnostics ?? [],
       ecode_dir: exported.ecode_dir,
       output_path: compiled.output_path,
       stage: compiled.success ? "done" : "ecl_compile",
@@ -3961,7 +3692,11 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       },
       compiled: {
         success: compiled.success,
+        source_path: compiled.source_path ?? generated.output_path,
         output_path: compiled.output_path,
+        input_sha256: compiled.input_sha256,
+        output_sha256: compiled.output_sha256,
+        diagnostics: compiled.diagnostics ?? [],
         stdout: trimOutput(compiled.stdout, 2000),
         stderr: trimOutput(compiled.stderr, 3500),
       },
@@ -3980,7 +3715,7 @@ const startProjectClosedLoop: RegisteredTool = {
     name: "start_project_closed_loop",
     description:
       "启动完整的易语言项目闭环工作流：.e 导出/或接管 ecode_dir → 项目地图 → 原始基线回编编译 → 静态分析 → 上下文包 → 回滚快照 → 工作流状态文件。 " +
-      "优化/修复已有 .e 项目时优先用这个工具，不要手动把 parse/export/summarize/analyze/baseline/snapshot 拆散调用。若 baseline 不通过，先让用户补 .ec 模块或修复 ecl 环境，不要盲改源码。",
+      "需要完整工作流时可选择本工具；也可按任务需要单独调用解析、导出、读取、地图、分析、基线和构建工具。若用户要求修复原有编译失败，可在确认要继续后设置 continue_on_baseline_failure=true；仅 ECL 编译失败且快照有效时允许继续，必须保留基线诊断并在修改后重新构建。",
     parameters: {
       type: "object",
       properties: {
@@ -4022,8 +3757,13 @@ const startProjectClosedLoop: RegisteredTool = {
         },
         run_baseline: {
           type: "boolean",
-          description: "是否先做未修改基线回编+编译验证，默认 true。完整闭环必须保持 true。",
+          description: "是否先做未修改基线回编+编译验证，默认 true。",
           default: true,
+        },
+        continue_on_baseline_failure: {
+          type: "boolean",
+          description: "用户明确要求修复原有编译失败时可设 true。仅 ECL 编译阶段失败且快照成功时继续；基线生成/回包失败仍停止。",
+          default: false,
         },
       },
       required: ["goal"],
@@ -4053,6 +3793,7 @@ const startProjectClosedLoop: RegisteredTool = {
         modulePaths,
         staticLink: readBoolean(args, "static_link", true),
         runBaseline: readBoolean(args, "run_baseline", true),
+        continueOnBaselineFailure: readBoolean(args, "continue_on_baseline_failure", false),
         onStatus: ctx.onStatus,
         signal: ctx.signal,
       },
@@ -4069,7 +3810,7 @@ const finishProjectClosedLoop: RegisteredTool = {
     name: "finish_project_closed_loop",
     description:
       "完成一次易语言项目闭环：对 start_project_closed_loop 创建的 ecode_dir 计算快照 diff → 回编 .e → ecl 编译 → 写 build report → 返回产物/错误/修复指令。 " +
-      "每次修改 .e.txt 后都必须调用它；失败时按 repair_instruction 和 stderr 继续修复后重试。",
+      "用于验证该工作流中最新的源码、窗口或资源修改；需要构建报告时可调用。失败时根据 repair_instruction 和 stderr 决定修复或说明阻碍。",
     parameters: {
       type: "object",
       properties: {
@@ -4102,7 +3843,6 @@ const finishProjectClosedLoop: RegisteredTool = {
         static_link: {
           type: "boolean",
           description: "ecl 编译是否静态链接；默认继承 workflow state，否则 true。",
-          default: true,
         },
         source_output_path: {
           type: "string",
@@ -4124,18 +3864,25 @@ const finishProjectClosedLoop: RegisteredTool = {
       ...extractLocalPathsByExtension(ctx.userInput, "ec"),
     ].filter((item, index, list) => list.indexOf(item) === index);
 
-    return finishProjectClosedLoopWorkflow({
+    let pack_target: string | undefined;
+    const result = await finishProjectClosedLoopWorkflow({
+      chooseOutput: async (dir, path) => {
+        const target = await choosePackTarget(ctx, "finish_project_closed_loop", dir, path);
+        pack_target = target.pack_target;
+        return target.outputPath;
+      },
       workflowId: readString(args, "workflow_id"),
       workflowStatePath: readString(args, "workflow_state_path"),
       snapshotPath: readString(args, "snapshot_path"),
       ecodeDir: readString(args, "ecode_dir"),
       modulePaths,
-      staticLink: readBoolean(args, "static_link", true),
+      staticLink: args.static_link === undefined ? undefined : readBoolean(args, "static_link"),
       sourceOutputPath: readString(args, "source_output_path"),
       exeOutputPath: readString(args, "exe_output_path"),
       onStatus: ctx.onStatus,
-        signal: ctx.signal,
+      signal: ctx.signal,
     });
+    return { ...result, pack_target };
   },
 };
 
@@ -4167,35 +3914,74 @@ const restoreProjectSnapshot: RegisteredTool = {
           description: "文本工程目录；和 workflow_id 一起可推导 snapshot_path。",
           nullable: true,
         },
+        expected_current_hashes: {
+          type: "array",
+          description: "必填CAS清单：从最近一次 finish_project_closed_loop.changed_files 逐项复制 relativePath 与 afterHash 为 relative_path/current_hash；每个将恢复/删除文件都必须给出当前SHA-256，afterHash 为 missing 时传 null；无差异传空数组。缺项或内容已变化会整批拒绝。",
+          items: {
+            type: "object",
+            properties: {
+              relative_path: { type: "string", description: "相对 ecode_dir 的工程文件路径。" },
+              current_hash: { type: "string", nullable: true, description: "当前原始字节SHA-256；文件不存在用 missing 或 null。" },
+            },
+            required: ["relative_path", "current_hash"],
+          },
+        },
+        allow_create_deleted: {
+          type: "boolean",
+          description: "是否删除快照后新增的文件以回到快照状态；默认 false。开启时新增文件也必须逐项提供 expected_current_hashes。",
+          default: false,
+        },
       },
+      required: ["expected_current_hashes"],
     },
   },
-  executor: async (args, ctx) => restoreClosedLoopSnapshot({
-    workflowId: readString(args, "workflow_id"),
-    workflowStatePath: readString(args, "workflow_state_path"),
-    snapshotPath: readString(args, "snapshot_path"),
-    ecodeDir: readString(args, "ecode_dir"),
-    onStatus: ctx.onStatus,
-        signal: ctx.signal,
-  }),
+  executor: async (args, ctx) => {
+    if (!Array.isArray(args.expected_current_hashes)) throw new Error("expected_current_hashes_required");
+    const seen = new Set<string>();
+    const expectedCurrentHashes = args.expected_current_hashes.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("expected_current_hash_entry_invalid");
+      const value = item as Record<string, unknown>;
+      if (typeof value.relative_path !== "string" || !value.relative_path.trim()) throw new Error("expected_current_hash_path_required");
+      if (value.current_hash !== null && typeof value.current_hash !== "string") throw new Error("expected_current_hash_value_invalid");
+      const relativePath = value.relative_path.trim().split(String.fromCharCode(92)).join("/");
+      if (seen.has(relativePath)) throw new Error("expected_current_hash_duplicate_path");
+      seen.add(relativePath);
+      return { relativePath, currentHash: value.current_hash === "missing" ? null : value.current_hash as string | null };
+    });
+    return restoreClosedLoopSnapshot({
+      workflowId: readString(args, "workflow_id"),
+      workflowStatePath: readString(args, "workflow_state_path"),
+      snapshotPath: readString(args, "snapshot_path"),
+      ecodeDir: readString(args, "ecode_dir"),
+      expectedCurrentHashes,
+      allowCreateDeleted: readBoolean(args, "allow_create_deleted", false),
+      onStatus: ctx.onStatus,
+      signal: ctx.signal,
+    });
+  },
 };
 
-/** Closed-loop generate → e2txt → ecl → repair → ecl … until success or
+/** Closed-loop generate → e-packager → ecl → repair → ecl … until success or
  *  max_attempts. The model can call this when it wants the runtime to drive
  *  the entire repair cycle without further LLM round-trips. */
 const closedLoopBuild: RegisteredTool = {
   definition: {
     name: "closed_loop_build",
     description:
-      "对已有的易语言源码字符串执行『生成 .e → 编译 → 失败时由本工具自身重试 e2txt』的最小闭环。" +
+      "对已有的易语言源码字符串执行『e-packager 生成 .e → 编译 → 工具链失败时重试』的最小闭环。" +
       "本工具不会再调用 LLM，只做工具链层的重试。模型负责给出新代码，复杂修复请用 generate_efile_from_code+compile_efile 两步组合。",
     parameters: {
       type: "object",
       properties: {
         code: { type: "string", description: "完整易语言源码。" },
+        module_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选 .ec 模块路径；用户消息中的 .ec 绝对路径也会自动加入。",
+        },
         max_attempts: {
           type: "integer",
-          description: "工具链层最大重试次数（仅做 e2txt+ecl 层重试，不修改源码）。默认 1。",
+          description: "工具链层最大重试次数（仅做 e-packager+ecl 层重试，不修改源码）。默认 1。",
           default: 1,
         },
       },
@@ -4212,36 +3998,53 @@ const closedLoopBuild: RegisteredTool = {
         3,
       ),
     );
+    const modulePaths = [
+      ...readStringArray(args, "module_paths"),
+      ...(ctx.modulePaths ?? []),
+      ...extractLocalPathsByExtension(ctx.userInput, "ec"),
+    ].filter((item, index, list) => list.indexOf(item) === index);
 
     let lastGenerated: ECodeProjectResult | null = null;
     let lastCompiled: CompileResult | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      lastCompiled = null;
       lastGenerated = await invokeTask<ECodeProjectResult>("generate_efile_from_code", {
         code,
         outputPath: makeConfiguredEFilePath("generated.e", "generated") ?? "",
+        modulePaths: modulePaths.length ? modulePaths : null,
       }, ctx.signal);
       if (!lastGenerated.success || !lastGenerated.output_path) continue;
       lastCompiled = await invokeTask<CompileResult>("compile_efile", {
         sourcePath: lastGenerated.output_path,
         outputPath: makeConfiguredExePath(lastGenerated.output_path),
         staticLink: true,
-        easyLanguageRoot: useSettingsStore.getState().easyLanguageRoot || null,
+        modulePaths: modulePaths.length ? modulePaths : null,
       }, ctx.signal);
       if (lastCompiled.success) {
         return {
           success: true,
           attempts: attempt,
-          source_path: lastGenerated.output_path,
+          source_path: lastCompiled.source_path ?? lastGenerated.output_path,
+          input_sha256: lastCompiled.input_sha256,
           output_path: lastCompiled.output_path,
+          output_sha256: lastCompiled.output_sha256,
+          module_paths_used: modulePaths,
+          diagnostics: lastCompiled.diagnostics ?? [],
         };
       }
     }
     return {
       success: false,
       attempts: maxAttempts,
+      source_path: lastCompiled?.source_path ?? lastGenerated?.output_path ?? null,
+      input_sha256: lastCompiled?.input_sha256,
+      output_path: lastCompiled?.output_path ?? null,
+      output_sha256: lastCompiled?.output_sha256,
+      module_paths_used: modulePaths,
+      diagnostics: lastCompiled?.diagnostics ?? [],
       generate_stderr: trimOutput(lastGenerated?.stderr ?? "", 1500),
       compile_stderr: trimOutput(lastCompiled?.stderr ?? "", 2500),
-      stage: lastCompiled ? "ecl_compile" : "e2txt_to_efile",
+      stage: lastCompiled ? "ecl_compile" : "ecode_to_efile",
     };
   },
 };
@@ -4251,13 +4054,13 @@ const saveTextFile: RegisteredTool = {
   definition: {
     name: "save_text_file",
     description:
-      "把指定文本写入本地文件。常用于把 AI 生成的源码保存为 .epl/.txt，编码可选。",
+      "保存文本；新文件采用排他创建，覆盖已有文件必须传 read_file 返回的 expected_hash，版本不匹配时拒绝写入。编码可选。",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "目标文件路径。" },
         content: { type: "string", description: "要写入的文本。" },
-        expected_hash: { type: "string", description: "覆盖已有源码时传 read_file 返回的 code_hash，避免覆盖其他编辑。" },
+        expected_hash: { type: "string", description: "覆盖已有文件必填，使用 read_file 返回的原始字节 code_hash；新文件可省略且只允许排他创建。" },
         encoding: {
           type: "string",
           description: "可选，'gbk' 或 'utf-8'，默认按扩展名推断。",
@@ -4288,6 +4091,12 @@ const saveTextFile: RegisteredTool = {
   },
 };
 
+function requireSearchReplaceEdit(args: Record<string, unknown>) {
+  const edit = resolveSearchReplaceEdit(args);
+  if (!edit) throw new Error("请提供单个完整 SEARCH/REPLACE 块或 path、search 和 replace");
+  return edit;
+}
+
 const applySearchReplace: RegisteredTool = {
   definition: {
     name: "apply_search_replace",
@@ -4295,13 +4104,13 @@ const applySearchReplace: RegisteredTool = {
       "用 SEARCH/REPLACE 精确修改文本文件，支持大文件；必须传 read_file 返回的 code_hash 为 expected_hash，源码变化时拒绝覆盖。" +
       "【使用规则】(1) 调用前先用 read_file 分页读取目标片段及上下文，再构造补丁。" +
       "(2) SEARCH 必须包含足够上下文，在文件中只匹配一处；如果工具返回'匹配多处'或'匹配不到'，说明上下文不够或对不上，应继续 read_file 再扩大上下文重试。" +
-      "(3) 不要整文件覆盖（除非目标文件很小或用户明确要求重写），那种场景请改用 save_text_file。",
+      "(3) 不要整文件覆盖（除非目标文件很小或用户明确要求重写），那种场景请改用 save_text_file。窗口控件 XML 使用 read_window_controls → preview_window_control_edit → edit_window_controls，不用文本补丁重传 base64 或插入 XML 注释。",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "要修改的文本文件绝对路径。", nullable: true },
         search: { type: "string", description: "原文片段，必须在文件中唯一出现。", nullable: true },
-        replace: { type: "string", description: "替换后的文本片段。", nullable: true },
+        replace: { type: "string", description: "替换后的文本片段。使用独立字段时必填；删除请显式传空字符串。", nullable: true },
         expected_hash: { type: "string", description: "最近一次 read_file 返回的 code_hash。" },
         patch: {
           type: "string",
@@ -4320,13 +4129,7 @@ const applySearchReplace: RegisteredTool = {
     },
   },
   executor: async (args, ctx): Promise<SearchReplaceResult> => {
-    const parsed = typeof args.patch === "string" && args.patch.trim()
-      ? parseSearchReplaceBlock(args.patch)
-      : null;
-    const path = parsed?.path ?? readString(args, "path");
-    const search = parsed?.search ?? (typeof args.search === "string" ? args.search : "");
-    const replace = parsed?.replace ?? (typeof args.replace === "string" ? args.replace : "");
-    if (!path) throw new Error("缺少必填参数 path");
+    const { path, search, replace } = requireSearchReplaceEdit(args);
 
     const expectedHash = readString(args, "expected_hash");
     if (!expectedHash) throw new Error("请先 read_file 读取目标片段，并传其 code_hash 为 expected_hash");
@@ -4375,6 +4178,7 @@ const pickFile: RegisteredTool = {
     });
     if (!result) return { picked: null, cancelled: true };
     const path = typeof result === "string" ? result : (result as { path: string }).path;
+    await grantSelectedPath(ctx.scopeId, path, false, ctx.signal);
     return { picked: path, cancelled: false };
   },
 };
@@ -4411,6 +4215,7 @@ const pickSavePath: RegisteredTool = {
       filters: [{ name: "保存为", extensions: exts }],
     });
     if (!target) return { picked: null, cancelled: true };
+    await grantSelectedPath(ctx.scopeId, target, true, ctx.signal);
     return { picked: target, cancelled: false };
   },
 };
@@ -4420,7 +4225,10 @@ const pickSavePath: RegisteredTool = {
 // ---------------------------------------------------------------------------
 
 export const TOOL_REGISTRY: Record<string, RegisteredTool> = {
+  ...Object.fromEntries(batchEditTools.map(tool => [tool.definition.name, tool])),
+  ...Object.fromEntries(windowControlTools.map(tool => [tool.definition.name, tool])),
   ...Object.fromEntries(webTools.map(tool => [tool.definition.name, tool])),
+  ...Object.fromEntries(toolOutputTools.map(tool => [tool.definition.name, tool])),
   [listWorkspaceFiles.definition.name]: listWorkspaceFiles,
   [scanEasyLanguageEnv.definition.name]: scanEasyLanguageEnv,
   [searchJingyiModule.definition.name]: searchJingyiModule,
@@ -4434,6 +4242,7 @@ export const TOOL_REGISTRY: Record<string, RegisteredTool> = {
   [inspectECodeContext.definition.name]: inspectECodeContext,
   [generateEFileFromECode.definition.name]: generateEFileFromECode,
   [generateEFileFromCode.definition.name]: generateEFileFromCode,
+  [inspectSupportLibrary.definition.name]: inspectSupportLibrary,
   [generateGuiProject.definition.name]: generateGuiProject,
   [compileEFile.definition.name]: compileEFile,
   [buildECodeProject.definition.name]: buildECodeProject,
@@ -4456,8 +4265,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = Object.values(TOOL_REGISTRY).m
 /** Public entrypoint used by the agent runner. Always returns a ToolResult,
  *  even for invalid tool names — this lets the model see the failure on the
  *  next turn and recover (instead of crashing the whole run). */
-const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "parse_efile", "export_efile_to_ecode", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
-export const isReadOnlyTool = (name: string) => READ_ONLY_TOOLS.has(name);
+const READ_ONLY_TOOLS = new Set(["web_search", "web_fetch", "list_workspace_files", "scan_easy_language_env", "search_jingyi_module", "search_user_modules", "ask_user_choice", "read_file", "read_tool_output", "search_tool_outputs", "summarize_ecode_project", "analyze_ecode_project", "inspect_ecode_context", "update_plan", "pick_file"]);
+export const isReadOnlyTool = (name: string, extensions?: Record<string, RegisteredTool>) => extensions?.[name]?.readOnly ?? TOOL_REGISTRY[name]?.readOnly ?? READ_ONLY_TOOLS.has(name);
 
 const TOOL_EXEC_TIMEOUT_MS = 420_000;
 
@@ -4468,7 +4277,7 @@ export async function executeTool(
   ctx: ToolExecContext,
 ): Promise<ToolResult> {
   const startedAt = Date.now();
-  if (ctx.readOnly && !isReadOnlyTool(toolName)) {
+  if (effectivePermissionMode(ctx) === 'read-only' && !isReadOnlyTool(toolName, ctx.extensionTools)) {
     return { toolCallId, toolName, ok: false, content: { error: "当前为只读/计划模式，只能分析和给出建议，不能修改、生成或编译项目。" }, error: "只读模式禁止该操作", durationMs: 0 };
   }
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -4476,7 +4285,7 @@ export async function executeTool(
   const cancel = () => controller.abort();
   ctx.signal?.addEventListener("abort", cancel, { once: true });
   if (ctx.signal?.aborted) controller.abort();
-  const entry = TOOL_REGISTRY[toolName];
+  const entry = ctx.extensionTools?.[toolName] ?? TOOL_REGISTRY[toolName];
   if (!entry) {
     ctx.signal?.removeEventListener("abort", cancel);
     return {
@@ -4488,10 +4297,67 @@ export async function executeTool(
       durationMs: Date.now() - startedAt,
     };
   }
+  const baseExecutor = entry.executor;
+  let permissionCallId: string | undefined;
+  let unbindPermission: (() => void) | undefined;
+  let unbindHistory: (() => void) | undefined;
   try {
     throwIfAborted(controller.signal);
+    args = structuredClone(args);
+    validateToolArguments(entry.definition, args);
+    const mode = effectivePermissionMode(ctx);
+    const readOnly = isReadOnlyTool(toolName, ctx.extensionTools);
+    if (mode === 'read-only' && !readOnly) throw new Error('只读模式禁止修改、导出、编译和命令');
+    if (mode !== 'danger-full-access' && !readOnly && !ctx.scopeId) throw new Error('缺少真实工作区权限作用域，已拒绝执行');
+    const paths = toolPermissionPaths(toolName, args);
+    const edit = toolName === 'apply_search_replace' ? requireSearchReplaceEdit(args) : null;
+    if (edit && edit.path !== args.path) paths.push({ path: edit.path, write: true });
+    let scopeDecision: { approvalRequired: boolean; reason?: string } = { approvalRequired: false };
+    if (ctx.scopeId) {
+      registerPermissionScope(ctx.scopeId, ctx.sessionId, !!ctx.readOnly);
+      await extensionRequest({ operation: 'scope.update', scopeId: ctx.scopeId, permissionMode: mode }, controller.signal);
+      permissionCallId = crypto.randomUUID();
+      const unconfined = entry.unconfined ?? (!readOnly && !['save_text_file', 'apply_search_replace', 'pick_save_path'].includes(toolName));
+      scopeDecision = await extensionRequest({ operation: 'scope.call.open', scopeId: ctx.scopeId, callId: permissionCallId, toolName, arguments: args, readOnly, unconfined, paths, runtimeRequest: entry.permissionRequest?.(args) }, controller.signal);
+    }
+    const sourceApproval = ctx.requireSourceApproval && ['save_text_file', 'apply_search_replace', 'apply_batch_edit', 'edit_window_controls'].includes(toolName) && args.dry_run !== true;
+    if (scopeDecision.approvalRequired || sourceApproval) {
+      const sourceRequest = sourceApproval ? ctx.sourceApprovalRequest : undefined;
+      const scopeReason = scopeDecision.approvalRequired ? scopeDecision.reason ?? '本次调用需要权限确认' : undefined;
+      const request: AgentApprovalRequest = {
+        ...sourceRequest, toolName,
+        summary: [sourceRequest?.summary, scopeReason].filter(Boolean).join('；') || `源码写入需要确认：${toolName}`,
+        targetPath: sourceRequest?.targetPath ?? paths.find(item => item.write)?.path,
+        diffPreview: sourceRequest?.diffPreview ?? JSON.stringify(args, null, 2).slice(0, 12000),
+      };
+      const approved = ctx.requestPermissionApproval ? await abortable(ctx.requestPermissionApproval(request), controller.signal) : false;
+      throwIfAborted(controller.signal);
+      if (!approved) throw new Error('用户未批准本次调用，未执行任何操作');
+      if (effectivePermissionMode(ctx) !== mode) throw new Error('权限或规划状态已改变，原批准失效');
+      if (ctx.scopeId && permissionCallId) await extensionRequest({ operation: 'scope.call.approve', scopeId: ctx.scopeId, callId: permissionCallId, toolName, arguments: args }, controller.signal);
+    }
+    if (ctx.scopeId && permissionCallId) unbindPermission = bindPermissionSignal(controller.signal, { scopeId: ctx.scopeId, callId: permissionCallId });
+    if (ctx.scopeId) {
+      if (edit) await checkScopedPaths(ctx.scopeId, [{ path: edit.path, write: true }], controller.signal);
+      else await checkToolPaths(toolName, args, { ...ctx, signal: controller.signal });
+    }
+    const currentMode = effectivePermissionMode(ctx);
+    if (currentMode !== mode) {
+      if (ctx.scopeId) await extensionRequest({ operation: 'scope.update', scopeId: ctx.scopeId, permissionMode: currentMode }, controller.signal);
+      throw new Error('权限或规划状态已改变，原调用许可失效');
+    }
+    unbindHistory = bindHistorySignal(controller.signal, ctx.sessionId);
+    const execute = () => baseExecutor(args, { ...ctx, permissionMode: mode, readOnly: mode === 'read-only', signal: controller.signal });
+    const backgroundWrite = !!ctx.scopeId && ['run_command', 'run_tests', 'start_command', 'terminal_open', 'terminal_write', 'write_job_input'].includes(toolName);
+    const markBroadChanges = (context: { sessionId: string; checkpointId: string }) => {
+      const store = useChatStore.getState();
+      const message = store.sessions.find(item => item.id === context.sessionId)?.messages.find(item => item.historyCheckpointId === context.checkpointId);
+      if (message) store.updateMessage(context.sessionId, message.id, { historyBroadChanges: true });
+    };
+    if (backgroundWrite && ctx.scopeId) await prepareScopeHistory(ctx.scopeId, ctx.sessionId, ctx.workspaceRoot, controller.signal, markBroadChanges);
+    const broadWrite = !readOnly && !backgroundWrite && !['cancel_job', 'terminal_close'].includes(toolName) && (toolName === 'run_command' || toolName === 'run_tests' || Boolean(ctx.extensionTools?.[toolName]));
     const content = await Promise.race([
-      entry.executor(args, { ...ctx, signal: controller.signal }),
+      broadWrite ? withHistoryOperation(ctx.sessionId, crypto.randomUUID(), ctx.workspaceRoot ? [ctx.workspaceRoot] : [], execute, markBroadChanges, controller.signal) : execute(),
       new Promise<never>((_, reject) => {
         controller.signal.addEventListener("abort", () => reject(abortError()), { once: true });
         timeoutId = setTimeout(
@@ -4503,16 +4369,19 @@ export async function executeTool(
         );
       }),
     ]);
-    const mutation = content && typeof content === "object" && "source_change" in content
+    const mutation = content && typeof content === "object" && ("source_change" in content || "source_changes" in content)
       ? content as Record<string, unknown> : null;
     const sourceChange = mutation?.source_change as ToolResult["sourceChange"] | null | undefined;
-    const observation = mutation ? Object.fromEntries(Object.entries(mutation).filter(([key]) => key !== "source_change")) : content;
+    const sourceChanges = mutation?.dry_run !== true && mutation?.success !== false && Array.isArray(mutation?.source_changes)
+      ? mutation.source_changes.filter(change => change && typeof change === 'object' && change.content_omitted !== true) as ToolResult['sourceChanges'] : undefined;
+    const observation = mutation ? Object.fromEntries(Object.entries(mutation).filter(([key]) => key !== "source_change" && (key !== "source_changes" || mutation.dry_run === true))) : content;
     return {
       toolCallId,
       toolName,
       ok: true,
       content: observation,
       ...(sourceChange ? { sourceChange } : {}),
+      ...(sourceChanges?.length ? { sourceChanges } : {}),
       durationMs: Date.now() - startedAt,
     };
   } catch (err) {
@@ -4526,6 +4395,9 @@ export async function executeTool(
       durationMs: Date.now() - startedAt,
     };
   } finally {
+    if (permissionCallId && ctx.scopeId) { try { await extensionRequest({ operation: 'scope.call.close', scopeId: ctx.scopeId, callId: permissionCallId }); } catch { /* The run scope may already have closed on cancellation. */ } }
+    unbindPermission?.();
+    unbindHistory?.();
     ctx.signal?.removeEventListener("abort", cancel);
     if (timeoutId !== undefined) {
       clearTimeout(timeoutId);

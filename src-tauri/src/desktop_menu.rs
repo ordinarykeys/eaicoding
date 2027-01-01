@@ -143,10 +143,57 @@ pub struct ReleaseInfo {
     url: String,
 }
 
+const RELEASE_REPOSITORY: &str = "wan-hua/eaicoding";
+
+fn valid_semver_tag(tag: &str) -> bool {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    if version.is_empty() || version.len() > 128 {
+        return false;
+    }
+    let (without_build, build) = match version.split_once('+') {
+        Some((version, build)) if !build.is_empty() && !build.contains('+') => {
+            (version, Some(build))
+        }
+        Some(_) => return false,
+        None => (version, None),
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((core, prerelease)) if !prerelease.is_empty() => (core, Some(prerelease)),
+        Some(_) => return false,
+        None => (without_build, None),
+    };
+    let numbers = core.split('.').collect::<Vec<_>>();
+    if numbers.len() != 3
+        || numbers.iter().any(|part| {
+            part.is_empty()
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+        })
+    {
+        return false;
+    }
+    let valid_identifiers = |value: &str, prerelease: bool| {
+        value.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && (!prerelease
+                    || !part.bytes().all(|byte| byte.is_ascii_digit())
+                    || part.len() == 1
+                    || !part.starts_with('0'))
+        })
+    };
+    prerelease.is_none_or(|value| valid_identifiers(value, true))
+        && build.is_none_or(|value| valid_identifiers(value, false))
+}
+
 #[tauri::command]
 pub async fn check_application_update() -> Result<ReleaseInfo, String> {
     let value: serde_json::Value = reqwest::Client::new()
-        .get("https://api.github.com/repos/ordinarykeys/eaicoding/releases/latest")
+        .get(format!(
+            "https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/latest"
+        ))
         .header("user-agent", "EAiCoding")
         .timeout(std::time::Duration::from_secs(20))
         .send()
@@ -159,12 +206,47 @@ pub async fn check_application_update() -> Result<ReleaseInfo, String> {
         .map_err(|_| "更新服务返回格式无效。")?;
     let version = value["tag_name"]
         .as_str()
-        .filter(|v| !v.is_empty())
-        .ok_or("更新服务缺少版本号。")?
+        .filter(|v| valid_semver_tag(v))
+        .ok_or("更新服务缺少有效版本号。")?
         .to_owned();
     let url = format!(
-        "https://github.com/ordinarykeys/eaicoding/releases/tag/{}",
+        "https://github.com/{RELEASE_REPOSITORY}/releases/tag/{}",
         version
     );
     Ok(ReleaseInfo { version, url })
+}
+
+#[tauri::command]
+pub async fn application_build_info(app: AppHandle) -> Result<serde_json::Value, String> {
+    let path = app
+        .path()
+        .resolve("build-info.json", tauri::path::BaseDirectory::Resource)
+        .map_err(|error| error.to_string())?;
+    let content = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|_| "此构建没有附带源码身份清单。".to_string())?;
+    serde_json::from_str(&content).map_err(|_| "源码身份清单无效。".into())
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::{valid_semver_tag, RELEASE_REPOSITORY};
+
+    #[test]
+    fn release_tags_are_semver_and_use_the_origin_repository() {
+        for valid in ["v0.3.2", "0.3.2", "v1.0.0-beta.2", "v2.4.6+build.17"] {
+            assert!(valid_semver_tag(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "latest",
+            "v0.3",
+            "v01.2.3",
+            "v1.2.3-01",
+            "v1.2.3/../../evil",
+        ] {
+            assert!(!valid_semver_tag(invalid), "{invalid}");
+        }
+        assert_eq!(RELEASE_REPOSITORY, "wan-hua/eaicoding");
+    }
 }

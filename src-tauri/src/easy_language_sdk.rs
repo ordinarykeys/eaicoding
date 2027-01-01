@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tauri::AppHandle;
 
 static ENV_SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -39,6 +40,9 @@ pub struct EasyLanguageEnvCounts {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EasyLanguageEnvScan {
     pub root: String,
+    /// Where `root` came from: configured setting, registry, common-path probe, or a
+    /// configured path that does not exist.
+    pub root_source: String,
     pub exists: bool,
     pub is_compile_ready: bool,
     pub e_exe: Option<String>,
@@ -58,31 +62,69 @@ pub struct EasyLanguageEnvScan {
     pub warnings: Vec<String>,
 }
 
+/// Cheap environment facts for prompt injection: key tools plus directory counts, no
+/// recursive walk, so it stays usable before every agent request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EasyLanguageEnvProbe {
+    pub root: String,
+    pub root_source: String,
+    pub exists: bool,
+    pub is_compile_ready: bool,
+    pub tools: Vec<EasyLanguageToolInfo>,
+    pub lib_dir: Option<String>,
+    pub ecom_dir: Option<String>,
+    pub static_lib_dir: Option<String>,
+    pub support_library_files: usize,
+    pub module_files: usize,
+    pub warnings: Vec<String>,
+    /// Last merge from the user installation, so the prompt can state what the
+    /// bundled tree actually contains beyond the shipped archive.
+    pub sync_source: Option<String>,
+    pub sync_finished_at_ms: Option<u64>,
+    pub sync_copied_files: Option<usize>,
+}
+
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn pick_root(root_path: Option<String>) -> PathBuf {
-    if let Some(input) = root_path {
-        let trimmed = input.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+/// The bundled tree is the only environment the app compiles against; a user
+/// installation is merged into it by `env_sync`. `override_path` exists for
+/// diagnostics (tests, manual probing) and is never fed from settings.
+fn resolve_root(
+    override_path: Option<String>,
+    bundled: Option<PathBuf>,
+) -> (PathBuf, &'static str) {
+    if let Some(path) = override_path
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+    {
+        return (path, "override");
     }
-
-    for candidate in [
-        r"D:\e",
-        r"C:\e",
-        r"D:\Program Files\e",
-        r"C:\Program Files (x86)\e",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.join("e.exe").exists() || path.join("lib").exists() {
-            return path;
-        }
+    if let Some(path) = bundled {
+        return (path, "bundled");
     }
+    (PathBuf::new(), "missing")
+}
 
-    PathBuf::from(r"D:\e")
+/// A missing bundle has no path to show; keep prompts and the settings card readable.
+fn root_label(root: &Path) -> String {
+    if root.as_os_str().is_empty() {
+        "（随包易语言环境未就绪）".to_string()
+    } else {
+        path_string(root)
+    }
+}
+
+/// Unpacking may take seconds on first run, so it never blocks the async runtime.
+async fn bundled_root(app: &AppHandle) -> Option<PathBuf> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::eagent_tools::ensure_bundled_eroot(&handle))
+        .await
+        .ok()
+        .flatten()
 }
 
 // Do not follow links/junctions: an installation may link back to its parent.
@@ -265,26 +307,33 @@ fn tool(root: &Path, name: &str, relative: &str) -> EasyLanguageToolInfo {
 
 #[tauri::command]
 pub async fn scan_easy_language_env(
+    app: tauri::AppHandle,
     root_path: Option<String>,
 ) -> Result<EasyLanguageEnvScan, String> {
     let permit = ENV_SCAN
         .try_acquire()
         .map_err(|_| "环境正在扫描，请等待当前扫描完成")?;
+    let environment = crate::env_sync::environment_guard().await;
+    let (root, root_source) = resolve_root(root_path, bundled_root(&app).await);
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        scan_environment(root_path)
+        let _environment = environment;
+        scan_environment(root, root_source)
     })
     .await
     .map_err(|error| format!("环境扫描失败：{error}"))?
 }
 
-fn scan_environment(root_path: Option<String>) -> Result<EasyLanguageEnvScan, String> {
-    let root = pick_root(root_path);
+fn scan_environment(
+    root: PathBuf,
+    root_source: &'static str,
+) -> Result<EasyLanguageEnvScan, String> {
     let exists = root.exists();
 
     if !exists {
         return Ok(EasyLanguageEnvScan {
-            root: path_string(&root),
+            root: root_label(&root),
+            root_source: root_source.to_string(),
             exists,
             is_compile_ready: false,
             e_exe: None,
@@ -368,7 +417,8 @@ fn scan_environment(root_path: Option<String>) -> Result<EasyLanguageEnvScan, St
     }
 
     Ok(EasyLanguageEnvScan {
-        root: path_string(&root),
+        root: root_label(&root),
+        root_source: root_source.to_string(),
         exists,
         is_compile_ready,
         e_exe: root
@@ -402,9 +452,133 @@ fn scan_environment(root_path: Option<String>) -> Result<EasyLanguageEnvScan, St
     })
 }
 
+/// Non-recursive environment probe used for prompt injection before every request.
+fn probe_environment(root: PathBuf, root_source: &str) -> EasyLanguageEnvProbe {
+    let sync = crate::env_sync::snapshot().filter(|report| report.state == "done");
+    let exists = root.is_dir();
+    let tools = vec![
+        tool(&root, "e.exe", "e.exe"),
+        tool(&root, "el.exe", "el.exe"),
+        tool(&root, "elib.exe", r"tools\elib.exe"),
+        tool(&root, "link.dll", r"tools\link.dll"),
+        tool(&root, "VC98 link.exe", r"VC98linker\bin\link.exe"),
+    ];
+    let lib_dir = root.join("lib");
+    let ecom_dir = root.join("ecom");
+    let static_lib_dir = root.join("static_lib");
+    let is_compile_ready = tools
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.name.as_str(),
+                "e.exe" | "el.exe" | "link.dll" | "VC98 link.exe"
+            )
+        })
+        .all(|item| item.exists)
+        && lib_dir.exists()
+        && static_lib_dir.exists();
+    let mut warnings = Vec::new();
+    if !exists {
+        warnings.push(format!("未找到易语言安装目录：{}", root_label(&root)));
+    } else {
+        for (path, label) in [
+            (&lib_dir, "lib 支持库目录"),
+            (&ecom_dir, "ecom 模块目录"),
+            (&static_lib_dir, "static_lib 静态库目录"),
+        ] {
+            if !path.exists() {
+                warnings.push(format!("缺少{label}"));
+            }
+        }
+    }
+    EasyLanguageEnvProbe {
+        root: root_label(&root),
+        root_source: root_source.to_string(),
+        exists,
+        is_compile_ready,
+        support_library_files: count_extension(&lib_dir, "fne"),
+        module_files: count_extension(&ecom_dir, "ec"),
+        tools,
+        lib_dir: lib_dir.exists().then(|| path_string(&lib_dir)),
+        ecom_dir: ecom_dir.exists().then(|| path_string(&ecom_dir)),
+        static_lib_dir: static_lib_dir
+            .exists()
+            .then(|| path_string(&static_lib_dir)),
+        warnings,
+        sync_source: sync.as_ref().and_then(|report| report.source.clone()),
+        sync_finished_at_ms: sync.as_ref().map(|report| report.finished_at_ms),
+        sync_copied_files: sync.as_ref().map(|report| report.copied_files),
+    }
+}
+
+fn count_extension(directory: &Path, extension: &str) -> usize {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .map(|value| value.to_string_lossy().eq_ignore_ascii_case(extension))
+                    .unwrap_or(false)
+        })
+        .count()
+}
+
+#[tauri::command]
+pub async fn probe_easy_language_env(
+    app: tauri::AppHandle,
+    root_path: Option<String>,
+) -> Result<EasyLanguageEnvProbe, String> {
+    let _environment = crate::env_sync::environment_guard().await;
+    let (root, root_source) = resolve_root(root_path, bundled_root(&app).await);
+    tauri::async_runtime::spawn_blocking(move || probe_environment(root, root_source))
+        .await
+        .map_err(|error| format!("环境探测失败：{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_root_wins_unless_a_diagnostic_override_is_explicit() {
+        let bundled =
+            std::env::temp_dir().join(format!("eaicoding-root-bundled-{}", rand::random::<u64>()));
+        let local =
+            std::env::temp_dir().join(format!("eaicoding-root-local-{}", rand::random::<u64>()));
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let (root, source) = resolve_root(None, Some(bundled.clone()));
+        assert_eq!(source, "bundled");
+        assert_eq!(root, bundled);
+
+        // An explicit path is a diagnostic override (fixtures, manual probes); the
+        // frontend never passes the settings value here, so the bundled tree stays
+        // the only environment real requests compile against.
+        let (root, source) = resolve_root(
+            Some(local.to_string_lossy().into_owned()),
+            Some(bundled.clone()),
+        );
+        assert_eq!(source, "override");
+        assert_eq!(root, local);
+
+        // Diagnostics may still point the scan at a fixture directory.
+        let (root, source) = resolve_root(Some(local.to_string_lossy().into_owned()), None);
+        assert_eq!(source, "override");
+        assert_eq!(root, local);
+
+        let (root, source) = resolve_root(None, None);
+        assert_eq!(source, "missing");
+        assert!(root.as_os_str().is_empty());
+
+        fs::remove_dir_all(bundled).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
 
     #[test]
     fn environment_counts_nested_files_and_reports_partial_walks() {
@@ -425,7 +599,7 @@ mod tests {
         ] {
             fs::write(root.join(name), b"fixture").unwrap();
         }
-        let scan = scan_environment(Some(path_string(&root))).unwrap();
+        let scan = scan_environment(root.clone(), "configured").unwrap();
         assert!(scan.counts_complete);
         assert_eq!(scan.counts.sample_e_files, 1);
         assert_eq!(scan.counts.help_html_files, 2);
@@ -449,7 +623,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&status.stderr)
             );
-            let linked = scan_environment(Some(path_string(&root))).unwrap();
+            let linked = scan_environment(root.clone(), "configured").unwrap();
             assert!(!linked.counts_complete);
             assert_eq!(linked.counts.sample_e_files, 1);
             assert_eq!(linked.counts.help_html_files, 2);

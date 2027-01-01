@@ -16,6 +16,7 @@ use crate::deepseek_account::{expire, inference_headers, ACCOUNT_HTTP as HTTP_CL
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmProxyRequest {
+    pub model_id: Option<String>,
     pub profile_id: Option<String>,
     pub protocol: Option<String>,
     pub url: String,
@@ -36,6 +37,7 @@ pub struct LlmProxyResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmProxyStreamRequest {
+    pub model_id: Option<String>,
     pub request_id: String,
     pub profile_id: Option<String>,
     pub protocol: Option<String>,
@@ -176,6 +178,7 @@ pub async fn llm_proxy_request(
                 url,
                 build_headers(request.headers)?,
                 request.protocol.as_deref(),
+                request.model_id.as_deref(),
             )
             .await?,
             None,
@@ -260,6 +263,7 @@ async fn llm_proxy_stream_inner(
                 url,
                 build_headers(request.headers)?,
                 request.protocol.as_deref(),
+                request.model_id.as_deref(),
             )
             .await?,
             None,

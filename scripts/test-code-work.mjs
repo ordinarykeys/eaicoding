@@ -29,3 +29,32 @@ for (const change of changes) {
 assert.equal(turnChanges({ steps: [{ toolResults: [result({ path: 'same', before: 'x', after: 'y' }), result({ path: 'same', before: 'y', after: 'x' })] }] }).length, 0, 'reverted files have no net diff');
 assert.deepEqual(comparisonRows({ path: 'empty', before: '', after: '' }), []);
 console.log('PASS turn-start/end snapshots, path aliases, failed/reverted edits, CRLF line reconstruction and unified/split ordering');
+
+// Batch receipts carry several sourceChanges, including absent after-images for deletion/move.
+const batchResult = (sourceChanges, ok = true) => ({ ok, sourceChanges });
+const batchChanges = turnChanges({ steps: [
+  { toolResults: [batchResult([
+    { path: 'D:/work/批量新增.epl', before: null, after: '新增一\r\n' },
+    { path: 'D:/work/批量删除.epl', before: '删除一\n删除二\n', after: null },
+    { path: 'D:/work/移动前.epl', before: '移动内容\r\n', after: null },
+    { path: 'D:/work/移动后.epl', before: null, after: '移动内容\r\n' },
+  ])] },
+  { toolResults: [batchResult([{ path: 'd:\\work\\批量新增.epl', before: '新增一\r\n', after: '新增二\r\n' }]),
+    batchResult([{ path: 'D:/work/批量失败.epl', before: '旧值', after: null }], false)] },
+] });
+assert.equal(batchChanges.length, 4, 'batch additions/deletions/moves merge path aliases and ignore failed receipts');
+assert.deepEqual(batchChanges.map(change => [change.before, change.after]), [
+  [null, '新增二\r\n'], ['删除一\n删除二\n', null], ['移动内容\r\n', null], [null, '移动内容\r\n'],
+]);
+for (const change of batchChanges) {
+  const view = comparisonRows(change); assert(view);
+  for (const side of ['before', 'after']) {
+    const source = change[side];
+    assert.equal(view.filter(row => row[side] !== undefined).map(row => row[side]).join('\n') + (source?.endsWith('\n') ? '\n' : ''), source ?? '', 'batch ' + side + ' must reconstruct its real image');
+  }
+  const kinds = unifiedRows(view).map(row => row.before === undefined ? 'add' : 'del');
+  assert(kinds.every(kind => kind === (change.after === null ? 'del' : 'add')), 'create/delete/move sides have correct unified direction');
+}
+assert.equal(turnChanges({ steps: [{ toolResults: [batchResult([{ path: 'temporary.epl', before: null, after: 'temporary' }]),
+  batchResult([{ path: 'temporary.epl', before: 'temporary', after: null }])] }] }).length, 0, 'batch create then delete has no net change');
+console.log('PASS batch sourceChanges additions, deletions, move sides, aliases, failed receipts and absent image reconstruction');
